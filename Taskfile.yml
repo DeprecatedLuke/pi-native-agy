@@ -39,16 +39,17 @@ tasks:
   test:
     cmds:
       - cargo test --locked {{.CLI_ARGS}}
+      - bun --no-env-file test ./tests
   check:
     cmds:
       - cargo fmt --check
       - cargo clippy --locked --all-targets -- -D warnings
       - bun run tsgo --noEmit
-      - bun run oxfmt --check src
+      - bun run oxfmt --check src tests
   fmt:
     cmds:
       - cargo fmt
-      - bun run oxfmt --write src
+      - bun run oxfmt --write src tests
   serve:
     deps: [build]
     dotenv: ['.env']
