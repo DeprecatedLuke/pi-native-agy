@@ -7,6 +7,7 @@ let ready: Promise<string> | undefined;
 
 function start() {
   const child = Bun.spawn(["bun", "--no-env-file", join(import.meta.dir, "main.ts"), "--child"], {
+    cwd: import.meta.dir,
     stdin: "pipe",
     stdout: "pipe",
     stderr: "inherit",

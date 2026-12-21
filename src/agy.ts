@@ -31,33 +31,32 @@ class Worker {
   ) {
     let spawned: Bun.Subprocess | undefined;
     try {
-      const child =
-        (spawned =
-        this.child =
-          Bun.spawn(
-            [
-              binary,
-              "acp",
-              "--gemini-dir",
-              dir,
-              "--cloud_code_endpoint",
-              this.relay.endpoint,
-              "--disable-telemetry",
-              "--include-default-customizations=false",
-            ],
-            {
-              cwd: dir,
-              stdin: "pipe",
-              stdout: "pipe",
-              stderr: "ignore",
-              env: {
-                PATH: process.env.PATH,
-                HOME: dir,
-                SSH_TTY: "pi-native-agy",
-                AGY_CLI_DISABLE_AUTO_UPDATE: "1",
-              },
-            },
-          ));
+      const child = Bun.spawn(
+        [
+          binary,
+          "acp",
+          "--gemini-dir",
+          dir,
+          "--cloud_code_endpoint",
+          this.relay.endpoint,
+          "--disable-telemetry",
+          "--include-default-customizations=false",
+        ],
+        {
+          cwd: dir,
+          stdin: "pipe",
+          stdout: "pipe",
+          stderr: "ignore",
+          env: {
+            PATH: process.env.PATH,
+            HOME: dir,
+            SSH_TTY: "pi-native-agy",
+            AGY_CLI_DISABLE_AUTO_UPDATE: "1",
+          },
+        },
+      );
+      spawned = child;
+      this.child = child;
       this.cleaned = child.exited.then(async () => {
         clearTimeout(this.idle);
         this.relay.close();
@@ -125,6 +124,9 @@ class Worker {
       cwd: this.dir,
       mcpServers: [],
     });
+    // agy keeps this access grant in memory once session/new resolves.
+    // A warm worker or an abrupt parent exit must not leave a token on disk.
+    await rm(join(this.dir, "antigravity-cli", "antigravity-oauth-token"), { force: true });
     this.sessionId = sessionId;
     let options = configOptions ?? [];
     const models = select(options, "model");

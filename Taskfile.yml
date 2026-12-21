@@ -29,10 +29,15 @@ tasks:
   serve:
     dotenv: ['.env']
     cmds:
-      - bun src/main.ts {{.CLI_ARGS}}
+      - exec bun src/main.ts {{.CLI_ARGS}}
   models:
+    dotenv: ['.env']
     cmds:
       - omp models antigravity-cli --no-extensions -e ./src/plugin.ts --json
   run:
+    dotenv: ['.env']
     cmds:
       - omp --no-extensions -e ./src/plugin.ts {{.CLI_ARGS}}
+  link:
+    cmds:
+      - omp plugin link .
