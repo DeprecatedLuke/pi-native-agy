@@ -1,7 +1,11 @@
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry/registry";
 import { streamPiNative } from "@oh-my-pi/pi-ai/providers/pi-native-client";
-import { normalizeSchemaForGoogle, toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
+import {
+  flattenTopLevelObjectUnion,
+  normalizeSchemaForGoogle,
+  toolWireSchema,
+} from "@oh-my-pi/pi-ai/utils/schema";
 import { api, models, provider } from "./catalog";
 import { stream } from "./client";
 
@@ -31,23 +35,25 @@ export default function piNativeAgy(pi: ExtensionAPI) {
           name: builtin.name,
           login: builtin.login,
           refreshToken: builtin.refreshToken,
-          getApiKey: (c) =>
-            JSON.stringify({
-              token: c.access,
-              expiresAt: c.expires,
-              // Keep long-lived credentials in omp's auth storage.
-            }),
+          // Keep long-lived credentials in omp's auth storage.
+          getApiKey: (c) => JSON.stringify({ token: c.access, expiresAt: c.expires }),
         },
     streamSimple(model, context, options) {
       // ArkType and Zod tools are executable objects, not JSON Schema. Convert
       // before the pi-native client serializes the context, on both transports.
       const wire = {
         ...context,
-        tools: context.tools?.map((tool) => ({
-          name: tool.name,
-          description: tool.description,
-          parameters: normalizeSchemaForGoogle(toolWireSchema(tool)) as typeof tool.parameters,
-        })),
+        tools: context.tools?.map((tool) => {
+          const schema = toolWireSchema(tool);
+          // Claude and GPT reject root unions such as the issues tool. Keep
+          // the precise branch validation on omp's execution side.
+          const root = model.id.startsWith("gemini-") ? schema : flattenTopLevelObjectUnion(schema);
+          return {
+            name: tool.name,
+            description: tool.description,
+            parameters: normalizeSchemaForGoogle(root) as typeof tool.parameters,
+          };
+        }),
       };
       if (!url) return stream(model, wire, options);
       return streamPiNative({ ...model, baseUrl, headers: undefined }, wire, {

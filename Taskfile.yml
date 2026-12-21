@@ -36,6 +36,9 @@ tasks:
   release:
     cmds:
       - cargo build --release --locked
+  test:
+    cmds:
+      - cargo test --locked {{.CLI_ARGS}}
   check:
     cmds:
       - cargo fmt --check
@@ -66,3 +69,6 @@ tasks:
     deps: [release]
     cmds:
       - omp plugin link .
+  unlink:
+    cmds:
+      - omp plugin uninstall pi-native-agy

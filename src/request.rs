@@ -7,6 +7,7 @@ pub struct Input {
     pub body: Value,
     pub effort: String,
     pub hide_thinking: bool,
+    pub accept_empty: bool,
 }
 
 fn effort(model: &Value, opts: &Value) -> String {
@@ -49,7 +50,7 @@ fn image(part: &Value) -> Result<Value> {
     }
 }
 
-fn response(result: &Value, call: &Value) -> Result<Value> {
+fn response(result: &Value, call: &Value, vision: bool) -> Result<Value> {
     let mut texts = Vec::new();
     let mut images = Vec::new();
     for part in result["content"]
@@ -58,9 +59,13 @@ fn response(result: &Value, call: &Value) -> Result<Value> {
     {
         match part["type"].as_str() {
             Some("text") => texts.push(part["text"].as_str().unwrap_or_default()),
-            Some("image") => images.push(image(part)?),
+            Some("image") if vision => images.push(image(part)?),
+            Some("image") => texts.push("[Image omitted: text-only model]"),
             _ => (),
         }
+    }
+    if texts.is_empty() && !images.is_empty() {
+        texts.push("(see attached image)");
     }
     let field = if result["isError"] == true {
         "error"
@@ -77,26 +82,32 @@ fn response(result: &Value, call: &Value) -> Result<Value> {
 
 fn contents(messages: &[Value], model: &Value) -> Result<Vec<Value>> {
     let mut turns = Vec::new();
-    let results: HashMap<_, _> = messages
-        .iter()
-        .filter(|m| m["role"] == "toolResult")
-        .filter_map(|m| Some((m["toolCallId"].as_str()?, m)))
-        .collect();
-    for message in messages {
+    let vision = model["input"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|t| t == "image"));
+    for (index, message) in messages.iter().enumerate() {
         let mut parts = Vec::new();
         let mut replies = Vec::new();
         let content = &message["content"];
         let role = match message["role"].as_str() {
             Some("user" | "developer") => {
                 if let Some(text) = content.as_str() {
-                    if !text.is_empty() {
+                    if !text.trim().is_empty() {
                         parts.push(json!({"text":text}));
                     }
                 } else {
                     for block in content.as_array().context("Invalid input message")? {
                         match block["type"].as_str() {
-                            Some("text") => parts.push(json!({"text":block["text"]})),
-                            Some("image") => parts.push(image(block)?),
+                            Some("text") => {
+                                let text = block["text"].as_str().context("Invalid input text")?;
+                                if !text.trim().is_empty() {
+                                    parts.push(json!({"text": text}));
+                                }
+                            }
+                            Some("image") if vision => parts.push(image(block)?),
+                            Some("image") => {
+                                parts.push(json!({"text": "[Image omitted: text-only model]"}))
+                            }
                             _ => bail!("Unsupported agy input block"),
                         }
                     }
@@ -107,22 +118,42 @@ fn contents(messages: &[Value], model: &Value) -> Result<Vec<Value>> {
                 if matches!(message["stopReason"].as_str(), Some("aborted" | "error")) {
                     continue;
                 }
+                // Imported histories can reuse a call id on a later turn. Never
+                // attach that later result to the first occurrence of the id.
+                let results: HashMap<_, _> = messages[index + 1..]
+                    .iter()
+                    .take_while(|m| m["role"] != "assistant")
+                    .filter(|m| m["role"] == "toolResult")
+                    .filter_map(|m| Some((m["toolCallId"].as_str()?, m)))
+                    .collect();
                 let native = message["api"] == model["api"]
                     && message["provider"] == model["provider"]
                     && message["model"] == model["id"];
                 for block in content.as_array().context("Invalid assistant content")? {
                     let (mut part, sig) = match block["type"].as_str() {
-                        Some("thinking") if native => (
-                            json!({"text":block["thinking"],"thought":true}),
-                            "thinkingSignature",
-                        ),
-                        Some("text") => (json!({"text":block["text"]}), "textSignature"),
+                        Some("thinking")
+                            if native
+                                && (block["thinkingSignature"].is_string()
+                                    || block["thinking"]
+                                        .as_str()
+                                        .is_some_and(|t| !t.trim().is_empty())) =>
+                        {
+                            (
+                                json!({"text":block["thinking"],"thought":true}),
+                                "thinkingSignature",
+                            )
+                        }
+                        Some("text")
+                            if block["text"].as_str().is_some_and(|t| !t.trim().is_empty()) =>
+                        {
+                            (json!({"text":block["text"]}), "textSignature")
+                        }
                         Some("toolCall") => {
                             let id = block["id"].as_str().context("Missing tool call id")?;
                             // A single response turn must follow the entire parallel batch in
                             // call order, even if tools completed in the opposite order.
                             let reply = match results.get(id) {
-                                Some(result) => response(result, block)?,
+                                Some(result) => response(result, block, vision)?,
                                 None => {
                                     json!({"functionResponse":{"id":id,"name":block["name"],"response":{"error":"Tool execution interrupted"}}})
                                 }
@@ -243,5 +274,6 @@ pub fn build(context: &Value, opts: &Value, model: &Value) -> Result<Input> {
         body,
         effort: effort(model, opts),
         hide_thinking: opts["hideThinkingSummary"] == true,
+        accept_empty: opts["acceptEmptyResponse"] == true,
     })
 }

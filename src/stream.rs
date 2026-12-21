@@ -34,9 +34,15 @@ impl Counts {
         let n = |key: &str| m[key].as_u64().unwrap_or(0);
         let thoughts = n("thoughtsTokenCount");
         let output = n("candidatesTokenCount") + thoughts;
-        let prompt = n("promptTokenCount").max(n("totalTokenCount").saturating_sub(output));
+        let prompt = match n("promptTokenCount") {
+            0 => n("totalTokenCount").saturating_sub(output),
+            count => count,
+        };
         let cache = prompt.min(n("cachedContentTokenCount"));
-        let context = n("totalTokenCount").max(prompt + output);
+        let context = match n("totalTokenCount") {
+            0 => prompt + output,
+            count => count,
+        };
         Self {
             input: self.input + prompt - cache,
             output: self.output + output,
@@ -88,7 +94,7 @@ impl Turn<'_> {
         Ok(())
     }
     async fn part(&mut self, p: &Value) -> Result<()> {
-        let sig = p["thoughtSignature"].as_str();
+        let sig = p["thoughtSignature"].as_str().filter(|s| !s.is_empty());
         if let Some(call) = p.get("functionCall") {
             self.close_block().await?;
             ensure!(
@@ -98,6 +104,7 @@ impl Turn<'_> {
             );
             let name = call["name"]
                 .as_str()
+                .filter(|name| !name.is_empty())
                 .context("Function call omitted its name")?;
             let args = call
                 .get("args")
@@ -126,8 +133,21 @@ impl Turn<'_> {
                 .await;
         }
         let text = p["text"].as_str().unwrap_or_default();
-        if text.is_empty() && sig.is_none() {
-            return Ok(());
+        if text.is_empty() {
+            let Some(sig) = sig else { return Ok(()) };
+            // An unmarked trailing signature signs the preceding part. Opening
+            // an empty text block here would detach it from the thought.
+            if p["thought"] != true {
+                if let Some(kind) = self.open {
+                    let block = self.message["content"]
+                        .as_array_mut()
+                        .unwrap()
+                        .last_mut()
+                        .unwrap();
+                    block[format!("{kind}Signature")] = json!(sig);
+                }
+                return Ok(());
+            }
         }
         let kind = if p["thought"] == true {
             "thinking"
@@ -210,7 +230,12 @@ impl Turn<'_> {
         Ok(())
     }
 
-    async fn generate(&mut self, client: &Client, mut route: Route) -> Result<()> {
+    async fn generate(
+        &mut self,
+        client: &Client,
+        mut route: Route,
+        accept_empty: bool,
+    ) -> Result<()> {
         for _ in 0..32 {
             let response = post(client, &route).await?;
             let bytes = response.bytes_stream().map_err(io::Error::other);
@@ -238,13 +263,17 @@ impl Turn<'_> {
                 .finish
                 .take()
                 .context("agy stream ended without a finish reason")?;
-            if self.message["content"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|b| b["type"] == "toolCall")
-            {
+            let blocks = self.message["content"].as_array().unwrap();
+            if blocks.iter().any(|b| b["type"] == "toolCall") {
                 reason = "toolUse".into();
+            }
+            if reason == "stop" && !accept_empty {
+                ensure!(
+                    blocks
+                        .iter()
+                        .any(|b| b["text"].as_str().is_some_and(|s| !s.trim().is_empty())),
+                    "agy returned no text or tool calls"
+                );
             }
             self.message["stopReason"] = json!(reason);
             return Ok(());
@@ -339,7 +368,7 @@ pub async fn run(
         {
             cfg["includeThoughts"] = json!(false);
         }
-        turn.generate(&pool.client, route).await
+        turn.generate(&pool.client, route, input.accept_empty).await
     }
     .await;
     turn.message["duration"] = json!(turn.started.elapsed().as_millis());

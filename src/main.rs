@@ -18,6 +18,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     io::{self, Read, Write},
+    os::unix::fs::PermissionsExt,
     path::PathBuf,
     sync::Arc,
     time::Duration,
@@ -142,10 +143,11 @@ async fn turn(
     let Ok(mut req) = serde_json::from_slice::<Value>(&body) else {
         return error(StatusCode::BAD_REQUEST, "Expected a JSON object");
     };
-    let Some(id) = req["modelId"]
-        .as_str()
-        .or_else(|| req["model"].as_str())
-        .or_else(|| req["model"]["id"].as_str())
+    drop(body);
+    let Some(id) = [&req["modelId"], &req["model"], &req["model"]["id"]]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .find(|id| !id.is_empty())
     else {
         return error(StatusCode::BAD_REQUEST, "Missing modelId");
     };
@@ -240,7 +242,11 @@ async fn main() -> Result<()> {
         .layer(middleware::from_fn_with_state(state.clone(), authorize))
         .with_state(state);
     if args.child {
-        let dir = tempfile::Builder::new().prefix("pna-").tempdir()?;
+        // Child mode has no bearer: the socket directory is its trust boundary.
+        let dir = tempfile::Builder::new()
+            .prefix("pna-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()?;
         let path = dir.path().join("proxy.sock");
         let listener = UnixListener::bind(&path)?;
         println!("{}", path.display());
