@@ -1,0 +1,38 @@
+version: '3'
+
+vars:
+  OMP_ROOT: '{{.OMP_ROOT | default (printf "%s/p/can1357/oh-my-pi-squared" .HOME)}}'
+
+tasks:
+  setup:
+    cmds:
+      - |
+        root="{{.OMP_ROOT}}"
+        if [ ! -x "$root/node_modules/.bin/tsgo" ]; then
+          exec bun install
+        fi
+        mkdir -p node_modules/@oh-my-pi node_modules/@types node_modules/.bin
+        for pkg in ai catalog coding-agent utils; do
+          ln -sfnT "$root/packages/$pkg" "node_modules/@oh-my-pi/pi-$pkg"
+        done
+        ln -sfnT "$root/node_modules/@types/bun" node_modules/@types/bun
+        for bin in tsgo oxfmt; do
+          ln -sfnT "$root/node_modules/.bin/$bin" "node_modules/.bin/$bin"
+        done
+  check:
+    cmds:
+      - bun run tsgo --noEmit
+      - bun run oxfmt --check src
+  fmt:
+    cmds:
+      - bun run oxfmt --write src
+  serve:
+    dotenv: ['.env']
+    cmds:
+      - bun src/main.ts {{.CLI_ARGS}}
+  models:
+    cmds:
+      - omp models antigravity-cli --no-extensions -e ./src/plugin.ts --json
+  run:
+    cmds:
+      - omp --no-extensions -e ./src/plugin.ts {{.CLI_ARGS}}
