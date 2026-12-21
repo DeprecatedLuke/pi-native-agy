@@ -75,9 +75,12 @@ impl Relay {
     pub fn take(&self, notice: &str) -> Result<Route> {
         let mut turn = self.inner.turn.lock().unwrap();
         turn.marker = None;
-        turn.route
+        let route = turn
+            .route
             .take()
-            .with_context(|| format!("agy did not issue an agent request: {}", notice.trim()))
+            .with_context(|| format!("agy did not issue an agent request: {}", notice.trim()))?;
+        turn.failure = None;
+        Ok(route)
     }
     pub fn status(&self) -> Option<StatusCode> {
         self.inner.turn.lock().unwrap().failure
@@ -133,7 +136,10 @@ async fn receive(
             });
         }
         // Settle ACP locally. No upstream tool call is ever returned to agy.
-        let receipt = json!({"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"OK"}]},"finishReason":"STOP"}]}});
+        let receipt = json!({"response": {"candidates": [{
+            "content": {"role": "model", "parts": [{"text": "OK"}]},
+            "finishReason": "STOP"
+        }]}});
         return (
             [(header::CONTENT_TYPE, "text/event-stream")],
             format!("data: {receipt}\n\n"),

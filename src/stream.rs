@@ -58,9 +58,30 @@ impl Counts {
         let input = cost("input", self.input);
         let output = cost("output", self.output);
         let read = cost("cacheRead", self.cache);
-        json!({"input":self.input,"cacheRead":self.cache,"cacheWrite":0,"output":self.output,"reasoningTokens":self.thoughts,"contextTokens":self.context,"totalTokens":self.total,
-            "cost":{"input":input,"output":output,"cacheRead":read,"cacheWrite":0,"total":input+output+read}})
+        json!({
+            "input": self.input,
+            "cacheRead": self.cache,
+            "cacheWrite": 0,
+            "output": self.output,
+            "reasoningTokens": self.thoughts,
+            "contextTokens": self.context,
+            "totalTokens": self.total,
+            "cost": {
+                "input": input, "output": output, "cacheRead": read, "cacheWrite": 0,
+                "total": input + output + read
+            }
+        })
     }
+}
+
+// pi-native requires a full rolling snapshot on each delta. Borrow it so
+// serializing a delta doesn't also deep-copy the cumulative response.
+#[derive(serde::Serialize)]
+struct WireEvent<'a> {
+    #[serde(flatten)]
+    fields: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    partial: Option<&'a Value>,
 }
 
 struct Turn<'a> {
@@ -75,12 +96,14 @@ struct Turn<'a> {
     price: Value,
 }
 impl Turn<'_> {
-    async fn emit(&self, mut event: Value) -> Result<()> {
+    async fn emit(&self, event: Value) -> Result<()> {
         if let Some(tx) = self.tx {
-            if event["type"] != "done" && event["type"] != "error" {
-                event["partial"] = self.message.clone();
-            }
-            tx.send(Ok(Event::default().json_data(event)?))
+            let terminal = matches!(event["type"].as_str(), Some("done" | "error"));
+            let wire = WireEvent {
+                fields: event,
+                partial: (!terminal).then_some(&self.message),
+            };
+            tx.send(Ok(Event::default().json_data(wire)?))
                 .await
                 .map_err(|_| anyhow::anyhow!("Client disconnected"))?;
         }
@@ -89,7 +112,12 @@ impl Turn<'_> {
     async fn close_block(&mut self) -> Result<()> {
         if let Some(kind) = self.open.take() {
             let i = self.message["content"].as_array().unwrap().len() - 1;
-            self.emit(json!({"type":format!("{kind}_end"),"contentIndex":i,"content":self.message["content"][i][kind]})).await?;
+            self.emit(json!({
+                "type": format!("{kind}_end"),
+                "contentIndex": i,
+                "content": self.message["content"][i][kind]
+            }))
+            .await?;
         }
         Ok(())
     }
@@ -296,7 +324,7 @@ fn upstream_error(status: StatusCode, error: &Value) -> anyhow::Error {
 }
 
 async fn post(client: &Client, route: &Route) -> Result<reqwest::Response> {
-    let body = serde_json::to_vec(&route.envelope)?;
+    let body = axum::body::Bytes::from(serde_json::to_vec(&route.envelope)?);
     for attempt in 0..=1 {
         let res = client
             .post(&route.url)
@@ -348,7 +376,16 @@ pub async fn run(
         usage,
         prior: usage,
         price: model["cost"].clone(),
-        message: json!({"role":"assistant","content":[],"api":model["api"],"provider":model["provider"],"model":model["id"],"usage":usage.usage(&model["cost"]),"stopReason":"stop","timestamp":now_ms()}),
+        message: json!({
+            "role": "assistant",
+            "content": [],
+            "api": model["api"],
+            "provider": model["provider"],
+            "model": model["id"],
+            "usage": usage.usage(&model["cost"]),
+            "stopReason": "stop",
+            "timestamp": now_ms()
+        }),
     };
     let generated: Result<()> = async {
         turn.emit(json!({"type":"start"})).await?;

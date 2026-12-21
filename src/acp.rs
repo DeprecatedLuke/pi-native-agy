@@ -70,7 +70,10 @@ impl Worker {
                 .open(file)?;
             serde_json::to_writer(
                 sink,
-                &json!({"auth_method":"consumer","token":{"access_token":grant.token,"token_type":"Bearer","expiry":expiry}}),
+                &json!({
+                    "auth_method": "consumer",
+                    "token": {"access_token": grant.token, "token_type": "Bearer", "expiry": expiry}
+                }),
             )?;
             cmd.arg("--gemini-dir")
                 .arg(dir.path())
@@ -145,7 +148,17 @@ impl Worker {
     }
 
     async fn configure(&mut self, model: &str, effort: &str) -> Result<()> {
-        self.rpc("initialize",json!({"protocolVersion":1,"clientCapabilities":{"terminal":false,"fs":{"readTextFile":false,"writeTextFile":false}}})).await?;
+        self.rpc(
+            "initialize",
+            json!({
+                "protocolVersion": 1,
+                "clientCapabilities": {
+                    "terminal": false,
+                    "fs": {"readTextFile": false, "writeTextFile": false}
+                }
+            }),
+        )
+        .await?;
         let mut session = self
             .rpc(
                 "session/new",

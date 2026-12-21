@@ -72,12 +72,23 @@ fn response(result: &Value, call: &Value, vision: bool) -> Result<Value> {
     } else {
         "output"
     };
-    let mut value =
-        json!({"id":call["id"],"name":call["name"],"response":{(field):texts.join("\n")}});
+    let mut value = json!({"functionResponse": {
+        "id": call["id"],
+        "name": call["name"],
+        "response": {(field): texts.join("\n")}
+    }});
     if !images.is_empty() {
-        value["parts"] = Value::Array(images);
+        value["functionResponse"]["parts"] = Value::Array(images);
     }
-    Ok(json!({"functionResponse":value}))
+    Ok(value)
+}
+
+fn content_entry(role: &str, parts: Vec<Value>) -> Value {
+    // Move large tool outputs and inline images rather than serializing
+    // the whole history again at each layer of the generation envelope.
+    let mut entry = json!({"role": role});
+    entry["parts"] = Value::Array(parts);
+    entry
 }
 
 fn contents(messages: &[Value], model: &Value) -> Result<Vec<Value>> {
@@ -155,12 +166,18 @@ fn contents(messages: &[Value], model: &Value) -> Result<Vec<Value>> {
                             let reply = match results.get(id) {
                                 Some(result) => response(result, block, vision)?,
                                 None => {
-                                    json!({"functionResponse":{"id":id,"name":block["name"],"response":{"error":"Tool execution interrupted"}}})
+                                    json!({"functionResponse": {
+                                        "id": id,
+                                        "name": block["name"],
+                                        "response": {"error": "Tool execution interrupted"}
+                                    }})
                                 }
                             };
                             replies.push(reply);
                             (
-                                json!({"functionCall":{"name":block["name"],"id":id,"args":block["arguments"]}}),
+                                json!({"functionCall": {
+                                    "name": block["name"], "id": id, "args": block["arguments"]
+                                }}),
                                 "thoughtSignature",
                             )
                         }
@@ -177,10 +194,10 @@ fn contents(messages: &[Value], model: &Value) -> Result<Vec<Value>> {
             _ => bail!("Unknown message role"),
         };
         if !parts.is_empty() {
-            turns.push(json!({"role":role,"parts":parts}));
+            turns.push(content_entry(role, parts));
         }
         if !replies.is_empty() {
-            turns.push(json!({"role":"user","parts":replies}));
+            turns.push(content_entry("user", replies));
         }
     }
     ensure!(!turns.is_empty(), "No input messages");
@@ -198,11 +215,16 @@ fn tools(body: &mut Value, context: &Value, choice: &Value) -> Result<()> {
                 "Missing or duplicate tool name"
             );
             ensure!(tool["parameters"].is_object(), "Missing schema for {name}");
-            declarations.push(json!({"name":name,"description":tool["description"].as_str().unwrap_or(""),"parametersJsonSchema":tool["parameters"]}));
+            declarations.push(json!({
+                "name": name,
+                "description": tool["description"].as_str().unwrap_or(""),
+                "parametersJsonSchema": tool["parameters"]
+            }));
         }
     }
     if !declarations.is_empty() {
-        body["tools"] = json!([{"functionDeclarations":declarations}]);
+        body["tools"] = json!([{}]);
+        body["tools"][0]["functionDeclarations"] = Value::Array(declarations);
     }
     if choice.is_null() || choice == "auto" || (choice == "none" && names.is_empty()) {
         return Ok(());
@@ -228,7 +250,8 @@ pub fn build(context: &Value, opts: &Value, model: &Value) -> Result<Input> {
     let messages = context["messages"]
         .as_array()
         .context("Expected context.messages array")?;
-    let mut body = json!({"contents":contents(messages,model)?,"generationConfig":{}});
+    let mut body = json!({"generationConfig": {}});
+    body["contents"] = Value::Array(contents(messages, model)?);
     if let Some(key) = opts["promptCacheKey"]
         .as_str()
         .filter(|x| !x.is_empty())
@@ -249,7 +272,7 @@ pub fn build(context: &Value, opts: &Value, model: &Value) -> Result<Input> {
             }
         }
         if !parts.is_empty() {
-            body["systemInstruction"] = json!({"role":"user","parts":parts});
+            body["systemInstruction"] = content_entry("user", parts);
         }
     }
     tools(&mut body, context, &opts["toolChoice"])?;
