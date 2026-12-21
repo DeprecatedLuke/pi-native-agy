@@ -19,17 +19,37 @@ tasks:
         for bin in tsgo oxfmt; do
           ln -sfnT "$root/node_modules/.bin/$bin" "node_modules/.bin/$bin"
         done
+  catalog:
+    cmds:
+      - |
+        bun -e 'import {getBundledModels,toPiNativeModelSpec} from "@oh-my-pi/pi-catalog";
+        const models = getBundledModels("antigravity-cli").filter(m => !m.kind || m.kind === "chat")
+          .map(m => ({...toPiNativeModelSpec(m), api: "pi-native-agy"}));
+        if (!models.length) throw new Error("Empty Antigravity catalog");
+        await Bun.write("models.json",JSON.stringify(models,null,2)+"\n")'
+  lock:
+    cmds:
+      - cargo generate-lockfile --offline
+  build:
+    cmds:
+      - cargo build --locked
+  release:
+    cmds:
+      - cargo build --release --locked
   check:
     cmds:
+      - cargo fmt --check
+      - cargo clippy --locked --all-targets -- -D warnings
       - bun run tsgo --noEmit
       - bun run oxfmt --check src
   fmt:
     cmds:
+      - cargo fmt
       - bun run oxfmt --write src
   serve:
     dotenv: ['.env']
     cmds:
-      - exec bun src/main.ts {{.CLI_ARGS}}
+      - exec ./target/debug/pi-native-agy {{.CLI_ARGS}}
   models:
     dotenv: ['.env']
     cmds:
@@ -37,7 +57,7 @@ tasks:
   run:
     dotenv: ['.env']
     cmds:
-      - omp --no-extensions -e ./src/plugin.ts {{.CLI_ARGS}}
+      - omp --no-extensions -e ./src/plugin.ts --system-prompt-template "${PI_NATIVE_AGY_PROMPT:-$HOME/.omp/agent/prompts/antigravity.md}" {{.CLI_ARGS}}
   link:
     cmds:
       - omp plugin link .

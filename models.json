@@ -1,0 +1,265 @@
+[
+  {
+    "id": "claude-opus-5-5",
+    "name": "Claude Opus 5.5",
+    "api": "pi-native-agy",
+    "provider": "antigravity-cli",
+    "reasoning": true,
+    "thinking": {
+      "defaultLevel": "medium",
+      "efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "mode": "effort",
+      "prefixBinding": true
+    },
+    "input": [
+      "text",
+      "image"
+    ],
+    "contextWindow": 1000000,
+    "maxTokens": 128000,
+    "cost": {
+      "cacheRead": 0.2,
+      "cacheWrite": 5,
+      "input": 4,
+      "output": 20
+    },
+    "supportsTools": true
+  },
+  {
+    "id": "claude-sonnet-5-5",
+    "name": "Claude Sonnet 5.5",
+    "api": "pi-native-agy",
+    "provider": "antigravity-cli",
+    "reasoning": true,
+    "thinking": {
+      "defaultLevel": "medium",
+      "efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "mode": "effort",
+      "prefixBinding": true
+    },
+    "input": [
+      "text",
+      "image"
+    ],
+    "contextWindow": 1000000,
+    "maxTokens": 128000,
+    "cost": {
+      "cacheRead": 0.1,
+      "cacheWrite": 2.5,
+      "input": 2,
+      "output": 10
+    },
+    "supportsTools": true
+  },
+  {
+    "id": "gemini-3.8-flash",
+    "name": "Gemini 3.8 Flash",
+    "api": "pi-native-agy",
+    "provider": "antigravity-cli",
+    "reasoning": true,
+    "thinking": {
+      "defaultLevel": "medium",
+      "efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "mode": "effort",
+      "requiresEffort": true
+    },
+    "input": [
+      "text",
+      "image"
+    ],
+    "contextWindow": 1048576,
+    "maxTokens": 65536,
+    "cost": {
+      "cacheRead": 0.15,
+      "cacheWrite": 0,
+      "input": 1.5,
+      "output": 7.5
+    },
+    "supportsTools": true
+  },
+  {
+    "id": "gemini-4-argon",
+    "name": "Gemini 4 Argon",
+    "api": "pi-native-agy",
+    "provider": "antigravity-cli",
+    "reasoning": true,
+    "thinking": {
+      "defaultLevel": "medium",
+      "efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "mode": "effort",
+      "requiresEffort": true
+    },
+    "input": [
+      "text",
+      "image"
+    ],
+    "contextWindow": 1048576,
+    "maxTokens": 65536,
+    "cost": {
+      "cacheRead": 0.2,
+      "cacheWrite": 0,
+      "input": 4,
+      "output": 20
+    },
+    "supportsTools": true
+  },
+  {
+    "id": "gemini-4-carbon",
+    "name": "Gemini 4 Carbon",
+    "api": "pi-native-agy",
+    "provider": "antigravity-cli",
+    "reasoning": true,
+    "thinking": {
+      "defaultLevel": "medium",
+      "efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "mode": "effort",
+      "requiresEffort": true
+    },
+    "input": [
+      "text",
+      "image"
+    ],
+    "contextWindow": 1048576,
+    "maxTokens": 262144,
+    "cost": {
+      "cacheRead": 0.2,
+      "cacheWrite": 0,
+      "input": 4,
+      "output": 20
+    },
+    "supportsTools": true
+  },
+  {
+    "id": "gemini-4-hydrogen",
+    "name": "Gemini 4 Hydrogen",
+    "api": "pi-native-agy",
+    "provider": "antigravity-cli",
+    "reasoning": true,
+    "thinking": {
+      "defaultLevel": "medium",
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "mode": "effort",
+      "requiresEffort": true
+    },
+    "input": [
+      "text",
+      "image"
+    ],
+    "contextWindow": 1048576,
+    "maxTokens": 262144,
+    "cost": {
+      "cacheRead": 0.075,
+      "cacheWrite": 0,
+      "input": 1.5,
+      "output": 7.5
+    },
+    "supportsTools": true
+  },
+  {
+    "id": "gemini-4-neon",
+    "name": "Gemini 4 Neon",
+    "api": "pi-native-agy",
+    "provider": "antigravity-cli",
+    "reasoning": true,
+    "thinking": {
+      "defaultLevel": "high",
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "mode": "effort",
+      "requiresEffort": true
+    },
+    "input": [
+      "text",
+      "image"
+    ],
+    "contextWindow": 1048576,
+    "maxTokens": 262144,
+    "cost": {
+      "cacheRead": 0.15,
+      "cacheWrite": 0,
+      "input": 3,
+      "output": 15
+    },
+    "supportsTools": true
+  },
+  {
+    "id": "gemini-helium",
+    "name": "Gemini Helium",
+    "api": "pi-native-agy",
+    "provider": "antigravity-cli",
+    "reasoning": true,
+    "thinking": {
+      "defaultLevel": "high",
+      "efforts": [
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "mode": "effort",
+      "requiresEffort": true
+    },
+    "input": [
+      "text",
+      "image"
+    ],
+    "contextWindow": 1048576,
+    "maxTokens": 262144,
+    "cost": {
+      "cacheRead": 0.075,
+      "cacheWrite": 0,
+      "input": 1.5,
+      "output": 7.5
+    },
+    "supportsTools": true
+  },
+  {
+    "id": "gpt-oss-120b-medium",
+    "name": "GPT-OSS 120B (Medium)",
+    "api": "pi-native-agy",
+    "provider": "antigravity-cli",
+    "reasoning": false,
+    "input": [
+      "text"
+    ],
+    "contextWindow": 131072,
+    "maxTokens": 32768,
+    "cost": {
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "input": 0.09,
+      "output": 0.36
+    },
+    "supportsTools": true
+  }
+]
