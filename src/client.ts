@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { streamPiNative } from "@oh-my-pi/pi-ai/providers/pi-native-client";
@@ -6,7 +7,13 @@ import { accessGrant } from "./grant";
 let ready: Promise<string> | undefined;
 
 function start() {
-  const child = Bun.spawn(["bun", "--no-env-file", join(import.meta.dir, "main.ts"), "--child"], {
+  const release = join(import.meta.dir, "../target/release/pi-native-agy");
+  const debug = join(import.meta.dir, "../target/debug/pi-native-agy");
+  const binary = process.env.PI_NATIVE_AGY_PROXY || (existsSync(release) ? release : debug);
+  if (!existsSync(binary)) {
+    throw new Error("Missing pi-native-agy binary. Run task release in the plugin directory.");
+  }
+  const child = Bun.spawn([binary, "--child"], {
     cwd: import.meta.dir,
     stdin: "pipe",
     stdout: "pipe",

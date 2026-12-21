@@ -4,7 +4,6 @@
   "type": "module",
   "private": true,
   "description": "Pi-native streaming proxy for the Antigravity CLI",
-  "bin": { "pi-native-agy": "./src/main.ts" },
   "omp": {
     "name": "pi-native-agy",
     "version": "0.1.0",
@@ -12,8 +11,7 @@
   },
   "dependencies": {
     "@oh-my-pi/pi-ai": "19.8.7",
-    "@oh-my-pi/pi-catalog": "19.8.7",
-    "@oh-my-pi/pi-utils": "19.8.7"
+    "@oh-my-pi/pi-catalog": "19.8.7"
   },
   "devDependencies": {
     "@oh-my-pi/pi-coding-agent": "19.8.7",

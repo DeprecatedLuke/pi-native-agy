@@ -47,6 +47,7 @@ tasks:
       - cargo fmt
       - bun run oxfmt --write src
   serve:
+    deps: [build]
     dotenv: ['.env']
     cmds:
       - exec ./target/debug/pi-native-agy {{.CLI_ARGS}}
@@ -55,9 +56,13 @@ tasks:
     cmds:
       - omp models antigravity-cli --no-extensions -e ./src/plugin.ts --json
   run:
+    deps: [build]
+    env:
+      PI_NATIVE_AGY_PROXY: '{{.TASKFILE_DIR}}/target/debug/pi-native-agy'
     dotenv: ['.env']
     cmds:
       - omp --no-extensions -e ./src/plugin.ts --system-prompt-template "${PI_NATIVE_AGY_PROMPT:-$HOME/.omp/agent/prompts/antigravity.md}" {{.CLI_ARGS}}
   link:
+    deps: [release]
     cmds:
       - omp plugin link .

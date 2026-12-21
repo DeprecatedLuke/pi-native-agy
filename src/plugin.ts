@@ -1,11 +1,12 @@
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry/registry";
 import { streamPiNative } from "@oh-my-pi/pi-ai/providers/pi-native-client";
+import { normalizeSchemaForGoogle, toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { api, models, provider } from "./catalog";
 import { stream } from "./client";
 
 export default function piNativeAgy(pi: ExtensionAPI) {
-  const url = process.env.PI_NATIVE_AGY_URL?.trim();
+  const url = process.env.PI_NATIVE_AGY_URL?.trim() || undefined;
   const token = process.env.PI_NATIVE_AGY_TOKEN?.trim();
   if (url && (!/^http:\/\/127\.0\.0\.1:\d+\/?$/.test(url) || !token)) {
     throw new Error("Set PI_NATIVE_AGY_URL=http://127.0.0.1:PORT and PI_NATIVE_AGY_TOKEN together");
@@ -34,19 +35,27 @@ export default function piNativeAgy(pi: ExtensionAPI) {
             JSON.stringify({
               token: c.access,
               expiresAt: c.expires,
-              refreshToken: c.refresh,
-              email: c.email,
-              accountId: c.accountId,
+              // Keep long-lived credentials in omp's auth storage.
             }),
         },
-    streamSimple: url
-      ? (model, context, options) =>
-          streamPiNative({ ...model, baseUrl, headers: undefined }, context, {
-            ...options,
-            apiKey: token,
-            fetch: (input, init) => fetch(input, { ...init, redirect: "error" }),
-          })
-      : stream,
+    streamSimple(model, context, options) {
+      // ArkType and Zod tools are executable objects, not JSON Schema. Convert
+      // before the pi-native client serializes the context, on both transports.
+      const wire = {
+        ...context,
+        tools: context.tools?.map((tool) => ({
+          name: tool.name,
+          description: tool.description,
+          parameters: normalizeSchemaForGoogle(toolWireSchema(tool)) as typeof tool.parameters,
+        })),
+      };
+      if (!url) return stream(model, wire, options);
+      return streamPiNative({ ...model, baseUrl, headers: undefined }, wire, {
+        ...options,
+        apiKey: token,
+        fetch: (input, init) => fetch(input, { ...init, redirect: "error" }),
+      });
+    },
   });
   // An explicit --model can resolve against the bundled catalog before
   // extension registration. Rebind that selection to the native row.
