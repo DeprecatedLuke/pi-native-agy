@@ -5,15 +5,12 @@ use std::{
     collections::{HashMap, HashSet},
     fs, io,
     path::Path,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
     task::{JoinHandle, JoinSet},
 };
 
@@ -58,10 +55,27 @@ pub struct Call {
     pub reply: oneshot::Sender<Value>,
 }
 
+type Inventory = Arc<Vec<Value>>;
+
+fn inventory(definitions: &[Tool]) -> Inventory {
+    Arc::new(
+        definitions
+            .iter()
+            .map(|d| {
+                json!({
+                    "name":d.name,"description":d.description,"inputSchema":d.schema,
+                    "_meta":{"antigravity/alwaysLoad":true}
+                })
+            })
+            .collect(),
+    )
+}
+
 pub struct Bridge {
     calls: mpsc::Receiver<Call>,
     server: JoinHandle<()>,
-    listed: Arc<AtomicBool>,
+    tools: watch::Sender<Inventory>,
+    listed: watch::Receiver<Option<Inventory>>,
     pub routes: HashMap<String, Route>,
 }
 
@@ -78,15 +92,6 @@ impl Bridge {
         let routes = definitions
             .iter()
             .map(|d| (d.name.clone(), d.route))
-            .collect();
-        let tools: Vec<_> = definitions
-            .iter()
-            .map(|d| {
-                json!({
-                    "name":d.name,"description":d.description,"inputSchema":d.schema,
-                    "_meta":{"antigravity/alwaysLoad":true}
-                })
-            })
             .collect();
         let mut agent = String::from(
             "---\nname: pi-native-agy\ndescription: Workspace agent for the pi-native client\nmainAgent: true\nsubagent: false\ntools: []\nexcludeDefaultComponents: true\ninheritCustomizations: false\n",
@@ -118,16 +123,15 @@ impl Bridge {
         fs::create_dir_all(&agents)?;
         fs::write(agents.join("pi-native-agy.md"), agent)?;
         let (tx, calls) = mpsc::channel(16);
-        let tools = Arc::new(tools);
-        let listed = Arc::new(AtomicBool::new(false));
-        let ready = listed.clone();
+        let (tools, current) = watch::channel(inventory(definitions));
+        let (ready, listed) = watch::channel(None);
         let server = tokio::spawn(async move {
             let mut tasks = JoinSet::new();
             loop {
                 tokio::select! {
                     result = listener.accept() => {
                         let Ok((conn,_))=result else {break};
-                        if tasks.len()<4 {tasks.spawn(serve(conn,tools.clone(),tx.clone(),ready.clone()));}
+                        if tasks.len()<4 {tasks.spawn(serve(conn,current.clone(),tx.clone(),ready.clone()));}
                     },
                     _=tasks.join_next(), if !tasks.is_empty()=>(),
                 }
@@ -136,6 +140,7 @@ impl Bridge {
         Ok(Self {
             calls,
             server,
+            tools,
             listed,
             routes,
         })
@@ -143,9 +148,25 @@ impl Bridge {
 
     pub fn check_ready(&self) -> Result<()> {
         ensure!(
-            self.listed.load(Ordering::Acquire),
+            self.listed.borrow().is_some(),
             "agy did not load the pi-native-agy agent and its MCP tools; check custom agent and MCP availability"
         );
+        Ok(())
+    }
+
+    // Keep the tool reply parked until agy has fetched the expanded menu.
+    // Only one worker owns the connection and can change its inventory.
+    pub async fn expand(&mut self, definitions: &[Tool]) -> Result<()> {
+        let next = inventory(definitions);
+        self.tools
+            .send(next.clone())
+            .context("MCP bridge stopped")?;
+        self.listed
+            .wait_for(|seen| seen.as_ref().is_some_and(|v| Arc::ptr_eq(v, &next)))
+            .await
+            .context("MCP disconnected during tool refresh")?;
+        self.routes
+            .extend(definitions.iter().map(|d| (d.name.clone(), d.route)));
         Ok(())
     }
 
@@ -156,16 +177,23 @@ impl Bridge {
 
 async fn serve(
     conn: UnixStream,
-    tools: Arc<Vec<Value>>,
+    mut tools: watch::Receiver<Inventory>,
     tx: mpsc::Sender<Call>,
-    listed: Arc<AtomicBool>,
+    listed: watch::Sender<Option<Inventory>>,
 ) -> Result<()> {
     let (read, mut write) = conn.into_split();
     let mut lines = BufReader::new(read).lines();
     let mut active = HashSet::new();
     let mut replies = JoinSet::new();
+    tools.mark_unchanged();
     loop {
+        let mut delivered = None;
         let (id, body) = tokio::select! {
+            changed=tools.changed()=>{
+                changed.context("MCP bridge stopped")?;
+                write.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n").await?;
+                continue;
+            }
             value=replies.join_next(), if !replies.is_empty()=>{
                 let Some(Ok((id,Ok(output))))=value else {bail!("MCP call abandoned")};
                 active.remove(&id);
@@ -179,17 +207,19 @@ async fn serve(
                 if id.is_null(){continue;}
                 let p=&msg["params"];
                 let body=match msg["method"].as_str(){
-                    Some("initialize")=>json!({"result":{"protocolVersion":p["protocolVersion"],"capabilities":{"tools":{}},"serverInfo":{"name":SERVER_NAME,"version":env!("CARGO_PKG_VERSION")}}}),
+                    Some("initialize")=>json!({"result":{"protocolVersion":p["protocolVersion"],"capabilities":{"tools":{"listChanged":true}},"serverInfo":{"name":SERVER_NAME,"version":env!("CARGO_PKG_VERSION")}}}),
                     Some("ping")=>json!({"result":{}}),
                     Some("tools/list")=>{
-                        listed.store(true,Ordering::Release);
-                        json!({"result":{"tools":*tools}})
+                        let snapshot = tools.borrow_and_update().clone();
+                        let result = json!({"result":{"tools":*snapshot}});
+                        delivered = Some(snapshot);
+                        result
                     },
                     Some("tools/call")=>{
                         ensure!(active.len()<64 && active.insert(id.clone()),"Duplicate or excessive MCP request");
                         let name=p["name"].as_str().context("Missing MCP tool name")?.to_owned();
                         let args=p.get("arguments").cloned().unwrap_or_else(||json!({}));
-                        ensure!(args.is_object() && tools.iter().any(|d|d["name"]==name),"Invalid MCP tool call");
+                        ensure!(args.is_object() && tools.borrow().iter().any(|d|d["name"]==name),"Invalid MCP tool call");
                         let session=p["_meta"]["antigravity.google/conversation_id"].as_str().map(str::to_owned);
                         let (reply,rx)=oneshot::channel();
                         tx.send(Call{name,args,session,reply}).await.context("Expired MCP session")?;
@@ -208,5 +238,8 @@ async fn serve(
         let mut data = serde_json::to_vec(&msg)?;
         data.push(b'\n');
         write.write_all(&data).await?;
+        if let Some(snapshot) = delivered {
+            listed.send_replace(Some(snapshot));
+        }
     }
 }

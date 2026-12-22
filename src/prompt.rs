@@ -43,6 +43,92 @@ pub fn fingerprint(entry: &Value) -> Result<Fingerprint> {
     Ok(hash.finalize().into())
 }
 
+// omp inserts one zero-width space in front of an edit operation when
+// quoting it in history. Only undo that precise grammar for comparison.
+fn restore_headers(text: &str) -> String {
+    let mut spans = text.split("@@\u{200b}");
+    let mut out = spans.next().unwrap().to_owned();
+    for span in spans {
+        out.push_str("@@");
+        let op = span
+            .trim_start_matches('\u{200b}')
+            .strip_prefix(':')
+            .and_then(|s| {
+                s.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .next()
+            });
+        if !matches!(
+            op,
+            Some("open" | "find" | "rep" | "repn" | "before" | "after")
+        ) {
+            out.push('\u{200b}');
+        }
+        out.push_str(span);
+    }
+    out
+}
+
+// Only the just-emitted answer can be newly rewritten. Compare against
+// the exact text we sent; never change the transcript used for cold replay.
+pub fn matches_rewritten_answer(entry: &Value, expected: &Fingerprint) -> bool {
+    if entry["role"] != "model" {
+        return false;
+    }
+    let mut restored = entry.clone();
+    let Some(parts) = restored["parts"].as_array_mut() else {
+        return false;
+    };
+    for part in parts {
+        if part["thought"] != true
+            && let Some(Value::String(text)) = part.get_mut("text")
+            && text.contains("@@\u{200b}")
+        {
+            *text = restore_headers(text);
+        }
+    }
+    let matches = |v: &Value| fingerprint(v).is_ok_and(|id| id == *expected);
+    if matches(&restored) {
+        return true;
+    }
+    // The omp stream scanner can split inline reasoning out of a text
+    // block. Rejoining is only a candidate for the digest, never for output.
+    let parts = restored["parts"].as_array().unwrap();
+    if !parts.iter().any(|p| p["thought"] == true) {
+        return false;
+    }
+    for (open, close) in [
+        ("<think>", "</think>"),
+        ("<thinking>", "</thinking>"),
+        ("```thinking\n", "```"),
+    ] {
+        let mut joined = Vec::new();
+        let mut block = String::new();
+        for part in parts {
+            if let Some(text) = part["text"].as_str() {
+                if part["thought"] == true {
+                    block.push_str(open);
+                    block.push_str(text);
+                    block.push_str(close);
+                } else {
+                    block.push_str(text);
+                }
+            } else {
+                if !block.is_empty() {
+                    joined.push(json!({"text":std::mem::take(&mut block)}));
+                }
+                joined.push(part.clone());
+            }
+        }
+        if !block.is_empty() {
+            joined.push(json!({"text":block}));
+        }
+        if matches(&json!({"role":"model","parts":joined})) {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn assistant(message: &Value) -> Result<Option<Fingerprint>> {
     let mut parts = Vec::new();
     for block in message["content"]

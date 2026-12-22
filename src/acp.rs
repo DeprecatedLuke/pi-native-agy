@@ -430,7 +430,9 @@ impl Pool {
     pub fn take(&self, key: [u8; 32], matches: impl Fn(&Worker) -> bool) -> Option<Worker> {
         let mut q = self.idle.lock().unwrap();
         q.retain_mut(Idle::live);
-        let i = q.iter().rposition(|w| w.key == key && matches(&w.worker))?;
+        let i = q.iter().rposition(|w| {
+            (w.key == key || w.worker.state.can_expand(key)) && matches(&w.worker)
+        })?;
         Some(q.remove(i)?.worker)
     }
 

@@ -509,6 +509,36 @@ async fn generated_warning_precedes_the_lookup_in_the_same_turn() -> Result<()> 
     Ok(())
 }
 
+#[tokio::test]
+async fn mcp_markup_defused_assistant_text_preserves_the_parked_lookup() -> Result<()> {
+    const HEADER: &str = "The header is @@:open";
+    let g = Gateway::start(|n| match n {
+        1 => finished("STOP", &[json!({"text":HEADER}), lookup_part("call-a")]),
+        _ => text_response("Lookup complete."),
+    })
+    .await?;
+    let mut context = lookup_context();
+    let mut message = g.turn(&context, "toolUse").await?;
+    let text = message["content"][0]["text"]
+        .as_str()
+        .context("missing header")?;
+    assert_eq!(text.trim_end(), HEADER);
+    message["content"][0]["text"] = json!(text.replace("@@:", "@@\u{200b}:"));
+    let call = &message["content"][1];
+    assert_eq!(call["name"], "lookup");
+    let id = call["id"].as_str().context("missing lookup id")?;
+    let result = tool_result(id, "lookup", "header record");
+    context["markupDefused"] = json!(true);
+    context["messages"]
+        .as_array_mut()
+        .unwrap()
+        .extend([message, result]);
+    g.turn(&context, "stop").await?;
+    let requests = g.finish_pair().await?;
+    check_lookup_response(&requests[1], "header record");
+    Ok(())
+}
+
 async fn with_lookup_result(g: &Gateway, result: &str) -> Result<Value> {
     let mut context = lookup_context();
     answer_lookup(g, &mut context, result, 1).await?;
@@ -1020,6 +1050,93 @@ async fn mcp_forced_read_resumes_under_auto_with_the_same_read_only_inventory() 
     };
     let read = client_tool("read", json!({"path":{"type":"string"}}), &["path"]);
     check_aliases(vec![read], options, &read_cases()).await
+}
+
+#[tokio::test]
+async fn mcp_forced_read_batch_resumes_under_auto_and_expands_on_next_user_turn() -> Result<()> {
+    let g = Gateway::start(|n| {
+        let read = |id: &str, path: &str| {
+            json!({"functionCall":{
+                "id":id,"name":"mcp_ide-tools_read_file",
+                "args":{"AbsolutePath":path,"toolSummary":"Read source file"}
+            }})
+        };
+        match n {
+            1 => finished(
+                "STOP",
+                &[read("read-a", "/repo/a"), read("read-b", "/repo/b")],
+            ),
+            2 => text_response("Read both files."),
+            3 => finished(
+                "STOP",
+                &[json!({"functionCall":{
+                    "id":"search","name":"mcp_ide-tools_grep_search",
+                    "args":{"SearchPath":"/repo","Query":"needle","toolSummary":"Search for needle"}
+                }})],
+            ),
+            _ => text_response("Search complete."),
+        }
+    })
+    .await?;
+    let mut tools = alias_tools();
+    tools.retain(|t| t["name"] == "read" || t["name"] == "grep");
+    let mut context =
+        json!({"tools":tools,"messages":[{"role":"user","content":"Read both files."}]});
+    let auto = json!({"toolChoice":"auto"});
+    let mut options = force_read();
+    let mut reads = std::collections::HashMap::from([("/repo/a", "alpha"), ("/repo/b", "beta")]);
+    while !reads.is_empty() {
+        let message = g.turn_with_options(&context, "toolUse", options).await?;
+        options = auto.clone();
+        let mut results = Vec::new();
+        for call in message["content"].as_array().unwrap() {
+            assert_eq!(call["type"], "toolCall");
+            assert_eq!(call["name"], "read");
+            let id = call["id"].as_str().context("missing read id")?;
+            let path = call["arguments"]["path"]
+                .as_str()
+                .context("missing read path")?;
+            let output = reads.remove(path).context("unexpected or repeated read")?;
+            results.push(tool_result(id, "read", output));
+        }
+        assert!(!results.is_empty(), "missing sibling read");
+        let messages = context["messages"].as_array_mut().unwrap();
+        messages.push(message);
+        messages.extend(results);
+    }
+    let done = g.turn_with_options(&context, "stop", auto.clone()).await?;
+    assert_eq!(done["content"][0]["text"], "Read both files.");
+    context["messages"]
+        .as_array_mut()
+        .unwrap()
+        .extend([done, json!({"role":"user","content":"Search for needle."})]);
+    let search = g
+        .turn_with_options(&context, "toolUse", auto.clone())
+        .await?;
+    answer_tool(
+        &mut context,
+        search,
+        "grep",
+        &json!({"pattern":"needle","path":"/repo"}),
+        "a:1:needle",
+    )?;
+    let done = g.turn_with_options(&context, "stop", auto).await?;
+    assert_eq!(done["content"][0]["text"], "Search complete.");
+
+    let requests = g.finish_session().await?;
+    assert_eq!(requests.len(), 4);
+    check_declarations(&requests[0], &read_cases());
+    assert_eq!(responses(&requests[1]).count(), 2);
+    for (id, text) in [("read-a", "alpha"), ("read-b", "beta")] {
+        let reply = batch_response(&requests[1], id, "mcp_ide-tools_read_file");
+        assert_eq!(reply, &json!({"output":text}));
+    }
+    // agy snapshots the menu for an active prompt. Only the next prompt must expand.
+    assert_eq!(prompt(&requests[2]), Some("Search for needle."));
+    assert!(client_declarations(&requests[2]).any(|d| d["name"] == "mcp_ide-tools_grep_search"));
+    let result = batch_response(&requests[3], "search", "mcp_ide-tools_grep_search");
+    assert_eq!(result, &json!({"output":"a:1:needle"}));
+    Ok(())
 }
 
 #[tokio::test]

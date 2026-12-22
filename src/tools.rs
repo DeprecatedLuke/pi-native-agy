@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 // The route is part of worker identity, but never sent to MCP. A native tool
 // called read_file is distinct from the adapter over omp's read tool.
-#[derive(Serialize)]
+#[derive(PartialEq, Serialize)]
 pub struct Tool {
     pub name: String,
     pub description: String,
@@ -13,7 +13,7 @@ pub struct Tool {
     pub route: Route,
 }
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, PartialEq, Serialize)]
 pub enum Route {
     Native,
     ReadFile,

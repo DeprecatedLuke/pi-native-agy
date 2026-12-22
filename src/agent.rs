@@ -33,6 +33,7 @@ struct Pending {
 pub struct State {
     prefix: Vec<Fingerprint>,
     pending: Option<Pending>,
+    automatic: Option<Fingerprint>,
     announced: VecDeque<Announcement>,
     answered: HashMap<String, (Fingerprint, Value)>,
     occupied: Option<u64>,
@@ -41,6 +42,10 @@ pub struct State {
 impl State {
     pub fn parked(&self) -> bool {
         self.pending.is_some()
+    }
+
+    pub fn can_expand(&self, key: Fingerprint) -> bool {
+        self.parked() && self.automatic == Some(key)
     }
 
     pub fn connected(&self) -> bool {
@@ -67,8 +72,16 @@ impl State {
             .map_err(|_| anyhow::anyhow!("agy abandoned the MCP request"))
     }
 
-    fn accepts(&self, history: &[Fingerprint], entries: &[Value]) -> bool {
-        if history.len() <= self.prefix.len() || !history.starts_with(&self.prefix) {
+    fn accepts(&self, history: &[Fingerprint], entries: &[Value], defused: bool) -> bool {
+        let Some((answer, prior)) = self.prefix.split_last() else {
+            return false;
+        };
+        if history.len() <= self.prefix.len() || !history.starts_with(prior) {
+            return false;
+        }
+        if history[prior.len()] != *answer
+            && !(defused && prompt::matches_rewritten_answer(&entries[prior.len()], answer))
+        {
             return false;
         }
         let tail = &entries[self.prefix.len()..];
@@ -581,12 +594,14 @@ pub async fn run(
     let policy = &body["toolConfig"]["functionCallingConfig"];
     let required = policy["mode"] == "ANY";
     let allowed = policy["allowedFunctionNames"].as_array();
-    let selected = body["tools"][0]["functionDeclarations"]
+    let declarations = body["tools"][0]["functionDeclarations"]
         .as_array()
         .into_iter()
-        .flatten()
-        .filter(|t| policy["mode"] != "NONE" && allowed.is_none_or(|a| a.contains(&t["name"])));
-    let tools = tools::bridge(selected);
+        .flatten();
+    let tools =
+        tools::bridge(declarations.clone().filter(|t| {
+            policy["mode"] != "NONE" && allowed.is_none_or(|a| a.contains(&t["name"]))
+        }));
     // A forced choice applies to one generation, not the lifetime of the
     // worker. The exposed inventory, not the one-shot hint, determines reuse.
     let mut hint = String::new();
@@ -598,8 +613,22 @@ pub async fn run(
             hint.push(' ');
         }
     }
-    let key = prompt::digest(&(session, model, &input.effort, &instructions, &tools))?;
-    let mut worker = match pool.take(key, |w| w.state.accepts(&history, entries)) {
+    let identity = |menu: &[tools::Tool]| {
+        prompt::digest(&(session, model, &input.effort, &instructions, menu))
+    };
+    let key = identity(&tools)?;
+    // A named choice temporarily hides the other tools. Permit only the
+    // original full inventory to resume it, never a remapped alias.
+    let mut automatic = None;
+    if allowed.is_some() {
+        let full = tools::bridge(declarations);
+        if full.len() > tools.len() && tools.iter().all(|t| full.contains(t)) {
+            automatic = Some(identity(&full)?);
+        }
+    }
+    let mut worker = match pool.take(key, |w| {
+        w.state.accepts(&history, entries, input.markup_defused)
+    }) {
         Some(worker) => worker,
         None => {
             let mut w = Worker::launch(pool, Some(&tools), instructions)?;
@@ -609,6 +638,13 @@ pub async fn run(
             w
         }
     };
+    if worker.state.can_expand(key) {
+        let bridge = worker.bridge.as_mut().context("Missing MCP bridge")?;
+        timeout(Duration::from_secs(5), bridge.expand(&tools))
+            .await
+            .context("agy did not refresh MCP tools after forced selection")??;
+    }
+    worker.state.automatic = automatic;
     let tail = &entries[worker.state.prefix.len()..];
     let mut resumed = false;
     if let Some(pending) = worker.state.pending.take() {

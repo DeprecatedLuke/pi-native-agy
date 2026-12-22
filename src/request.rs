@@ -9,6 +9,7 @@ pub struct Input {
     pub effort: String,
     pub hide_thinking: bool,
     pub accept_empty: bool,
+    pub markup_defused: bool,
 }
 
 pub fn signature(value: &Value) -> Option<&str> {
@@ -193,6 +194,7 @@ fn contents(messages: &[Value], model: &Value) -> Result<Vec<Value>> {
                     && message["model"] == model["id"];
                 for block in content.as_array().context("Invalid assistant content")? {
                     if interrupted
+                        && !(message["stopReason"] == "length" && block["type"] == "text")
                         && (block["type"] != "toolCall"
                             || !results
                                 .paired
@@ -395,5 +397,6 @@ pub fn build(context: &Value, opts: &Value, model: &Value, wire_fixture: bool) -
         effort: effort(opts),
         hide_thinking: opts["hideThinkingSummary"] == true,
         accept_empty: opts["acceptEmptyResponse"] == true,
+        markup_defused: context["markupDefused"] == true,
     })
 }
