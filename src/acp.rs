@@ -126,9 +126,12 @@ impl Worker {
                 } else if method == "session/update"
                     && msg["params"]["update"]["sessionUpdate"] == "agent_message_chunk"
                     && let Some(text) = msg["params"]["update"]["content"]["text"].as_str()
-                    && self.notice.len() < 2048
                 {
-                    self.notice.extend(text.chars().take(1024));
+                    self.notice.push_str(text);
+                    ensure!(
+                        self.notice.len() <= 1024 * 1024,
+                        "ACP diagnostic exceeded 1 MiB"
+                    );
                 }
                 continue;
             }
@@ -147,7 +150,7 @@ impl Worker {
         bail!("agy exited during {method}")
     }
 
-    async fn configure(&mut self, model: &str, effort: &str) -> Result<()> {
+    async fn initialize(&mut self) -> Result<Value> {
         self.rpc(
             "initialize",
             json!({
@@ -159,7 +162,7 @@ impl Worker {
             }),
         )
         .await?;
-        let mut session = self
+        let session = self
             .rpc(
                 "session/new",
                 json!({"cwd":self.dir.path(),"mcpServers":[]}),
@@ -173,17 +176,14 @@ impl Worker {
             .as_str()
             .context("Missing ACP sessionId")?
             .to_owned();
-        let models = option(&session, "model").context("agy supplied no model list")?;
-        let value = if offers(models, model) {
-            model.to_owned()
-        } else {
-            format!("{model}-{effort}")
-        };
-        ensure!(
-            offers(models, &value),
-            "agy does not offer {value} for this login"
-        );
-        if models["currentValue"] != value {
+        option(&session, "model").context("agy supplied no model list")?;
+        Ok(session)
+    }
+
+    async fn select(&mut self, mut session: Value, value: &str) -> Result<Value> {
+        if option(&session, "model").context("Missing agy model selection")?["currentValue"]
+            != value
+        {
             session = self
                 .rpc(
                     "session/set_config_option",
@@ -191,22 +191,89 @@ impl Worker {
                 )
                 .await?;
         }
-        if value == model
-            && !effort.is_empty()
-            && let Some(levels) = option(&session, "thought_level")
-            && levels["currentValue"] != effort
-        {
-            ensure!(
-                offers(levels, effort),
-                "agy does not offer {model} at {effort}"
-            );
-            self.rpc(
-                "session/set_config_option",
-                json!({"sessionId":self.session,"configId":"thought_level","value":effort}),
-            )
-            .await?;
+        ensure!(
+            option(&session, "model").is_some_and(|o| o["currentValue"] == value),
+            "agy did not select requested model {value}"
+        );
+        Ok(session)
+    }
+
+    async fn configure(&mut self, model: &str, effort: &str) -> Result<()> {
+        let session = self.initialize().await?;
+        let models = option(&session, "model").unwrap();
+        let value = select_model(models, model, effort)
+            .with_context(|| format!("agy does not offer {model} at {effort} for this login"))?;
+        let session = self.select(session, &value).await?;
+        // A suffixed model already represents the exact effort. Do not turn
+        // an explicit off into low, or accept an ignored level as a success.
+        if value == model && !effort.is_empty() {
+            let levels = option(&session, "thought_level").with_context(|| {
+                format!("agy does not expose adjustable effort for {model} (requested {effort})")
+            })?;
+            let level = choices(levels)
+                .find(|v| normalize_level(v) == normalize_level(effort))
+                .with_context(|| format!("agy does not offer {model} at {effort}"))?;
+            if levels["currentValue"] != level {
+                let updated = self
+                    .rpc(
+                        "session/set_config_option",
+                        json!({"sessionId":self.session,"configId":"thought_level","value":level}),
+                    )
+                    .await?;
+                ensure!(
+                    option(&updated, "thought_level").is_some_and(|o| o["currentValue"] == level),
+                    "agy did not select {model} at {effort}"
+                );
+            }
         }
         Ok(())
+    }
+
+    async fn catalog(&mut self, manifest: &[Value]) -> Result<Vec<Value>> {
+        let mut session = self.initialize().await?;
+        let models = option(&session, "model").unwrap().clone();
+        let mut roster = Vec::new();
+        for model in manifest {
+            let id = model["id"].as_str().context("Invalid manifest id")?;
+            let Some(value) = select_model(&models, id, "") else {
+                continue;
+            };
+            let mut row = model.clone();
+            let mut levels = Vec::new();
+            let mut current = None;
+            if value == id {
+                session = self.select(session, id).await?;
+                if let Some(o) = option(&session, "thought_level") {
+                    levels.extend(choices(o).map(|s| normalize_level(s).to_owned()));
+                    current = o["currentValue"]
+                        .as_str()
+                        .map(|s| normalize_level(s).to_owned());
+                }
+            }
+            for key in choices(&models) {
+                if let Some(s) = variant(key, id)
+                    && !levels.iter().any(|v| v == s)
+                {
+                    levels.push(s.to_owned());
+                }
+            }
+            if model["thinking"].is_object() {
+                if levels.is_empty() {
+                    row.as_object_mut().unwrap().remove("thinking");
+                } else {
+                    levels.sort_by_key(|s| EFFORTS.iter().position(|v| v == s));
+                    let default = current
+                        .as_deref()
+                        .or(model["thinking"]["defaultLevel"].as_str())
+                        .filter(|s| levels.iter().any(|v| v == s))
+                        .unwrap_or(&levels[0]);
+                    row["thinking"]["defaultLevel"] = json!(default);
+                    row["thinking"]["efforts"] = json!(levels);
+                }
+            }
+            roster.push(row);
+        }
+        Ok(roster)
     }
 
     async fn dispatch(&mut self, model: &str, effort: &str) -> Result<Route> {
@@ -233,10 +300,39 @@ fn option<'a>(result: &'a Value, name: &str) -> Option<&'a Value> {
         .iter()
         .find(|o| o["id"] == name)
 }
-fn offers(option: &Value, value: &str) -> bool {
+
+const EFFORTS: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+fn normalize_level(s: &str) -> &str {
+    match s {
+        "none" => "off",
+        "extra" => "xhigh",
+        other => other,
+    }
+}
+fn choices(option: &Value) -> impl Iterator<Item = &str> {
     option["options"]
         .as_array()
-        .is_some_and(|a| a.iter().any(|o| o["value"] == value))
+        .into_iter()
+        .flatten()
+        .filter_map(|o| o["value"].as_str())
+}
+fn variant<'a>(value: &'a str, model: &str) -> Option<&'a str> {
+    let level = normalize_level(value.strip_prefix(model)?.strip_prefix('-')?);
+    EFFORTS.contains(&level).then_some(level)
+}
+fn select_model(models: &Value, model: &str, effort: &str) -> Option<String> {
+    let exact = choices(models).find(|s| variant(s, model) == Some(normalize_level(effort)));
+    let base = choices(models).find(|s| *s == model);
+    let chosen = exact.or(base).or_else(|| {
+        if !effort.is_empty() {
+            return None;
+        }
+        choices(models)
+            .filter(|s| variant(s, model).is_some())
+            .max_by_key(|s| models["currentValue"] == **s)
+    })?;
+    Some(chosen.to_owned())
 }
 
 struct Idle {
@@ -282,6 +378,21 @@ impl Pool {
             slots: Semaphore::new(12),
             idle,
         })
+    }
+
+    pub async fn catalog(&self, grant: Option<&Grant>, manifest: &[Value]) -> Result<Vec<Value>> {
+        let _slot = self
+            .slots
+            .try_acquire()
+            .context(StatusCode::SERVICE_UNAVAILABLE)?;
+        let mut worker = Worker::launch(self, grant).await?;
+        let result = timeout(Duration::from_secs(60), worker.catalog(manifest))
+            .await
+            .context(StatusCode::GATEWAY_TIMEOUT)?;
+        if let Some(status) = worker.relay.status() {
+            return Err(anyhow::anyhow!("agy account discovery failed").context(status));
+        }
+        result
     }
 
     pub async fn route(

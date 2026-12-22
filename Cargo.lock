@@ -847,6 +847,7 @@ dependencies = [
  "base64 0.22.1",
  "clap",
  "futures-util",
+ "httpdate",
  "reqwest",
  "serde",
  "serde_json",

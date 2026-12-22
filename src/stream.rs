@@ -1,81 +1,34 @@
-use crate::{Grant, acp::Pool, now_ms, relay::Route, request::Input};
+use crate::{
+    Grant,
+    acp::Pool,
+    now_ms,
+    relay::Route,
+    request::{Input, signature},
+    upstream,
+    usage::Usage,
+};
 use anyhow::{Context, Result, bail, ensure};
 use axum::response::sse::Event;
 use futures_util::TryStreamExt;
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
 use std::{
+    collections::{HashMap, HashSet},
     convert::Infallible,
-    io,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     sync::mpsc,
+    time::Instant,
 };
 use tokio_util::io::StreamReader;
 use uuid::Uuid;
 
 type Sender = mpsc::Sender<Result<Event, Infallible>>;
+const MAX_SEGMENTS: usize = 32;
+const FLUSH_INTERVAL: Duration = Duration::from_millis(50);
 
-#[derive(Default, Clone, Copy)]
-struct Counts {
-    input: u64,
-    output: u64,
-    thoughts: u64,
-    cache: u64,
-    total: u64,
-    context: u64,
-}
-impl Counts {
-    // Frames report cumulative usage within a segment, not deltas. A resumed
-    // segment is billed separately but already includes its prefix in context.
-    fn with_segment(self, m: &Value) -> Self {
-        let n = |key: &str| m[key].as_u64().unwrap_or(0);
-        let thoughts = n("thoughtsTokenCount");
-        let output = n("candidatesTokenCount") + thoughts;
-        let prompt = match n("promptTokenCount") {
-            0 => n("totalTokenCount").saturating_sub(output),
-            count => count,
-        };
-        let cache = prompt.min(n("cachedContentTokenCount"));
-        let context = match n("totalTokenCount") {
-            0 => prompt + output,
-            count => count,
-        };
-        Self {
-            input: self.input + prompt - cache,
-            output: self.output + output,
-            thoughts: self.thoughts + thoughts,
-            cache: self.cache + cache,
-            total: self.total + context,
-            context,
-        }
-    }
-    fn usage(&self, price: &Value) -> Value {
-        let cost =
-            |key: &str, n: u64| price[key].as_f64().unwrap_or_default() * n as f64 / 1_000_000.0;
-        let input = cost("input", self.input);
-        let output = cost("output", self.output);
-        let read = cost("cacheRead", self.cache);
-        json!({
-            "input": self.input,
-            "cacheRead": self.cache,
-            "cacheWrite": 0,
-            "output": self.output,
-            "reasoningTokens": self.thoughts,
-            "contextTokens": self.context,
-            "totalTokens": self.total,
-            "cost": {
-                "input": input, "output": output, "cacheRead": read, "cacheWrite": 0,
-                "total": input + output + read
-            }
-        })
-    }
-}
-
-// pi-native requires a full rolling snapshot on each delta. Borrow it so
-// serializing a delta doesn't also deep-copy the cumulative response.
 #[derive(serde::Serialize)]
 struct WireEvent<'a> {
     #[serde(flatten)]
@@ -84,137 +37,257 @@ struct WireEvent<'a> {
     partial: Option<&'a Value>,
 }
 
+enum Finish {
+    Stop,
+    Length,
+    Resume(String),
+    Malformed(String),
+}
+
 struct Turn<'a> {
     tx: Option<&'a Sender>,
     message: Value,
     started: Instant,
     open: Option<&'static str>,
-    finish: Option<String>,
-    continuation: Option<String>,
-    usage: Counts,
-    prior: Counts,
-    price: Value,
+    sent: usize,
+    flush_at: Option<Instant>,
+    usage: Usage,
+    price: &'a Value,
+    hide_thinking: bool,
+    // Everything from the first call onwards is private until the upstream
+    // commits the turn. Even a partial snapshot can trigger early dispatch.
+    staged: Vec<Value>,
+    calls: HashMap<String, usize>,
+    last_call: Option<usize>,
 }
+
 impl Turn<'_> {
-    async fn emit(&self, event: Value) -> Result<()> {
+    async fn emit(&self, fields: Value) -> Result<()> {
         if let Some(tx) = self.tx {
-            let terminal = matches!(event["type"].as_str(), Some("done" | "error"));
-            let wire = WireEvent {
-                fields: event,
+            let terminal = matches!(fields["type"].as_str(), Some("done" | "error"));
+            let event = WireEvent {
+                fields,
                 partial: (!terminal).then_some(&self.message),
             };
-            tx.send(Ok(Event::default().json_data(wire)?))
+            tx.send(Ok(Event::default().json_data(event)?))
                 .await
                 .map_err(|_| anyhow::anyhow!("Client disconnected"))?;
         }
         Ok(())
     }
-    async fn close_block(&mut self) -> Result<()> {
-        if let Some(kind) = self.open.take() {
-            let i = self.message["content"].as_array().unwrap().len() - 1;
-            self.emit(json!({
-                "type": format!("{kind}_end"),
-                "contentIndex": i,
-                "content": self.message["content"][i][kind]
-            }))
+
+    async fn flush(&mut self) -> Result<()> {
+        self.flush_at = None;
+        let Some(kind) = self.open else { return Ok(()) };
+        let i = self.message["content"].as_array().unwrap().len() - 1;
+        let text = self.message["content"][i][kind].as_str().unwrap();
+        if self.sent < text.len() {
+            self.emit(
+                json!({"type":format!("{kind}_delta"),"contentIndex":i,"delta":&text[self.sent..]}),
+            )
             .await?;
+            self.sent = text.len();
         }
         Ok(())
     }
-    async fn part(&mut self, p: &Value) -> Result<()> {
-        let sig = p["thoughtSignature"].as_str().filter(|s| !s.is_empty());
-        if let Some(call) = p.get("functionCall") {
+
+    async fn close_block(&mut self) -> Result<()> {
+        self.flush().await?;
+        if let Some(kind) = self.open.take() {
+            let i = self.message["content"].as_array().unwrap().len() - 1;
+            self.emit(json!({"type":format!("{kind}_end"),"contentIndex":i,"content":self.message["content"][i][kind]})).await?;
+        }
+        Ok(())
+    }
+
+    async fn publish(&mut self, mut block: Value) -> Result<()> {
+        let kind = match block["type"].as_str() {
+            Some("thinking") => "thinking",
+            Some("text") => "text",
+            Some("image") => "image",
+            Some("toolCall") => "toolCall",
+            _ => bail!("Unsupported output block"),
+        };
+        if self.open != Some(kind) {
             self.close_block().await?;
-            ensure!(
-                !call["willContinue"].as_bool().unwrap_or(false)
-                    && call.get("partialArgs").is_none(),
-                "Unexpected partial agy function call"
-            );
-            let name = call["name"]
-                .as_str()
-                .filter(|name| !name.is_empty())
-                .context("Function call omitted its name")?;
-            let args = call
-                .get("args")
-                .filter(|a| !a.is_null())
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-            ensure!(args.is_object(), "Invalid function arguments");
-            let blocks = self.message["content"].as_array_mut().unwrap();
-            let i = blocks.len();
-            let id = call["id"]
-                .as_str()
-                .filter(|s| !s.is_empty() && !blocks.iter().any(|b| b["id"] == *s))
-                .map(str::to_owned)
-                .unwrap_or_else(|| Uuid::new_v4().to_string());
-            let mut block = json!({"type":"toolCall","id":id,"name":name,"arguments":args});
-            if let Some(s) = sig {
-                block["thoughtSignature"] = json!(s);
-            }
+        }
+        let blocks = self.message["content"].as_array_mut().unwrap();
+        let i = blocks.len();
+        if kind == "toolCall" {
             blocks.push(block.clone());
             self.emit(json!({"type":"toolcall_start","contentIndex":i}))
                 .await?;
-            self.emit(json!({"type":"toolcall_delta","contentIndex":i,"delta":args.to_string()}))
-                .await?;
+            self.emit(json!({"type":"toolcall_delta","contentIndex":i,"delta":block["arguments"].to_string()})).await?;
             return self
                 .emit(json!({"type":"toolcall_end","contentIndex":i,"toolCall":block}))
                 .await;
         }
-        let text = p["text"].as_str().unwrap_or_default();
-        if text.is_empty() {
-            let Some(sig) = sig else { return Ok(()) };
-            // An unmarked trailing signature signs the preceding part. Opening
-            // an empty text block here would detach it from the thought.
-            if p["thought"] != true {
-                if let Some(kind) = self.open {
-                    let block = self.message["content"]
-                        .as_array_mut()
-                        .unwrap()
-                        .last_mut()
-                        .unwrap();
-                    block[format!("{kind}Signature")] = json!(sig);
-                }
-                return Ok(());
-            }
-        }
-        let kind = if p["thought"] == true {
-            "thinking"
-        } else {
-            "text"
-        };
-        let new = self.open != Some(kind);
-        if new {
-            self.close_block().await?;
-            self.open = Some(kind);
-        }
-        let blocks = self.message["content"].as_array_mut().unwrap();
-        if new {
-            let mut block = json!({"type":kind,(kind):""});
-            if kind == "thinking" {
-                block["summary"] = json!(true);
-            }
+        if kind == "image" {
             blocks.push(block);
+            return self.emit(json!({"type":"image_end","contentIndex":i,"content":self.message["content"][i]})).await;
         }
-        let i = blocks.len() - 1;
-        if let Some(s) = sig {
-            blocks[i][format!("{kind}Signature")] = json!(s);
-        }
-        if new {
+        let first = self.open.is_none();
+        if first {
+            self.open = Some(kind);
+            self.sent = 0;
+            let mut start = json!({"type":kind,(kind):""});
+            if kind == "thinking" {
+                start["summary"] = json!(true);
+            }
+            blocks.push(start);
             self.emit(json!({"type":format!("{kind}_start"),"contentIndex":i}))
                 .await?;
         }
-        if !text.is_empty() {
-            if let Value::String(value) = &mut self.message["content"][i][kind] {
-                value.push_str(text);
-            }
-            self.emit(json!({"type":format!("{kind}_delta"),"contentIndex":i,"delta":text}))
-                .await?;
+        let last = self.message["content"]
+            .as_array_mut()
+            .unwrap()
+            .last_mut()
+            .unwrap();
+        let sig = format!("{kind}Signature");
+        if let Some(v) = block.get_mut(&sig) {
+            last[&sig] = v.take();
+        }
+        let Value::String(text) = &mut last[kind] else {
+            unreachable!()
+        };
+        text.push_str(block[kind].as_str().unwrap());
+        // pi-native requires a full snapshot per event. Send the first token
+        // immediately, then group bursts by growth or time, whichever is first.
+        if first || text.len() - self.sent >= 1024.max(self.sent / 8) {
+            self.flush().await?;
+        } else if text.len() > self.sent {
+            self.flush_at
+                .get_or_insert_with(|| Instant::now() + FLUSH_INTERVAL);
         }
         Ok(())
     }
-    async fn frame(&mut self, data: &str) -> Result<()> {
-        if data.trim().is_empty() || data.trim() == "[DONE]" {
+
+    fn stage_call(&mut self, call: &Value, sig: Option<&str>) -> Result<()> {
+        ensure!(
+            call["willContinue"] != true && call.get("partialArgs").is_none(),
+            "Unexpected partial agy function call"
+        );
+        let name = call["name"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .context("Function call omitted its name")?;
+        let args = call
+            .get("args")
+            .filter(|a| !a.is_null())
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        ensure!(args.is_object(), "Invalid function arguments");
+        let id = call["id"]
+            .as_str()
+            .filter(|v| !v.trim().is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        let index = if let Some(&i) = self.calls.get(&id) {
+            let previous = &self.staged[i];
+            ensure!(
+                previous["name"] == name && previous["arguments"] == args,
+                "Conflicting tool call id {id}"
+            );
+            i
+        } else {
+            let i = self.staged.len();
+            self.staged
+                .push(json!({"type":"toolCall","id":id,"name":name,"arguments":args}));
+            self.calls.insert(id, i);
+            i
+        };
+        self.last_call = Some(index);
+        if let Some(sig) = sig {
+            self.staged[index]["thoughtSignature"] = json!(sig);
+        }
+        Ok(())
+    }
+
+    async fn part(&mut self, p: &Value) -> Result<()> {
+        let sig = signature(&p["thoughtSignature"]);
+        if let Some(call) = p.get("functionCall") {
+            self.close_block().await?;
+            return self.stage_call(call, sig);
+        }
+        let text = p["text"].as_str().unwrap_or_default();
+        let thought = p["thought"] == true;
+        if !thought
+            && text.is_empty()
+            && let Some(sig) = sig
+            && p.get("inlineData").is_none()
+            && p.get("fileData").is_none()
+        {
+            if let Some(i) = self.last_call {
+                self.staged[i]["thoughtSignature"] = json!(sig);
+            } else if let Some(last) = self
+                .staged
+                .last_mut()
+                .or_else(|| self.message["content"].as_array_mut()?.last_mut())
+            {
+                let field = match last["type"].as_str() {
+                    Some("text") => "textSignature",
+                    Some("thinking") => "thinkingSignature",
+                    _ => "thoughtSignature",
+                };
+                last[field] = json!(sig);
+            }
             return Ok(());
+        }
+        self.last_call = None;
+        let mut block = if let Some(data) = p.get("inlineData").or_else(|| p.get("fileData")) {
+            let mime = data["mimeType"]
+                .as_str()
+                .context("Output omitted MIME type")?;
+            ensure!(
+                mime.starts_with("image/"),
+                "Unsupported output media type {mime}"
+            );
+            let mut b = json!({"type":"image","mimeType":mime});
+            if let Some(s) = data["data"].as_str().filter(|s| !s.is_empty()) {
+                b["data"] = json!(s);
+            } else {
+                b["url"] = json!(data["fileUri"].as_str().context("Missing image output")?);
+            }
+            b
+        } else {
+            if thought && self.hide_thinking {
+                return Ok(());
+            }
+            if text.is_empty() && sig.is_none() {
+                ensure!(
+                    p.get("text").is_some() || p.get("thoughtSignature").is_some(),
+                    "Unsupported agy response part"
+                );
+                return Ok(());
+            }
+            if thought {
+                json!({"type":"thinking","thinking":text,"summary":true})
+            } else {
+                json!({"type":"text","text":text})
+            }
+        };
+        if let Some(sig) = sig {
+            let field = match block["type"].as_str() {
+                Some("text") => "textSignature",
+                Some("thinking") => "thinkingSignature",
+                _ => "thoughtSignature",
+            };
+            block[field] = json!(sig);
+        }
+        if self.staged.is_empty() {
+            self.publish(block).await
+        } else {
+            self.staged.push(block);
+            Ok(())
+        }
+    }
+
+    async fn frame(&mut self, data: &str, finish: &mut Option<Finish>) -> Result<bool> {
+        if data.trim().is_empty() {
+            return Ok(false);
+        }
+        if data.trim() == "[DONE]" {
+            return Ok(true);
         }
         let frame: Value = serde_json::from_str(data).context("Invalid agy SSE JSON")?;
         let r = frame.get("response").unwrap_or(&frame);
@@ -224,21 +297,22 @@ impl Turn<'_> {
                 .and_then(|n| u16::try_from(n).ok())
                 .and_then(|n| StatusCode::from_u16(n).ok())
                 .unwrap_or(StatusCode::BAD_GATEWAY);
-            return Err(upstream_error(status, e));
+            return Err(upstream::error(status, e, None));
         }
         if let Some(id) = r["responseId"].as_str() {
             self.message["responseId"] = json!(id);
         }
         if let Some(reason) = r["promptFeedback"]["blockReason"].as_str() {
-            bail!("agy prompt blocked: {reason}");
+            bail!("agy prompt blocked: {reason}")
         }
         if let Some(m) = r.get("usageMetadata") {
-            self.usage = self.prior.with_segment(m);
-            self.message["usage"] = self.usage.usage(&self.price);
+            self.usage.merge(m);
+            self.message["usage"] = self.usage.snapshot(self.price);
         }
         let c = &r["candidates"][0];
-        if let Some(parts) = c["content"]["parts"].as_array() {
-            if !parts.is_empty() && self.message["ttft"].is_null() {
+        if let Some(parts) = c["content"]["parts"].as_array().filter(|p| !p.is_empty()) {
+            ensure!(finish.is_none(), "Content after agy finish reason");
+            if self.message["ttft"].is_null() {
                 self.message["ttft"] = json!(self.started.elapsed().as_millis());
             }
             for p in parts {
@@ -246,16 +320,61 @@ impl Turn<'_> {
             }
         }
         if let Some(reason) = c["finishReason"].as_str() {
-            match reason {
-                "CONTINUATION" if c["continuationToken"].is_string() => {
-                    self.continuation = c["continuationToken"].as_str().map(str::to_owned)
+            ensure!(finish.is_none(), "Multiple agy finish reasons");
+            *finish = Some(match reason {
+                "STOP" => Finish::Stop,
+                "MAX_TOKENS" => Finish::Length,
+                "CONTINUATION" if c["continuationToken"].is_null() => Finish::Length,
+                "CONTINUATION" => Finish::Resume(
+                    c["continuationToken"]
+                        .as_str()
+                        .context("Invalid agy continuation token")?
+                        .to_owned(),
+                ),
+                "MALFORMED_RESPONSE" | "MALFORMED_FUNCTION_CALL" => {
+                    Finish::Malformed(reason.to_owned())
                 }
-                "STOP" => self.finish = Some("stop".into()),
-                "CONTINUATION" | "MAX_TOKENS" => self.finish = Some("length".into()),
-                _ => bail!("agy generation failed: {reason}"),
+                _ => bail!("agy generation failed with finish reason: {reason}"),
+            });
+        }
+        Ok(false)
+    }
+
+    async fn segment(&mut self, res: reqwest::Response) -> Result<Finish> {
+        let stream = res.bytes_stream().map_err(std::io::Error::other);
+        let mut lines = BufReader::new(StreamReader::new(stream)).lines();
+        let mut data = String::new();
+        let mut finish = None;
+        loop {
+            let next = if let Some(deadline) = self.flush_at {
+                match tokio::time::timeout_at(deadline, lines.next_line()).await {
+                    Ok(line) => line?,
+                    Err(_) => {
+                        self.flush().await?;
+                        continue;
+                    }
+                }
+            } else {
+                lines.next_line().await?
+            };
+            match next.as_deref() {
+                None | Some("") => {
+                    if self.frame(&data, &mut finish).await? || next.is_none() {
+                        break;
+                    }
+                    data.clear();
+                }
+                Some(line) => {
+                    if let Some(v) = line.strip_prefix("data:") {
+                        if !data.is_empty() {
+                            data.push('\n');
+                        }
+                        data.push_str(v.trim_start());
+                    }
+                }
             }
         }
-        Ok(())
+        finish.context("agy stream ended without a finish reason")
     }
 
     async fn generate(
@@ -264,98 +383,68 @@ impl Turn<'_> {
         mut route: Route,
         accept_empty: bool,
     ) -> Result<()> {
-        for _ in 0..32 {
-            let response = post(client, &route).await?;
-            let bytes = response.bytes_stream().map_err(io::Error::other);
-            let mut lines = BufReader::new(StreamReader::new(bytes)).lines();
-            let mut data = String::new();
-            while let Some(line) = lines.next_line().await? {
-                if line.is_empty() {
-                    self.frame(&data).await?;
-                    data.clear();
-                } else if let Some(value) = line.strip_prefix("data:") {
-                    if !data.is_empty() {
-                        data.push('\n');
-                    }
-                    data.push_str(value.trim_start());
+        let mut tokens = HashSet::new();
+        let mut retries = 0;
+        for leg in 0..MAX_SEGMENTS {
+            let response = upstream::post(client, &route, leg == 0).await?;
+            let finish = self.segment(response).await?;
+            let blocks = self.message["content"].as_array().unwrap();
+            let replayable = blocks.is_empty() && self.staged.is_empty() && tokens.is_empty();
+            let complete = match finish {
+                Finish::Resume(token) => {
+                    ensure!(!token.trim().is_empty(), "Empty agy continuation token");
+                    ensure!(
+                        tokens.insert(token.clone()),
+                        "Repeated agy continuation token"
+                    );
+                    route.envelope["request"]["continuationToken"] = json!(token);
+                    self.usage.advance();
+                    continue;
+                }
+                Finish::Malformed(reason) if !replayable || retries >= 1 => {
+                    bail!("agy generation failed with finish reason: {reason}")
+                }
+                Finish::Stop
+                    if !accept_empty
+                        && self.calls.is_empty()
+                        && !blocks.iter().any(|b| {
+                            b["type"] == "image"
+                                || b["text"].as_str().is_some_and(|s| !s.trim().is_empty())
+                        }) =>
+                {
+                    ensure!(
+                        replayable && retries < 2,
+                        "agy returned no text or tool calls"
+                    );
+                    None
+                }
+                Finish::Malformed(_) => None,
+                Finish::Stop => Some(true),
+                Finish::Length => Some(false),
+            };
+            let Some(complete) = complete else {
+                retries += 1;
+                self.usage.advance();
+                tokio::time::sleep(Duration::from_millis(150 * retries)).await;
+                continue;
+            };
+            for block in std::mem::take(&mut self.staged) {
+                if complete || block["type"] != "toolCall" {
+                    self.publish(block).await?;
                 }
             }
-            self.frame(&data).await?;
-            if let Some(token) = self.continuation.take() {
-                self.prior = self.usage;
-                route.envelope["request"]["continuationToken"] = json!(token);
-                continue;
-            }
             self.close_block().await?;
-            let mut reason = self
-                .finish
-                .take()
-                .context("agy stream ended without a finish reason")?;
-            let blocks = self.message["content"].as_array().unwrap();
-            if blocks.iter().any(|b| b["type"] == "toolCall") {
-                reason = "toolUse".into();
-            }
-            if reason == "stop" && !accept_empty {
-                ensure!(
-                    blocks
-                        .iter()
-                        .any(|b| b["text"].as_str().is_some_and(|s| !s.trim().is_empty())),
-                    "agy returned no text or tool calls"
-                );
-            }
-            self.message["stopReason"] = json!(reason);
+            self.message["stopReason"] = json!(if !complete {
+                "length"
+            } else if self.calls.is_empty() {
+                "stop"
+            } else {
+                "toolUse"
+            });
             return Ok(());
         }
         bail!("Too many agy continuation segments")
     }
-}
-
-fn upstream_error(status: StatusCode, error: &Value) -> anyhow::Error {
-    let code = error["status"].as_str().unwrap_or("HTTP");
-    let message = error["message"]
-        .as_str()
-        .or_else(|| status.canonical_reason())
-        .unwrap_or("Upstream error");
-    anyhow::anyhow!(
-        "agy {code}: {}",
-        message.chars().take(2048).collect::<String>()
-    )
-    .context(status)
-}
-
-async fn post(client: &Client, route: &Route) -> Result<reqwest::Response> {
-    let body = axum::body::Bytes::from(serde_json::to_vec(&route.envelope)?);
-    for attempt in 0..=1 {
-        let res = client
-            .post(&route.url)
-            .headers(route.headers.clone())
-            .body(body.clone())
-            .send()
-            .await?;
-        let status = res.status();
-        if status.is_success() {
-            ensure!(
-                res.headers()
-                    .get("content-type")
-                    .and_then(|h| h.to_str().ok())
-                    .is_some_and(|s| s.starts_with("text/event-stream")),
-                "Expected agy SSE response"
-            );
-            return Ok(res);
-        }
-        let error = res.json::<Value>().await.unwrap_or_default();
-        // Retry a transient NOT_FOUND only before streaming. Replaying partial
-        // output could duplicate a tool call already accepted by the client.
-        if attempt == 0
-            && status == StatusCode::NOT_FOUND
-            && error["error"]["status"] == "NOT_FOUND"
-        {
-            tokio::time::sleep(Duration::from_millis(350)).await;
-        } else {
-            return Err(upstream_error(status, &error["error"]));
-        }
-    }
-    unreachable!()
 }
 
 pub async fn run(
@@ -366,26 +455,21 @@ pub async fn run(
     session: String,
     tx: Option<&Sender>,
 ) -> Value {
-    let usage = Counts::default();
+    let usage = Usage::default();
     let mut turn = Turn {
         tx,
         started: Instant::now(),
         open: None,
-        finish: None,
-        continuation: None,
+        sent: 0,
+        flush_at: None,
+        price: &model["cost"],
+        hide_thinking: input.hide_thinking,
+        staged: Vec::new(),
+        calls: HashMap::new(),
+        last_call: None,
+        message: json!({"role":"assistant","content":[],"api":model["api"],"provider":model["provider"],
+            "model":model["id"],"usage":usage.snapshot(&model["cost"]),"stopReason":"stop","timestamp":now_ms()}),
         usage,
-        prior: usage,
-        price: model["cost"].clone(),
-        message: json!({
-            "role": "assistant",
-            "content": [],
-            "api": model["api"],
-            "provider": model["provider"],
-            "model": model["id"],
-            "usage": usage.usage(&model["cost"]),
-            "stopReason": "stop",
-            "timestamp": now_ms()
-        }),
     };
     let generated: Result<()> = async {
         turn.emit(json!({"type":"start"})).await?;
@@ -410,6 +494,7 @@ pub async fn run(
     .await;
     turn.message["duration"] = json!(turn.started.elapsed().as_millis());
     if let Err(err) = generated {
+        let _ = turn.close_block().await;
         if let Some(status) = err.downcast_ref::<StatusCode>() {
             turn.message["errorStatus"] = json!(status.as_u16());
         }

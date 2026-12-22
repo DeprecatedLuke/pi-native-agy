@@ -2,6 +2,8 @@ mod acp;
 mod relay;
 mod request;
 mod stream;
+mod upstream;
+mod usage;
 
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -135,6 +137,21 @@ async fn authorize(
     response
 }
 
+async fn models(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    let Ok(grant) = app.grant(&headers, "").await else {
+        return error(StatusCode::UNAUTHORIZED, "Missing or expired agy login");
+    };
+    match app.pool.catalog(grant.as_ref(), &app.models).await {
+        Ok(rows) => Json(json!({"models":rows})).into_response(),
+        Err(err) => error(
+            err.downcast_ref::<StatusCode>()
+                .copied()
+                .unwrap_or(StatusCode::BAD_GATEWAY),
+            &format!("{err:#}"),
+        ),
+    }
+}
+
 async fn turn(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
@@ -160,21 +177,27 @@ async fn turn(
         return error(StatusCode::NOT_FOUND, "Unknown Antigravity model");
     };
     let options = req["options"].take();
-    let session = options["sessionId"].as_str().unwrap_or("").to_owned();
+    let session = options["sessionId"].as_str().unwrap_or_default();
+    let affinity = if session.is_empty() {
+        options["promptCacheKey"].as_str().unwrap_or_default()
+    } else {
+        session
+    }
+    .to_owned();
     let input = match request::build(&req["context"], &options, &model) {
         Ok(v) => v,
         Err(e) => return error(StatusCode::BAD_REQUEST, &e.to_string()),
     };
     let streaming = req["stream"] != false;
     drop(req);
-    let Ok(grant) = app.grant(&headers, &session).await else {
+    let Ok(grant) = app.grant(&headers, session).await else {
         return error(
             StatusCode::UNAUTHORIZED,
             "Missing or expired agy login; use /login antigravity-cli",
         );
     };
     if !streaming {
-        let message = stream::run(&app.pool, grant, model, input, session, None).await;
+        let message = stream::run(&app.pool, grant, model, input, affinity, None).await;
         return Json(json!({"message":message})).into_response();
     }
     let (tx, rx) = mpsc::channel(8);
@@ -183,7 +206,7 @@ async fn turn(
         // upstream socket or a checked-out worker still negotiating a turn.
         tokio::select! {
             _=tx.closed()=>(),
-            _=stream::run(&app.pool,grant,model,input,session,Some(&tx))=>(),
+            _=stream::run(&app.pool,grant,model,input,affinity,Some(&tx))=>(),
         }
     });
     Sse::new(ReceiverStream::new(rx))
@@ -233,10 +256,7 @@ async fn main() -> Result<()> {
         offline: fixture.is_some(),
     });
     let app = Router::new()
-        .route(
-            "/v1/pi/models",
-            get(|State(app): State<Arc<App>>| async move { Json(json!({"models":app.models})) }),
-        )
+        .route("/v1/pi/models", get(models))
         .route("/v1/pi/stream", post(turn))
         .layer(DefaultBodyLimit::max(128 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(state.clone(), authorize))

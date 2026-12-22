@@ -7,7 +7,7 @@ import {
   toolWireSchema,
 } from "@oh-my-pi/pi-ai/utils/schema";
 import { api, models, provider } from "./catalog";
-import { stream } from "./client";
+import { roster, stream } from "./client";
 
 export default function piNativeAgy(pi: ExtensionAPI) {
   const url = process.env.PI_NATIVE_AGY_URL?.trim() || undefined;
@@ -38,6 +38,33 @@ export default function piNativeAgy(pi: ExtensionAPI) {
           // Keep long-lived credentials in omp's auth storage.
           getApiKey: (c) => JSON.stringify({ token: c.access, expiresAt: c.expires }),
         },
+    async discoverModels({ accounts }) {
+      // Fetch each signed-in account separately. A failed discovery must not
+      // replace a complete cached roster with a partial one.
+      const keys = url ? [token!] : [...new Set(accounts.map((account) => account.apiKey))];
+      if (!keys.length) return null;
+      const rows = new Map<string, (typeof models)[number]>();
+      for (const key of keys) {
+        for (const row of await roster(key, url)) {
+          const model = models.find((m) => m.id === row.id);
+          if (!model || row.api !== api || row.provider !== provider) continue;
+          const previous = rows.get(row.id);
+          const thinking = row.thinking ?? previous?.thinking;
+          rows.set(row.id, {
+            ...model,
+            baseUrl,
+            thinking:
+              thinking && previous?.thinking?.efforts && row.thinking?.efforts
+                ? {
+                    ...thinking,
+                    efforts: [...new Set([...previous.thinking.efforts, ...row.thinking.efforts])],
+                  }
+                : thinking,
+          });
+        }
+      }
+      return [...rows.values()];
+    },
     streamSimple(model, context, options) {
       // ArkType and Zod tools are executable objects, not JSON Schema. Convert
       // before the pi-native client serializes the context, on both transports.

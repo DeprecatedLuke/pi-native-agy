@@ -47,17 +47,36 @@ function start() {
   return handshake;
 }
 
+async function localRequest(path: string, key: unknown, init?: RequestInit) {
+  const grant = accessGrant(key);
+  init?.signal?.throwIfAborted();
+  const unix = await (ready ??= start());
+  init?.signal?.throwIfAborted();
+  const headers = new Headers(init?.headers);
+  headers.delete("authorization");
+  headers.set("x-agy-grant", Buffer.from(JSON.stringify(grant)).toString("base64"));
+  return fetch(`http://localhost/v1/pi/${path}`, { ...init, unix, headers, redirect: "error" });
+}
+
+export async function roster(key: string, url?: string) {
+  const signal = AbortSignal.timeout(65_000);
+  const response = url
+    ? await fetch(new URL("/v1/pi/models", url), {
+        headers: { authorization: `Bearer ${key}` },
+        signal,
+        redirect: "error",
+      })
+    : await localRequest("models", key, { signal });
+  if (!response.ok) throw new Error(`agy discovery returned HTTP ${response.status}`);
+  const payload = (await response.json()) as { models: Model[] };
+  if (!Array.isArray(payload.models)) throw new Error("Invalid agy model catalog");
+  return payload.models;
+}
+
 export function stream(model: Model, context: Context, options: SimpleStreamOptions = {}) {
   return streamPiNative({ ...model, baseUrl: "http://localhost", headers: undefined }, context, {
     ...options,
     apiKey: undefined,
-    async fetch(_url, init) {
-      const grant = accessGrant(options.apiKey);
-      const unix = await (ready ??= start());
-      init?.signal?.throwIfAborted();
-      const headers = new Headers(init?.headers);
-      headers.set("x-agy-grant", Buffer.from(JSON.stringify(grant)).toString("base64"));
-      return fetch("http://localhost/v1/pi/stream", { ...init, unix, headers, redirect: "error" });
-    },
+    fetch: (_url, init) => localRequest("stream", options.apiKey, init),
   });
 }

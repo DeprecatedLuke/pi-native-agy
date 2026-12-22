@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -10,44 +11,65 @@ pub struct Input {
     pub accept_empty: bool,
 }
 
-fn effort(model: &Value, opts: &Value) -> String {
-    let thinking = &model["thinking"];
-    let Some(levels) = thinking["efforts"].as_array() else {
-        return String::new();
-    };
-    let requested = if opts["disableReasoning"] == true || opts["forceReasoningOff"] == true {
-        "off"
+pub fn signature(value: &Value) -> Option<&str> {
+    value
+        .as_str()
+        .filter(|s| !s.is_empty() && STANDARD.decode(s).is_ok())
+}
+
+fn effort(opts: &Value) -> String {
+    if opts["disableReasoning"] == true || opts["forceReasoningOff"] == true {
+        "off".to_owned()
     } else {
-        opts["reasoning"]
-            .as_str()
-            .or_else(|| thinking["defaultLevel"].as_str())
-            .unwrap_or("")
-    };
-    let order = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
-    let rank = |s: &str| order.iter().position(|&x| x == s);
-    levels
-        .iter()
-        .filter_map(Value::as_str)
-        .rev()
-        .find(|s| rank(s) <= rank(requested))
-        .or_else(|| levels.first().and_then(Value::as_str))
-        .unwrap_or("")
-        .to_owned()
+        opts["reasoning"].as_str().unwrap_or_default().to_owned()
+    }
 }
 
 fn image(part: &Value) -> Result<Value> {
     let mime = part["mimeType"]
         .as_str()
         .context("Missing image MIME type")?;
-    if let Some(url) = part["url"]
-        .as_str()
-        .or_else(|| part["providerFile"]["uri"].as_str())
+    if let Some(url) = (part["providerFile"]["provider"] == "google")
+        .then(|| part["providerFile"]["uri"].as_str())
+        .flatten()
+        .or_else(|| part["url"].as_str())
     {
         Ok(json!({"fileData":{"mimeType":mime,"fileUri":url}}))
     } else {
         let data = part["data"].as_str().context("Missing image data")?;
         Ok(json!({"inlineData":{"mimeType":mime,"data":data}}))
     }
+}
+
+fn media(block: &Value, vision: bool) -> Result<Value> {
+    match block["type"].as_str() {
+        Some("image") if vision => image(block),
+        Some("image") => Ok(json!({"text":"[image omitted: model does not support vision]"})),
+        Some("audio") => Ok(json!({"text":"[audio omitted: model does not support audio]"})),
+        Some("video") if vision && block["preview"].is_object() => image(&block["preview"]),
+        Some("video") => Ok(json!({"text":"[video omitted: model does not support video]"})),
+        _ => bail!("Unsupported agy input block"),
+    }
+}
+
+fn input_parts(content: &Value, parts: &mut Vec<Value>, vision: bool) -> Result<()> {
+    if let Some(text) = content.as_str() {
+        if !text.trim().is_empty() {
+            parts.push(json!({"text":text}));
+        }
+    } else {
+        for block in content.as_array().context("Invalid input message")? {
+            if block["type"] == "text" {
+                let text = block["text"].as_str().context("Invalid input text")?;
+                if !text.trim().is_empty() {
+                    parts.push(json!({"text":text}));
+                }
+            } else {
+                parts.push(media(block, vision)?);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn response(result: &Value, call: &Value, vision: bool) -> Result<Value> {
@@ -57,15 +79,24 @@ fn response(result: &Value, call: &Value, vision: bool) -> Result<Value> {
         .as_array()
         .context("Invalid tool result")?
     {
-        match part["type"].as_str() {
-            Some("text") => texts.push(part["text"].as_str().unwrap_or_default()),
-            Some("image") if vision => images.push(image(part)?),
-            Some("image") => texts.push("[Image omitted: text-only model]"),
-            _ => (),
+        if part["type"] == "text" {
+            texts.push(
+                part["text"]
+                    .as_str()
+                    .context("Invalid tool result text")?
+                    .to_owned(),
+            );
+        } else {
+            let item = media(part, vision)?;
+            if let Some(note) = item["text"].as_str() {
+                texts.push(note.to_owned())
+            } else {
+                images.push(item);
+            }
         }
     }
     if texts.is_empty() && !images.is_empty() {
-        texts.push("(see attached image)");
+        texts.push("(see attached image)".to_owned());
     }
     let field = if result["isError"] == true {
         "error"
@@ -91,8 +122,55 @@ fn content_entry(role: &str, parts: Vec<Value>) -> Value {
     entry
 }
 
+// A result belongs to the latest *call* with its id, not to the most
+// recent assistant message. Unrelated messages may intervene after ESC.
+#[derive(Default)]
+struct Results<'a> {
+    paired: HashMap<(usize, &'a str), &'a Value>,
+    orphans: HashSet<usize>,
+}
+
+fn results_for(messages: &[Value]) -> Result<Results<'_>> {
+    let mut results = Results::default();
+    let mut calls = HashMap::new();
+    for (index, m) in messages.iter().enumerate() {
+        if m["role"] == "assistant" {
+            for call in m["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|p| p["type"] == "toolCall")
+            {
+                let id = call["id"].as_str().context("Missing tool call id")?;
+                if let Some((previous, _)) = calls.insert(id, (index, &call["name"])) {
+                    ensure!(previous != index, "Duplicate tool call id {id} in one turn");
+                }
+            }
+        } else if m["role"] == "toolResult" && m["details"]["synthetic"] != true {
+            let id = m["toolCallId"].as_str().context("Missing tool result id")?;
+            let Some(&(turn, name)) = calls.get(id) else {
+                results.orphans.insert(index);
+                continue;
+            };
+            ensure!(
+                m["toolName"].is_null() || m["toolName"] == *name,
+                "Mismatched tool result name for {id}"
+            );
+            if let Some(old) = results.paired.insert((turn, id), m) {
+                ensure!(
+                    old["content"] == m["content"]
+                        && (old["isError"] == true) == (m["isError"] == true),
+                    "Conflicting tool results for {id}"
+                );
+            }
+        }
+    }
+    Ok(results)
+}
+
 fn contents(messages: &[Value], model: &Value) -> Result<Vec<Value>> {
     let mut turns = Vec::new();
+    let results = results_for(messages)?;
     let vision = model["input"]
         .as_array()
         .is_some_and(|a| a.iter().any(|t| t == "image"));
@@ -102,58 +180,50 @@ fn contents(messages: &[Value], model: &Value) -> Result<Vec<Value>> {
         let content = &message["content"];
         let role = match message["role"].as_str() {
             Some("user" | "developer") => {
-                if let Some(text) = content.as_str() {
-                    if !text.trim().is_empty() {
-                        parts.push(json!({"text":text}));
-                    }
-                } else {
-                    for block in content.as_array().context("Invalid input message")? {
-                        match block["type"].as_str() {
-                            Some("text") => {
-                                let text = block["text"].as_str().context("Invalid input text")?;
-                                if !text.trim().is_empty() {
-                                    parts.push(json!({"text": text}));
-                                }
-                            }
-                            Some("image") if vision => parts.push(image(block)?),
-                            Some("image") => {
-                                parts.push(json!({"text": "[Image omitted: text-only model]"}))
-                            }
-                            _ => bail!("Unsupported agy input block"),
-                        }
-                    }
-                }
+                input_parts(content, &mut parts, vision)?;
                 "user"
             }
             Some("assistant") => {
-                if matches!(message["stopReason"].as_str(), Some("aborted" | "error")) {
-                    continue;
-                }
-                // Imported histories can reuse a call id on a later turn. Never
-                // attach that later result to the first occurrence of the id.
-                let results: HashMap<_, _> = messages[index + 1..]
-                    .iter()
-                    .take_while(|m| m["role"] != "assistant")
-                    .filter(|m| m["role"] == "toolResult")
-                    .filter_map(|m| Some((m["toolCallId"].as_str()?, m)))
-                    .collect();
+                let interrupted = matches!(
+                    message["stopReason"].as_str(),
+                    Some("aborted" | "error" | "length")
+                );
                 let native = message["api"] == model["api"]
                     && message["provider"] == model["provider"]
                     && message["model"] == model["id"];
                 for block in content.as_array().context("Invalid assistant content")? {
+                    if interrupted
+                        && (block["type"] != "toolCall"
+                            || !results
+                                .paired
+                                .contains_key(&(index, block["id"].as_str().unwrap_or(""))))
+                    {
+                        continue;
+                    }
                     let (mut part, sig) = match block["type"].as_str() {
                         Some("thinking")
                             if native
-                                && (block["thinkingSignature"].is_string()
+                                && (signature(&block["thinkingSignature"]).is_some()
                                     || block["thinking"]
                                         .as_str()
                                         .is_some_and(|t| !t.trim().is_empty())) =>
                         {
                             (
-                                json!({"text":block["thinking"],"thought":true}),
+                                json!({"text":block["thinking"].as_str().unwrap_or_default(),"thought":true}),
                                 "thinkingSignature",
                             )
                         }
+                        Some("thinking")
+                            if !native
+                                && block["redacted"] != true
+                                && (block["summary"] == true || block["narration"] == true)
+                                && block["thinking"]
+                                    .as_str()
+                                    .is_some_and(|s| !s.trim().is_empty()) =>
+                        {
+                            (json!({"text":block["thinking"]}), "thinkingSignature")
+                        }
+                        Some("image") => (media(block, vision)?, "thoughtSignature"),
                         Some("text")
                             if block["text"].as_str().is_some_and(|t| !t.trim().is_empty()) =>
                         {
@@ -163,7 +233,7 @@ fn contents(messages: &[Value], model: &Value) -> Result<Vec<Value>> {
                             let id = block["id"].as_str().context("Missing tool call id")?;
                             // A single response turn must follow the entire parallel batch in
                             // call order, even if tools completed in the opposite order.
-                            let reply = match results.get(id) {
+                            let reply = match results.paired.get(&(index, id)) {
                                 Some(result) => response(result, block, vision)?,
                                 None => {
                                     json!({"functionResponse": {
@@ -183,12 +253,24 @@ fn contents(messages: &[Value], model: &Value) -> Result<Vec<Value>> {
                         }
                         _ => continue,
                     };
-                    if native && block[sig].is_string() {
-                        part["thoughtSignature"] = block[sig].clone();
+                    if native && let Some(sig) = signature(&block[sig]) {
+                        part["thoughtSignature"] = json!(sig);
                     }
                     parts.push(part);
                 }
                 "model"
+            }
+            Some("toolResult") if results.orphans.contains(&index) => {
+                let id = message["toolCallId"].as_str().unwrap_or_default();
+                let name = message["toolName"].as_str().unwrap_or("unknown");
+                let label = if message["isError"] == true {
+                    "Tool error"
+                } else {
+                    "Tool result"
+                };
+                parts.push(json!({"text":format!("[{label}: {name}, id={id}]")}));
+                input_parts(content, &mut parts, vision)?;
+                "user"
             }
             Some("toolResult") => continue,
             _ => bail!("Unknown message role"),
@@ -295,7 +377,7 @@ pub fn build(context: &Value, opts: &Value, model: &Value) -> Result<Input> {
     }
     Ok(Input {
         body,
-        effort: effort(model, opts),
+        effort: effort(opts),
         hide_thinking: opts["hideThinkingSummary"] == true,
         accept_empty: opts["acceptEmptyResponse"] == true,
     })
