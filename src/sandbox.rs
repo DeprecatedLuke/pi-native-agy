@@ -52,11 +52,11 @@ impl Launcher {
     }
 }
 
-pub fn open_transcript(root: &Path, path: &Path, sandboxed: bool) -> Option<File> {
+pub fn open_profile_file(root: &Path, path: &Path, sandboxed: bool) -> Option<File> {
     if !sandboxed {
         return File::open(root.join(path)).ok();
     }
-    // The worker can modify its own brain directory. Never follow a symlink it
+    // The worker can modify its own mounted directories. Never follow a symlink it
     // placed there out into the gateway's filesystem or block on a FIFO.
     #[cfg(target_os = "linux")]
     {
@@ -207,11 +207,13 @@ mod linux {
             cmd.arg("--ro-bind")
                 .arg(dir.join("client.sock"))
                 .arg(Path::new(CWD).join("client.sock"));
-            let brain = dir.join("antigravity-cli/brain");
-            fs::create_dir_all(&brain)?;
-            cmd.arg("--bind")
-                .arg(brain)
-                .arg("/home/agy/.gemini/antigravity-cli/brain");
+            for name in ["brain", "conversations"] {
+                let scratch = dir.join("antigravity-cli").join(name);
+                fs::create_dir_all(&scratch)?;
+                cmd.arg("--bind")
+                    .arg(scratch)
+                    .arg(Path::new("/home/agy/.gemini/antigravity-cli").join(name));
+            }
         }
         cmd.args(["--remount-ro", "/", "--", "/app/agy"]);
 

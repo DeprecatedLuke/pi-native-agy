@@ -47,6 +47,44 @@ impl Segment {
     }
 }
 
+#[derive(Clone, Copy, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Tokens {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub reasoning_tokens: u64,
+}
+
+impl Tokens {
+    pub fn total(self) -> u64 {
+        self.input.saturating_add(self.output)
+            .saturating_add(self.cache_read).saturating_add(self.cache_write)
+    }
+
+    pub fn charge(&mut self, other: Self) {
+        self.input = self.input.saturating_add(other.input);
+        self.output = self.output.saturating_add(other.output);
+        self.cache_read = self.cache_read.saturating_add(other.cache_read);
+        self.cache_write = self.cache_write.saturating_add(other.cache_write);
+        self.reasoning_tokens = self.reasoning_tokens.saturating_add(other.reasoning_tokens);
+    }
+
+    // ACP totals cover one whole prompt, including generations already
+    // published at earlier tool boundaries. Reasoning is a subset of output.
+    pub fn remaining(self, m: &Value) -> Self {
+        let n = |k: &str, prior: u64| m[k].as_u64().unwrap_or_default().saturating_sub(prior);
+        Self {
+            input: n("inputTokens", self.input),
+            output: n("outputTokens", self.output),
+            cache_read: n("cachedReadTokens", self.cache_read),
+            cache_write: n("cachedWriteTokens", self.cache_write),
+            reasoning_tokens: n("thoughtTokens", self.reasoning_tokens),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Usage {
     current: Segment,
@@ -60,25 +98,14 @@ pub struct Usage {
 }
 
 impl Usage {
-    // ACP returns already separated input and cache counts at end_turn.
-    // usage_update.used is window occupancy, not a billable token delta.
-    pub fn acp(&mut self, m: &Value, occupied: Option<u64>) {
-        let n = |k: &str| m[k].as_u64().unwrap_or_default();
-        let input = n("inputTokens");
-        let output = n("outputTokens");
-        let read = n("cachedReadTokens");
-        let written = n("cachedWriteTokens");
-        self.input = self.input.saturating_add(input);
-        self.output = self.output.saturating_add(output);
-        self.read = self.read.saturating_add(read);
-        self.write = self.write.saturating_add(written);
-        self.thoughts = self.thoughts.saturating_add(n("thoughtTokens"));
-        let total = input
-            .saturating_add(output)
-            .saturating_add(read)
-            .saturating_add(written);
-        self.total = self.total.saturating_add(total);
-        self.context = occupied.unwrap_or(total);
+    pub fn add(&mut self, counts: Tokens, occupied: Option<u64>) {
+        self.input = self.input.saturating_add(counts.input);
+        self.output = self.output.saturating_add(counts.output);
+        self.read = self.read.saturating_add(counts.cache_read);
+        self.write = self.write.saturating_add(counts.cache_write);
+        self.thoughts = self.thoughts.saturating_add(counts.reasoning_tokens);
+        self.total = self.total.saturating_add(counts.total());
+        self.context = occupied.unwrap_or_else(|| counts.total());
     }
 
     #[cfg(all(debug_assertions, feature = "fixtures"))]

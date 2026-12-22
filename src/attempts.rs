@@ -143,7 +143,7 @@ pub async fn confirm(
     after: Option<u64>,
     hidden: bool,
     mut blocks: Vec<Value>,
-) -> Result<(u64, Vec<Value>)> {
+) -> Result<(u64, Vec<Value>, bool)> {
     let root = worker.profile.clone().context("Missing agy profile")?;
     let file = path(&worker.session)?;
     let sandboxed = worker.sandboxed;
@@ -166,7 +166,7 @@ pub async fn confirm(
             if delay > 0 {
                 std::thread::sleep(Duration::from_millis(delay));
             }
-            let Some(mut f) = sandbox::open_transcript(&root, &file, sandboxed) else {
+            let Some(mut f) = sandbox::open_profile_file(&root, &file, sandboxed) else {
                 continue;
             };
             let start = f.metadata()?.len().saturating_sub(window);
@@ -174,7 +174,8 @@ pub async fn confirm(
             let mut tail = Vec::new();
             f.take(window).read_to_end(&mut tail)?;
             if let Some(proof) = Evidence::match_steps(&blocks, &tail, after, hidden) {
-                return Ok((proof.apply(&mut blocks)?, blocks));
+                let rejected = proof.rejected;
+                return Ok((proof.apply(&mut blocks)?, blocks, rejected));
             }
             // Hidden reasoning and tool arguments need not be represented in
             // the staged bytes. Grow on a short read, never past the cap.

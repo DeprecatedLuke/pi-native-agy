@@ -1,6 +1,8 @@
 mod acp;
 mod agent;
 mod attempts;
+mod conversation;
+mod generation;
 mod mcp;
 mod prompt;
 mod request;
@@ -50,6 +52,9 @@ struct Args {
     mcp: Option<PathBuf>,
     #[arg(long, env = "PI_NATIVE_AGY_BIN", default_value = "agy")]
     agy: PathBuf,
+    /// Write per-generation counters and request IDs, without prompts or credentials.
+    #[arg(long, env = "PI_NATIVE_AGY_DIAG_DIR")]
+    diag_dir: Option<PathBuf>,
     /// Isolate agy with Linux bubblewrap. Never fall back to an unrestricted process.
     #[arg(
         long, visible_alias = "bwrap", env = "PI_NATIVE_AGY_SANDBOX",
@@ -212,6 +217,7 @@ async fn main() -> Result<()> {
         pool: acp::Pool::new(
             args.agy,
             args.sandbox,
+            args.diag_dir,
             #[cfg(all(debug_assertions, feature = "fixtures"))]
             args.fixture_port,
             #[cfg(all(debug_assertions, feature = "fixtures"))]

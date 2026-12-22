@@ -27,12 +27,19 @@ pub struct Worker {
     pub lines: Lines<BufReader<ChildStdout>>,
     pub bridge: Option<Bridge>,
     pub state: agent::State,
+    pub meter: crate::generation::Meter,
     instructions: String,
     pub dir: TempDir,
     pub sandboxed: bool,
     pub profile: Option<PathBuf>,
     pub session: String,
     pub serial: u32,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.meter.abort();
+    }
 }
 
 impl Worker {
@@ -124,6 +131,7 @@ impl Worker {
             bridge,
             instructions,
             state: agent::State::default(),
+            meter: crate::generation::Meter::new(pool.diag_dir.clone()),
             session: String::new(),
             serial: 0,
         })
@@ -394,6 +402,7 @@ pub struct Pool {
     #[cfg(all(debug_assertions, feature = "fixtures"))]
     acp_fixture_port: Option<u16>,
     launcher: sandbox::Launcher,
+    diag_dir: Option<PathBuf>,
     pub slots: Semaphore,
     idle: Arc<Mutex<VecDeque<Idle>>>,
 }
@@ -402,10 +411,14 @@ impl Pool {
     pub fn new(
         binary: PathBuf,
         sandboxed: bool,
+        diag_dir: Option<PathBuf>,
         #[cfg(all(debug_assertions, feature = "fixtures"))] wire_port: Option<u16>,
         #[cfg(all(debug_assertions, feature = "fixtures"))] acp_fixture_port: Option<u16>,
     ) -> Result<Self> {
         let launcher = sandbox::Launcher::new(binary, sandboxed)?;
+        if let Some(path) = &diag_dir {
+            crate::conversation::private_dir(path)?;
+        }
         let idle = Arc::new(Mutex::new(VecDeque::<Idle>::new()));
         let weak = Arc::downgrade(&idle);
         tokio::spawn(async move {
@@ -421,6 +434,7 @@ impl Pool {
             #[cfg(all(debug_assertions, feature = "fixtures"))]
             acp_fixture_port,
             launcher,
+            diag_dir,
             slots: Semaphore::new(CAPACITY),
             idle,
         })

@@ -37,6 +37,7 @@ function start() {
       HTTP_PROXY: process.env.HTTP_PROXY,
       NO_PROXY: process.env.NO_PROXY,
       PI_NATIVE_AGY_BIN: process.env.PI_NATIVE_AGY_BIN,
+      PI_NATIVE_AGY_DIAG_DIR: process.env.PI_NATIVE_AGY_DIAG_DIR,
     },
   });
   const handshake = (async () => {

@@ -236,7 +236,7 @@ impl Output {
         if !self.staged.is_empty() {
             // Neither usage nor an ACP chunk is a commit point. A partial
             // snapshot is irreversible once an omp consumer has seen it.
-            let (step, blocks) = attempts::confirm(
+            let (step, blocks, rejected) = attempts::confirm(
                 worker,
                 worker.state.confirmed_step,
                 turn.hide_thinking,
@@ -244,6 +244,7 @@ impl Output {
             )
             .await?;
             worker.state.confirmed_step = Some(step);
+            worker.meter.rejected |= rejected;
             for block in blocks {
                 self.visible |= block["type"] == "image"
                     || block["text"].as_str().is_some_and(|s| !s.trim().is_empty());
@@ -315,6 +316,8 @@ impl Worker {
     }
 
     async fn begin_prompt(&mut self, blocks: Vec<Value>) -> Result<()> {
+        let source = crate::conversation::Source::of(self);
+        self.meter.begin(source, self.state.confirmed_step.is_none()).await;
         self.serial += 1;
         self.state.announced.clear();
         self.state.answered.clear();
@@ -370,7 +373,7 @@ impl Worker {
                     "agy did not settle the parked prompt: {}",
                     msg["result"]["stopReason"]
                 );
-                turn.usage.acp(&msg["result"]["usage"], self.state.occupied);
+                turn.usage.add(self.meter.remaining(&msg["result"]["usage"]), self.state.occupied);
                 turn.message["usage"] = turn.usage.snapshot(turn.price);
                 return Ok(());
             }
@@ -386,7 +389,7 @@ impl Worker {
         let path = attempts::path(&self.session).ok()?;
         tokio::task::spawn_blocking(move || {
             use std::io::{Read, Seek, SeekFrom};
-            let mut file = crate::sandbox::open_transcript(&root, &path, sandboxed)?;
+            let mut file = crate::sandbox::open_profile_file(&root, &path, sandboxed)?;
             let start = file.metadata().ok()?.len().saturating_sub(128 * 1024);
             file.seek(SeekFrom::Start(start)).ok()?;
             let mut tail = Vec::new();
@@ -505,9 +508,9 @@ impl Worker {
         let name = name.to_owned();
         output.finish(self, turn).await?;
         let id = Uuid::new_v4().to_string();
-        if let Some(n) = self.state.occupied {
-            turn.message["usage"]["contextTokens"] = json!(n);
-        }
+        let wave = self.meter.collect("toolUse").await;
+        turn.usage.add(wave, self.state.occupied);
+        turn.message["usage"] = turn.usage.snapshot(turn.price);
         turn.publish(json!({"type":"toolCall","id":id,"name":name,"arguments":arguments}))
             .await?;
         self.state.pending = Some(Pending {
@@ -580,7 +583,7 @@ impl Worker {
                     return Err(failure(message));
                 }
                 let r = &msg["result"];
-                turn.usage.acp(&r["usage"], self.state.occupied);
+                turn.usage.add(self.meter.remaining(&r["usage"]), self.state.occupied);
                 turn.message["usage"] = turn.usage.snapshot(turn.price);
                 if r["stopReason"] == "end_turn" {
                     output.check_terminal()?;
@@ -591,6 +594,7 @@ impl Worker {
                         "agy stopped during input delivery: {}",
                         r["stopReason"]
                     );
+                    self.meter.finish().await;
                     return Ok(());
                 }
                 let reason = match r["stopReason"].as_str() {
@@ -609,6 +613,7 @@ impl Worker {
                     reason => bail!("Unexpected agy stop reason: {reason:?}"),
                 };
                 output.finish(self, turn).await?;
+                self.meter.finish().await;
                 ensure!(
                     reason == "length" || output.visible || accept_empty,
                     "agy returned no text or tool calls"
