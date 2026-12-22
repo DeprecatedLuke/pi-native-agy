@@ -32,6 +32,10 @@ These commands load [plugin/index.ts](plugin/index.ts) explicitly with other ext
 
 ## Configuration
 
+The gateway advertises the models in its compiled [catalog](models.json) that the current agy login offers. The plugin uses those prices, limits and effort levels even if its own omp package is older.
+
+agy ACP exposes model and effort selection, but not per-request sampling or output limits. `/v1/pi/stream` returns HTTP 400 before starting a generation for explicit `maxTokens`, `temperature`, `topP`, `topK`, `minP`, `presencePenalty`, `frequencyPenalty`, `repetitionPenalty` or nonempty `stopSequences`. Omit these options to use the CLI defaults.
+
 By default the plugin starts a private gateway on a Unix socket. No port or gateway token is needed. The child exits when omp closes its input.
 
 | Variable | Purpose |
@@ -56,6 +60,6 @@ task release
 
 - `task setup` uses `plugin/bun.lock` unless it finds a prepared omp checkout at `~/p/can1357/oh-my-pi-squared`. Set `OMP_ROOT` to the absolute path of another checkout to use its packages and tooling.
 - `task check` runs rustfmt, Clippy, TypeScript and oxfmt. `task fmt` applies formatting.
-- `task test` runs the Rust integration suites and the Bun plugin test. The CLI tests require `agy` on `PATH` but use an isolated profile and a local fixture, not a live account.
-- `task catalog` regenerates [models.json](models.json) from the installed omp catalog. Rebuild the gateway after changing it. Runtime discovery filters this catalog against the active CLI login.
+- `task test` runs the Rust integration suites and the Bun plugin tests. The CLI tests require `agy` on `PATH` but use an isolated profile and a local fixture, not a live account.
+- `task catalog` regenerates [models.json](models.json) from the installed omp catalog. It refuses to drop model IDs unless you run `task catalog ALLOW_MODEL_REMOVAL=1`. Review price changes and rebuild the gateway after regeneration.
 - `task release` rebuilds the binary for an existing link. Restart omp to pick up the new process.

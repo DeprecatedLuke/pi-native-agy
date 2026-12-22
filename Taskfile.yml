@@ -7,30 +7,66 @@ tasks:
   setup:
     desc: Set up the omp package in plugin/ from a local checkout or the frozen Bun lockfile.
     dir: plugin
+    env:
+      OMP_ROOT: '{{.OMP_ROOT}}'
     cmds:
       - |
-        root="{{.OMP_ROOT}}"
-        if [ ! -x "$root/node_modules/.bin/tsgo" ]; then
+        packages="ai catalog coding-agent utils"
+        fail() { printf '%s\n' "$1" >&2; exit 1; }
+        for parent in node_modules node_modules/@oh-my-pi node_modules/@types node_modules/.bin; do
+          if [ -L "$parent" ]; then fail "Cannot switch dependencies through a symlink: $parent"; fi
+        done
+        if [ ! -x "$OMP_ROOT/node_modules/.bin/tsgo" ]; then
+          # A local fork can have the same version as the locked packages.
+          # Do not let Bun reuse its links as an installed release.
+          for pkg in $packages; do
+            dest="node_modules/@oh-my-pi/pi-$pkg"
+            if [ -L "$dest" ]; then unlink "$dest"; fi
+          done
+          if [ -L node_modules/@types/bun ]; then unlink node_modules/@types/bun; fi
           exec bun install --frozen-lockfile
         fi
-        mkdir -p node_modules/@oh-my-pi node_modules/@types node_modules/.bin
-        for pkg in ai catalog coding-agent utils; do
-          ln -sfnT "$root/packages/$pkg" "node_modules/@oh-my-pi/pi-$pkg"
+        root=$(realpath "$OMP_ROOT")
+        for src in "$root/node_modules/.bin/oxfmt" "$root/node_modules/@types/bun/package.json"; do
+          test -f "$src" || fail "Incomplete omp checkout: missing $src"
         done
-        ln -sfnT "$root/node_modules/@types/bun" node_modules/@types/bun
+        for pkg in $packages; do
+          test -f "$root/packages/$pkg/package.json" || fail "Missing omp package: $pkg"
+        done
+        link_package() {
+          # ln -T can replace a link, but not a directory from a frozen install.
+          if [ -d "$2" ] && [ ! -L "$2" ]; then
+            test -f "$2/package.json" || fail "Not a package: $2"
+            rm -rf -- "$2"
+          fi
+          ln -sfnT "$1" "$2"
+        }
+        mkdir -p node_modules/@oh-my-pi node_modules/@types node_modules/.bin
+        for pkg in $packages; do
+          link_package "$root/packages/$pkg" "node_modules/@oh-my-pi/pi-$pkg"
+        done
+        link_package "$root/node_modules/@types/bun" node_modules/@types/bun
         for bin in tsgo oxfmt; do
           ln -sfnT "$root/node_modules/.bin/$bin" "node_modules/.bin/$bin"
         done
   catalog:
     desc: Regenerate the gateway's models.json from the plugin's omp catalog.
     dir: plugin
+    env:
+      ALLOW_MODEL_REMOVAL: '{{.ALLOW_MODEL_REMOVAL | default "0"}}'
     cmds:
       - |
         bun -e 'import {getBundledModels,toPiNativeModelSpec} from "@oh-my-pi/pi-catalog";
         const models = getBundledModels("antigravity-cli").filter(m => !m.kind || m.kind === "chat")
           .map(m => ({...toPiNativeModelSpec(m), api: "pi-native-agy"}));
         if (!models.length) throw new Error("Empty Antigravity catalog");
-        await Bun.write("../models.json",JSON.stringify(models,null,2)+"\n")'
+        const manifest = Bun.file("../models.json");
+        if (await manifest.exists() && process.env.ALLOW_MODEL_REMOVAL !== "1") {
+          const ids = new Set(models.map(m => m.id));
+          const missing = (await manifest.json()).map(m => m.id).filter(id => !ids.has(id));
+          if (missing.length) throw new Error(`Catalog would remove ${missing.join(", ")}. Use a newer omp catalog or run task catalog ALLOW_MODEL_REMOVAL=1.`);
+        }
+        await Bun.write(manifest,JSON.stringify(models,null,2)+"\n")'
   lock:
     desc: Regenerate Cargo.lock using the local Cargo cache.
     cmds:
