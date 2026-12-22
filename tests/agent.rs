@@ -67,7 +67,7 @@ fn failure(code: StatusCode, status: &str, message: &str) -> Response {
 }
 
 fn lookup_part(id: &str) -> Value {
-    json!({"functionCall":{"id":id,"name":"mcp_omp_lookup",
+    json!({"functionCall":{"id":id,"name":"mcp_ide-tools_lookup",
         "args":{"key":"xyz","toolSummary":"Look up key"}}})
 }
 
@@ -559,7 +559,7 @@ fn check_lookup_response(request: &Value, expected: &str) {
         .next_back()
         .expect("missing lookup response");
     assert_eq!(response["id"], "call-a");
-    assert_eq!(response["name"], "mcp_omp_lookup");
+    assert_eq!(response["name"], "mcp_ide-tools_lookup");
     assert_eq!(response["response"], json!({"output":expected}));
 }
 
@@ -588,7 +588,7 @@ async fn mcp_lookup_waits_for_omp_and_resumes_the_same_generation_history() -> R
         tools
             .iter()
             .flat_map(|t| t["functionDeclarations"].as_array().unwrap())
-            .any(|t| t["name"] == "mcp_omp_lookup")
+            .any(|t| t["name"] == "mcp_ide-tools_lookup")
     );
     check_lookup_response(&requests[1], result);
     Ok(())
@@ -628,7 +628,7 @@ async fn repeated_agy_call_id_resumes_without_dispatching_lookup_twice() -> Resu
         .next()
         .context("lost the original lookup result")?;
     assert_eq!(first["id"], "call-a");
-    assert_eq!(first["name"], "mcp_omp_lookup");
+    assert_eq!(first["name"], "mcp_ide-tools_lookup");
     assert_eq!(first["response"], json!({"output":"matched xyz"}));
     // agy may append a cancellation error for the duplicate, but never a second success.
     assert!(
@@ -671,7 +671,7 @@ async fn check_segments(g: Gateway, expected: &[(&str, &str)]) -> Result<()> {
     let mut outputs: Vec<_> = responses(requests.last().unwrap())
         .filter_map(|r| {
             let text = r["response"]["output"].as_str()?;
-            assert_eq!(r["name"], "mcp_omp_lookup");
+            assert_eq!(r["name"], "mcp_ide-tools_lookup");
             Some((r["id"].as_str().unwrap(), text))
         })
         .collect();

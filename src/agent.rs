@@ -1,6 +1,6 @@
 use crate::{
     acp::{Pool, Worker},
-    mcp::Call,
+    mcp::{self, Call},
     prompt::{self, Fingerprint},
     request::Input,
     stream::Turn,
@@ -164,7 +164,7 @@ impl Worker {
             // arguments and applies its permission policy before execution.
             let registered = params["toolCall"]["name"]
                 .as_str()
-                .and_then(|s| s.strip_prefix("mcp_omp_"))
+                .and_then(mcp::client_tool)
                 .is_some_and(|n| self.bridge.as_ref().is_some_and(|b| b.names.contains(n)));
             let option = params["options"]
                 .as_array()
@@ -276,7 +276,7 @@ impl Worker {
             let step = planner["step_index"].as_u64()?;
             let call = planner["tool_calls"].as_array_mut()?.get_mut(completed)?;
             call["args"].as_object_mut()?.remove("toolSummary");
-            let name = call["name"].as_str()?.strip_prefix("mcp_omp_")?;
+            let name = mcp::client_tool(call["name"].as_str()?)?;
             Some((step, prompt::digest(&(name, &call["args"])).ok()?))
         })
         .await
@@ -284,10 +284,7 @@ impl Worker {
     }
 
     fn announce(&mut self, update: &Value) -> Result<()> {
-        if let Some(name) = update["name"]
-            .as_str()
-            .and_then(|n| n.strip_prefix("mcp_omp_"))
-        {
+        if let Some(name) = update["name"].as_str().and_then(mcp::client_tool) {
             let id = update["toolCallId"]
                 .as_str()
                 .context("Missing ACP tool ID")?;
@@ -526,7 +523,9 @@ pub async fn run(
     if required {
         instructions.push_str("\nInvoke a client tool before answering. Available client tools: ");
         for t in &tools {
-            instructions.push_str(&format!("mcp_omp_{} ", t["name"].as_str().unwrap()));
+            instructions.push_str(mcp::TOOL_PREFIX);
+            instructions.push_str(t["name"].as_str().unwrap());
+            instructions.push(' ');
         }
     }
     let key = prompt::digest(&(session, model, &input.effort, &instructions, &tools))?;

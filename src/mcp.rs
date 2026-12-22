@@ -16,6 +16,14 @@ use tokio::{
     task::{JoinHandle, JoinSet},
 };
 
+// agy qualifies each bare MCP tool as mcp_<server>_<tool>.
+const SERVER_NAME: &str = "ide-tools";
+pub const TOOL_PREFIX: &str = "mcp_ide-tools_";
+
+pub fn client_tool(name: &str) -> Option<&str> {
+    name.strip_prefix(TOOL_PREFIX)
+}
+
 /// A child launched by agy as a stdio MCP server. Neither the session ID nor
 /// any login material needs to cross the command line.
 pub fn stdio(path: &Path) -> Result<()> {
@@ -94,9 +102,9 @@ impl Bridge {
         let program = serde_json::to_string(&program)?;
         let args = serde_json::to_string(&json!(["--mcp", socket]))?;
         agent.push_str(&format!(
-            "mcpServers:\n  - name: omp\n    command: {program}\n    args: {args}\n"
+            "mcpServers:\n  - name: {SERVER_NAME}\n    command: {program}\n    args: {args}\n\
+             ---\nUse the client's {TOOL_PREFIX} tools for workspace actions. The workspace is managed by the client.\n"
         ));
-        agent.push_str("---\nUse the client's mcp_omp_ tools for workspace actions. The workspace is managed by the client.\n");
         let agents = dir.join(".agents/agents");
         fs::create_dir_all(&agents)?;
         fs::write(agents.join("pi-native-agy.md"), agent)?;
@@ -162,7 +170,7 @@ async fn serve(
                 if id.is_null(){continue;}
                 let p=&msg["params"];
                 let body=match msg["method"].as_str(){
-                    Some("initialize")=>json!({"result":{"protocolVersion":p["protocolVersion"],"capabilities":{"tools":{}},"serverInfo":{"name":"omp","version":env!("CARGO_PKG_VERSION")}}}),
+                    Some("initialize")=>json!({"result":{"protocolVersion":p["protocolVersion"],"capabilities":{"tools":{}},"serverInfo":{"name":SERVER_NAME,"version":env!("CARGO_PKG_VERSION")}}}),
                     Some("ping")=>json!({"result":{}}),
                     Some("tools/list")=>{
                         listed.store(true,Ordering::Release);
