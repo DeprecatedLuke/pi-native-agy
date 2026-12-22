@@ -10,9 +10,8 @@ pub fn digest(value: &impl serde::Serialize) -> Result<Fingerprint> {
     Ok(hash.finalize().into())
 }
 
-// The client can prune results and rewrite arguments after execution. The
-// original values still live in agy. Match those steps by call identity, but
-// never reuse a worker across a changed user message or assistant answer.
+// Check call identity even when omp rewrites tool arguments. Result payloads
+// have a separate ledger so marked elisions do not hide ordinary corrections.
 pub fn fingerprint(entry: &Value) -> Result<Fingerprint> {
     let mut hash = Sha256::new();
     serde_json::to_writer(&mut hash, &entry["role"])?;

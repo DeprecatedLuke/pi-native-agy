@@ -637,6 +637,61 @@ async fn mcp_lookup_waits_for_omp_and_resumes_the_same_generation_history() -> R
     Ok(())
 }
 
+#[tokio::test]
+async fn mcp_marked_elision_preserves_history_but_a_corrected_result_replays() -> Result<()> {
+    const DRAFT: &str = "record: draft";
+    const SETTLED: &str = "record: settled";
+    let g = Gateway::start(|n| match n {
+        1 => lookup("call-a", "STOP"),
+        _ => text_response("Noted."),
+    })
+    .await?;
+    let mut context = with_lookup_result(&g, DRAFT).await?;
+    let mut answer = g.turn(&context, "stop").await?;
+    let original = context["messages"][2].clone();
+    let edits = [
+        (Some("prunedAt"), "[output pruned]", "After pruning?"),
+        (None, DRAFT, "After restoring the original?"),
+        (
+            Some("compactedAt"),
+            "record: [… omitted …]",
+            "After compaction?",
+        ),
+        (None, SETTLED, "After correcting the record?"),
+    ];
+    for (marker, text, question) in edits {
+        // Replace only the result body and optional marker, retaining the same call ID.
+        let mut result = original.clone();
+        result["content"][0]["text"] = json!(text);
+        if let Some(key) = marker {
+            result[key] = json!(1_780_000_000_000_u64);
+        }
+        let messages = context["messages"].as_array_mut().unwrap();
+        messages[2] = result;
+        messages.extend([answer, json!({"role":"user","content":question})]);
+        answer = g.turn(&context, "stop").await?;
+    }
+    let requests = g.finish().await?;
+    assert_eq!(requests.len(), edits.len() + 2);
+    let cascade = requests[0]["labels"]["cascade_id"].as_str().unwrap();
+    assert_eq!(requests[1]["labels"]["cascade_id"], cascade);
+    check_lookup_response(&requests[1], DRAFT);
+    for (request, (_, text, question)) in requests[2..].iter().zip(edits) {
+        let id = request["labels"]["cascade_id"].as_str().unwrap();
+        if text == SETTLED {
+            assert_ne!(id, cascade, "kept stale tool output after correction");
+            let replay = request["contents"].to_string();
+            assert!(replay.contains(SETTLED) && replay.contains(question));
+            assert!(!replay.contains(DRAFT), "stale result in corrected history");
+        } else {
+            assert_eq!(id, cascade, "{question}");
+            assert_eq!(prompt(request), Some(question));
+            check_lookup_response(request, DRAFT);
+        }
+    }
+    Ok(())
+}
+
 fn resumed_after_wave(requests: &[Value]) -> &Value {
     let original = &requests[0];
     // Unanswered children may send cancellation follow-ups as the gateway exits.

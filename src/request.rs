@@ -1,8 +1,14 @@
+use crate::prompt::{Fingerprint, digest};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+
+pub struct ResultStamp {
+    pub digest: Fingerprint,
+    pub elided: bool,
+}
 
 pub struct Input {
     pub body: Value,
@@ -10,6 +16,7 @@ pub struct Input {
     pub hide_thinking: bool,
     pub accept_empty: bool,
     pub markup_defused: bool,
+    pub results: Vec<ResultStamp>,
 }
 
 pub fn signature(value: &Value) -> Option<&str> {
@@ -30,15 +37,17 @@ fn image(part: &Value) -> Result<Value> {
     let mime = part["mimeType"]
         .as_str()
         .context("Missing image MIME type")?;
-    if let Some(url) = (part["providerFile"]["provider"] == "google")
+    // ACP consumes inline bytes. A mirror URI must not hide usable data.
+    if let Some(data) = part["data"].as_str().filter(|s| !s.is_empty()) {
+        Ok(json!({"inlineData":{"mimeType":mime,"data":data}}))
+    } else if let Some(url) = (part["providerFile"]["provider"] == "google")
         .then(|| part["providerFile"]["uri"].as_str())
         .flatten()
         .or_else(|| part["url"].as_str())
     {
         Ok(json!({"fileData":{"mimeType":mime,"fileUri":url}}))
     } else {
-        let data = part["data"].as_str().context("Missing image data")?;
-        Ok(json!({"inlineData":{"mimeType":mime,"data":data}}))
+        bail!("Missing image data")
     }
 }
 
@@ -169,7 +178,11 @@ fn results_for(messages: &[Value]) -> Result<Results<'_>> {
     Ok(results)
 }
 
-fn contents(messages: &[Value], model: &Value) -> Result<Vec<Value>> {
+fn contents(
+    messages: &[Value],
+    model: &Value,
+    stamps: &mut Vec<ResultStamp>,
+) -> Result<Vec<Value>> {
     let mut turns = Vec::new();
     let results = results_for(messages)?;
     let vision = model["input"]
@@ -235,7 +248,8 @@ fn contents(messages: &[Value], model: &Value) -> Result<Vec<Value>> {
                             let id = block["id"].as_str().context("Missing tool call id")?;
                             // A single response turn must follow the entire parallel batch in
                             // call order, even if tools completed in the opposite order.
-                            let reply = match results.paired.get(&(index, id)) {
+                            let result = results.paired.get(&(index, id));
+                            let reply = match result {
                                 Some(result) => response(result, block, vision)?,
                                 None => {
                                     json!({"functionResponse": {
@@ -245,6 +259,14 @@ fn contents(messages: &[Value], model: &Value) -> Result<Vec<Value>> {
                                     }})
                                 }
                             };
+                            // Keep this ledger in call order too. IDs can be reused
+                            // across turns, so a global set of pruned IDs is unsafe.
+                            stamps.push(ResultStamp {
+                                digest: digest(&reply)?,
+                                elided: result.is_some_and(|m| {
+                                    m["prunedAt"].is_number() || m["compactedAt"].is_number()
+                                }),
+                            });
                             replies.push(reply);
                             (
                                 json!({"functionCall": {
@@ -367,7 +389,8 @@ pub fn build(context: &Value, opts: &Value, model: &Value, wire_fixture: bool) -
         .as_array()
         .context("Expected context.messages array")?;
     let mut body = json!({"generationConfig": generation_config(opts, wire_fixture)?});
-    body["contents"] = Value::Array(contents(messages, model)?);
+    let mut results = Vec::new();
+    body["contents"] = Value::Array(contents(messages, model, &mut results)?);
     if let Some(key) = opts["promptCacheKey"]
         .as_str()
         .filter(|x| !x.is_empty())
@@ -394,6 +417,7 @@ pub fn build(context: &Value, opts: &Value, model: &Value, wire_fixture: bool) -
     tools(&mut body, context, &opts["toolChoice"])?;
     Ok(Input {
         body,
+        results,
         effort: effort(opts),
         hide_thinking: opts["hideThinkingSummary"] == true,
         accept_empty: opts["acceptEmptyResponse"] == true,

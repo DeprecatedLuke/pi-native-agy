@@ -2,7 +2,7 @@ use crate::{
     acp::{Pool, Worker},
     mcp::{self, Call},
     prompt::{self, Fingerprint},
-    request::Input,
+    request::{Input, ResultStamp},
     stream::Turn,
     tools,
 };
@@ -32,6 +32,7 @@ struct Pending {
 #[derive(Default)]
 pub struct State {
     prefix: Vec<Fingerprint>,
+    results: Vec<Fingerprint>,
     pending: Option<Pending>,
     automatic: Option<Fingerprint>,
     announced: VecDeque<Announcement>,
@@ -61,7 +62,10 @@ impl State {
     }
 
     pub fn same_completion(&self, other: &Self) -> bool {
-        !self.parked() && !other.parked() && self.prefix == other.prefix
+        !self.parked()
+            && !other.parked()
+            && self.prefix == other.prefix
+            && self.results == other.results
     }
 
     fn answer(&mut self, id: String, call: Call, output: Value) -> Result<()> {
@@ -72,11 +76,26 @@ impl State {
             .map_err(|_| anyhow::anyhow!("agy abandoned the MCP request"))
     }
 
-    fn accepts(&self, history: &[Fingerprint], entries: &[Value], defused: bool) -> bool {
+    fn accepts(
+        &self,
+        history: &[Fingerprint],
+        entries: &[Value],
+        defused: bool,
+        results: &[ResultStamp],
+    ) -> bool {
         let Some((answer, prior)) = self.prefix.split_last() else {
             return false;
         };
         if history.len() <= self.prefix.len() || !history.starts_with(prior) {
+            return false;
+        }
+        if results.len() < self.results.len()
+            || self
+                .results
+                .iter()
+                .zip(results)
+                .any(|(old, new)| !new.elided && *old != new.digest)
+        {
             return false;
         }
         if history[prior.len()] != *answer
@@ -627,7 +646,8 @@ pub async fn run(
         }
     }
     let mut worker = match pool.take(key, |w| {
-        w.state.accepts(&history, entries, input.markup_defused)
+        w.state
+            .accepts(&history, entries, input.markup_defused, &input.results)
     }) {
         Some(worker) => worker,
         None => {
@@ -666,6 +686,15 @@ pub async fn run(
         resumed = true;
     }
     worker.state.prefix = history;
+    // A pruning notice on a warm turn never replaces what agy was given.
+    let retained = worker.state.results.len();
+    worker.state.results.extend(
+        input
+            .results
+            .into_iter()
+            .skip(retained)
+            .map(|stamp| stamp.digest),
+    );
     if resumed {
         worker.drive(turn, false, false, input.accept_empty).await?;
     } else {
