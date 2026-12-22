@@ -43,6 +43,30 @@ impl State {
         self.pending.is_some()
     }
 
+    pub fn connected(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_none_or(|p| !p.call.reply.is_closed())
+    }
+
+    pub fn yielded(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|p| p.client_name == "yield")
+    }
+
+    pub fn same_completion(&self, other: &Self) -> bool {
+        !self.parked() && !other.parked() && self.prefix == other.prefix
+    }
+
+    fn answer(&mut self, id: String, call: Call, output: Value) -> Result<()> {
+        let identity = prompt::digest(&(&call.name, &call.args))?;
+        self.answered.insert(id, (identity, output.clone()));
+        call.reply
+            .send(output)
+            .map_err(|_| anyhow::anyhow!("agy abandoned the MCP request"))
+    }
+
     fn accepts(&self, history: &[Fingerprint], entries: &[Value]) -> bool {
         if history.len() <= self.prefix.len() || !history.starts_with(&self.prefix) {
             return false;
@@ -361,7 +385,18 @@ impl Worker {
             .as_ref()
             .and_then(|b| b.routes.get(&call.name))
             .context("Unregistered MCP tool")?;
-        let (name, arguments) = route.translate(&call.name, &call.args)?;
+        let (name, arguments) = match route.translate(&call.name, &call.args) {
+            Ok(translated) => translated,
+            Err(error) => {
+                // A bad argument belongs to this call, not to its siblings.
+                let failure = json!({
+                    "content":[{"type":"text","text":error.to_string()}],
+                    "isError":true
+                });
+                self.state.answer(announcement.id, call, failure)?;
+                return Ok(false);
+            }
+        };
         output.finish(turn).await?;
         let id = Uuid::new_v4().to_string();
         if let Some(n) = self.state.occupied {
@@ -591,16 +626,7 @@ pub async fn run(
                 "content":[{"type":"text","text":format!("Full tool result supplied separately in the client input, id={}.",pending.client_id)}],
                 "isError": reply["response"].get("error").is_some()
             }));
-        let identity = prompt::digest(&(&pending.call.name, &pending.call.args))?;
-        worker
-            .state
-            .answered
-            .insert(pending.agy_id, (identity, output.clone()));
-        pending
-            .call
-            .reply
-            .send(output)
-            .map_err(|_| anyhow::anyhow!("agy abandoned the MCP request"))?;
+        worker.state.answer(pending.agy_id, pending.call, output)?;
         resumed = true;
     }
     worker.state.prefix = history;

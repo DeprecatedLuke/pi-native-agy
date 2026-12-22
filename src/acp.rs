@@ -361,6 +361,21 @@ struct Idle {
     until: Instant,
     worker: Worker,
 }
+
+impl Idle {
+    fn live(&mut self) -> bool {
+        self.until > Instant::now()
+            && self.worker.state.connected()
+            && matches!(self.worker.process.try_wait(), Ok(None))
+    }
+
+    // A structured child can finish on yield without another provider turn.
+    // Keep it revivable when possible, but not at the expense of its parent.
+    fn priority(&self) -> (bool, bool) {
+        (self.scoped, !self.worker.state.yielded())
+    }
+}
+
 pub struct Pool {
     #[cfg(all(debug_assertions, feature = "fixtures"))]
     pub wire_port: Option<u16>,
@@ -385,9 +400,7 @@ impl Pool {
             loop {
                 tokio::time::sleep(Duration::from_secs(10)).await;
                 let Some(queue) = weak.upgrade() else { break };
-                queue.lock().unwrap().retain_mut(|w| {
-                    w.until > Instant::now() && matches!(w.worker.process.try_wait(), Ok(None))
-                });
+                queue.lock().unwrap().retain_mut(Idle::live);
             }
         });
         Ok(Self {
@@ -416,29 +429,18 @@ impl Pool {
     // writes to a prompt or consumes a tool reply owned by another request.
     pub fn take(&self, key: [u8; 32], matches: impl Fn(&Worker) -> bool) -> Option<Worker> {
         let mut q = self.idle.lock().unwrap();
-        let i = q
-            .iter()
-            .rposition(|w| w.key == key && w.until > Instant::now() && matches(&w.worker))?;
-        let mut entry = q.remove(i)?;
-        matches!(entry.worker.process.try_wait(), Ok(None)).then_some(entry.worker)
+        q.retain_mut(Idle::live);
+        let i = q.iter().rposition(|w| w.key == key && matches(&w.worker))?;
+        Some(q.remove(i)?.worker)
     }
 
     pub fn put(&self, key: [u8; 32], worker: Worker, scoped: bool) {
         let mut q = self.idle.lock().unwrap();
         let now = Instant::now();
-        q.retain_mut(|w| w.until > now && matches!(w.worker.process.try_wait(), Ok(None)));
-        // Waiting for an MCP result must not displace the parent or a
-        // completed child. Bound each class, evicting anonymous calls first.
+        q.retain_mut(|w| {
+            w.live() && !(w.key == key && w.worker.state.same_completion(&worker.state))
+        });
         let parked = worker.state.parked();
-        let same_class = |w: &Idle| w.worker.state.parked() == parked;
-        if q.iter().filter(|w| same_class(w)).count() >= CAPACITY {
-            let anonymous = q.iter().position(|w| !w.scoped && same_class(w));
-            if let Some(i) = anonymous.or_else(|| q.iter().position(|w| scoped && same_class(w))) {
-                q.remove(i);
-            } else {
-                return;
-            }
-        }
         let ttl = if !scoped {
             Duration::from_secs(155)
         } else if parked {
@@ -446,11 +448,26 @@ impl Pool {
         } else {
             Duration::from_secs(600)
         };
-        q.push_back(Idle {
+        let entry = Idle {
             key,
             scoped,
             worker,
             until: now + ttl,
-        });
+        };
+        if !entry.worker.state.connected() {
+            return;
+        }
+        let class = q
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| w.worker.state.parked() == parked);
+        if class.clone().count() >= CAPACITY {
+            let (i, victim) = class.min_by_key(|(_, w)| w.priority()).unwrap();
+            if victim.priority() > entry.priority() {
+                return;
+            }
+            q.remove(i);
+        }
+        q.push_back(entry);
     }
 }

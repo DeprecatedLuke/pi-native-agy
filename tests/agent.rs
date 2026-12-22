@@ -625,6 +625,82 @@ async fn mcp_reordered_schema_keys_resume_the_parked_lookup_without_replay() -> 
     Ok(())
 }
 
+fn batch_response<'a>(request: &'a Value, id: &str, name: &str) -> &'a Value {
+    let reply = responses(request)
+        .find(|r| r["id"] == id)
+        .unwrap_or_else(|| panic!("missing MCP response for {id}"));
+    assert_eq!(reply["name"], name);
+    &reply["response"]
+}
+
+#[tokio::test]
+async fn mcp_reversed_tool_inventory_preserves_both_parked_lookups() -> Result<()> {
+    let g = Gateway::start(|n| match n {
+        1 => finished("STOP", &[lookup_part("call-a"), lookup_part("call-b")]),
+        _ => text_response("Both lookups complete."),
+    })
+    .await?;
+    let mut context = lookup_context();
+    let tools = context["tools"].as_array_mut().unwrap();
+    tools.push(client_tool(
+        "read",
+        json!({"path":{"type":"string"}}),
+        &["path"],
+    ));
+    let first = answer_lookup(&g, &mut context, "matched xyz", 1).await?;
+    context["tools"].as_array_mut().unwrap().reverse();
+    let second = answer_lookup(&g, &mut context, "matched xyz", 1).await?;
+    assert_ne!(first, second);
+    g.turn(&context, "stop").await?;
+    let requests = g.finish_pair().await?;
+    assert_eq!(responses(&requests[1]).count(), 2);
+    for id in ["call-a", "call-b"] {
+        let response = batch_response(&requests[1], id, "mcp_ide-tools_lookup");
+        assert_eq!(response, &json!({"output":"matched xyz"}));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_reversed_read_range_errors_only_the_invalid_batch_member() -> Result<()> {
+    let g = Gateway::start(|n| {
+        let read = |id: &str, start: u32, end: u32| {
+            json!({"functionCall":{
+                "id":id,"name":"mcp_ide-tools_read_file","args":{"AbsolutePath":"/repo/a.ts",
+                    "StartLine":start,"EndLine":end,"toolSummary":"Read selected lines"}
+            }})
+        };
+        match n {
+            1 => finished("STOP", &[read("bad", 10, 5), read("good", 5, 10)]),
+            _ => text_response("Read complete."),
+        }
+    })
+    .await?;
+    let read = client_tool("read", json!({"path":{"type":"string"}}), &["path"]);
+    let mut context = json!({"tools":[read],"messages":[{"role":"user","content":"Read a.ts."}]});
+    let message = g.turn(&context, "toolUse").await?;
+    answer_tool(
+        &mut context,
+        message,
+        "read",
+        &json!({"path":"/repo/a.ts:5-10"}),
+        "valid lines",
+    )?;
+    g.turn(&context, "stop").await?;
+    let requests = g.finish_pair().await?;
+    assert_eq!(responses(&requests[1]).count(), 2);
+    let bad = batch_response(&requests[1], "bad", "mcp_ide-tools_read_file");
+    let error = bad["error"].as_str().context("missing range error")?;
+    assert!(
+        error.contains("EndLine") || error.contains("range"),
+        "{error}"
+    );
+    assert!(bad.get("output").is_none());
+    let good = batch_response(&requests[1], "good", "mcp_ide-tools_read_file");
+    assert_eq!(good, &json!({"output":"valid lines"}));
+    Ok(())
+}
+
 fn client_declarations(request: &Value) -> impl Iterator<Item = &Value> {
     request["tools"]
         .as_array()
@@ -648,7 +724,7 @@ fn alias_tools() -> Vec<Value> {
         client_tool("read", json!({"path":s}), &["path"]),
         client_tool(
             "grep",
-            json!({"pattern":s,"path":s,"case":b,"skip":n}),
+            json!({"pattern":s,"path":s,"case":b,"skip":n,"gitignore":b}),
             &["pattern"],
         ),
         client_tool("glob", json!({"path":s,"limit":n}), &[]),
@@ -686,6 +762,14 @@ fn check_declarations(request: &Value, cases: &[ToolCase]) {
             .unwrap_or_else(|| panic!("missing declaration for {name}"));
         let schema = &declaration["parameters"];
         for (key, value) in args.as_object().unwrap() {
+            if key == "skip" {
+                let ty = schema["properties"][key]["type"].as_str();
+                assert!(
+                    matches!(ty, Some("INTEGER" | "NUMBER")),
+                    "{name}.skip: {ty:?}"
+                );
+                continue;
+            }
             let ty = match value {
                 Value::String(_) => "STRING",
                 Value::Number(_) => "INTEGER",
@@ -696,6 +780,7 @@ fn check_declarations(request: &Value, cases: &[ToolCase]) {
             assert_eq!(schema["properties"][key]["type"], ty, "{name}.{key}");
         }
         for key in schema["required"].as_array().unwrap() {
+            assert!(key != "skip" && key != "gitignore", "{name} requires {key}");
             assert!(
                 key == "toolSummary" || args.get(key.as_str().unwrap()).is_some(),
                 "{name} requires {key}"
@@ -773,8 +858,9 @@ async fn mcp_aliases_translate_to_omp_and_resume_as_the_original_model_calls() -
         ("list_dir", json!({"DirectoryPath":"/repo"}), "read", json!({"path":"/repo"})),
         ("read_url_content", json!({"Url":"https://example.org/a"}), "read", json!({"path":"https://example.org/a"})),
         ("grep_search", json!({"SearchPath":"/repo","Query":"f(x).+","IsRegex":false,"CaseInsensitive":true,
-            "Includes":["!**/vendor/*","*.ts","src/*.js"]}),
-            "grep", json!({"pattern":r"f\(x\)\.\+","path":"/repo/**/*.ts;/repo/src/*.js;!**/vendor/*","case":false})),
+            "Includes":["!**/vendor/*","*.ts","src/*.js"],"skip":20,"gitignore":false}),
+            "grep", json!({"pattern":r"f\(x\)\.\+","path":"/repo/**/*.ts;/repo/src/*.js;!**/vendor/*",
+                "case":false,"skip":20,"gitignore":false})),
         ("find_by_name", json!({"SearchDirectory":"/repo","Pattern":"*.toml"}), "glob", json!({"path":"/repo/**/*.toml"})),
         ("write_file", json!({"TargetFile":"/repo/a.ts","CodeContent":"x\n"}), "write", json!({"path":"/repo/a.ts","content":"x\n"})),
         ("edit_file", json!({"TargetFile":"/repo/a.ts","Target":"x\n","Replacement":"y\n","AllowMultiple":true}),

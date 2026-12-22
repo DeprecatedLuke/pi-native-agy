@@ -19,7 +19,7 @@ pub enum Route {
     ReadFile,
     ListDir,
     ReadUrl,
-    Grep,
+    Grep { skip: bool, gitignore: bool },
     Find,
     Write,
     Edit,
@@ -80,15 +80,24 @@ pub fn bridge<'a>(tools: impl Iterator<Item = &'a Value>) -> Vec<Tool> {
                 );
             }
             "grep" if has(&["pattern", "path", "case"]) => {
+                let skip = has(&["skip"]);
+                let gitignore = has(&["gitignore"]);
+                let mut fields = json!({
+                    "SearchPath":{"type":"string"}, "Query":{"type":"string"},
+                    "IsRegex":{"type":"boolean"}, "CaseInsensitive":{"type":"boolean"},
+                    "Includes":{"type":"array","items":{"type":"string"},"description":"File globs; prefix exclusions with !."}
+                });
+                if skip {
+                    fields["skip"] = json!({"type":"integer","minimum":0,"description":"Number of matching files to skip."});
+                }
+                if gitignore {
+                    fields["gitignore"] = json!({"type":"boolean"});
+                }
                 add(
                     "grep_search",
-                    Route::Grep,
+                    Route::Grep { skip, gitignore },
                     "Search file contents under SearchPath. Query is literal unless IsRegex is true.",
-                    json!({
-                        "SearchPath":{"type":"string"}, "Query":{"type":"string"},
-                        "IsRegex":{"type":"boolean"}, "CaseInsensitive":{"type":"boolean"},
-                        "Includes":{"type":"array","items":{"type":"string"},"description":"File globs; prefix exclusions with !."}
-                    }),
+                    fields,
                     &["SearchPath", "Query"],
                 );
             }
@@ -170,6 +179,9 @@ pub fn bridge<'a>(tools: impl Iterator<Item = &'a Value>) -> Vec<Tool> {
             });
         }
     }
+    // omp can rebuild the same enabled set in a different iteration order.
+    // Keep both the worker key and the actual MCP declaration order stable.
+    out.sort_unstable_by(|a, b| a.name.cmp(&b.name));
     out
 }
 
@@ -263,7 +275,7 @@ impl Route {
             }
             Self::ListDir => ("read", json!({"path":text("DirectoryPath")?})),
             Self::ReadUrl => ("read", json!({"path":text("Url")?})),
-            Self::Grep => {
+            Self::Grep { skip, gitignore } => {
                 let q = text("Query")?;
                 let pattern = if flag("IsRegex")? {
                     q.to_owned()
@@ -274,6 +286,12 @@ impl Route {
                 let mut out = json!({"pattern":pattern,"path":path});
                 if flag("CaseInsensitive")? {
                     out["case"] = json!(false);
+                }
+                if skip && !args["skip"].is_null() {
+                    out["skip"] = json!(args["skip"].as_u64().context("Invalid grep skip")?);
+                }
+                if gitignore && !args["gitignore"].is_null() {
+                    out["gitignore"] = json!(flag("gitignore")?);
                 }
                 ("grep", out)
             }
