@@ -28,7 +28,7 @@ pub struct Worker {
     pub bridge: Option<Bridge>,
     pub state: agent::State,
     instructions: String,
-    dir: TempDir,
+    pub dir: TempDir,
     pub sandboxed: bool,
     pub profile: Option<PathBuf>,
     pub session: String,

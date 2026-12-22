@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::{io::Write, path::Path};
 
 pub type Fingerprint = [u8; 32];
 
@@ -158,7 +159,8 @@ pub fn assistant(message: &Value) -> Result<Option<Fingerprint>> {
 // agy wraps user text in USER_REQUEST and appends workspace metadata before
 // applying its 192,000-byte limit. Keep headroom even for split instructions.
 const PROMPT_BYTES: usize = 180_000;
-const MCP_BYTES: usize = 46 * 1024;
+const INLINE_BYTES: usize = 8 * 1024;
+const VERBATIM_BYTES: usize = 46 * 1024;
 
 fn image(part: &Value) -> Result<Value> {
     let inline = &part["inlineData"];
@@ -169,18 +171,48 @@ fn image(part: &Value) -> Result<Value> {
     Ok(json!({"type":"image","mimeType":inline["mimeType"],"data":inline["data"]}))
 }
 
-// Beyond the MCP limit agy silently replaces the tail with a truncation
-// notice. Deliver that result in a subsequent chunked ACP prompt instead.
-pub fn mcp_reply(reply: &Value) -> Result<Option<Value>> {
+// Some accounts spill at 10 KiB, and agy's private output.txt cannot be
+// opened by omp. Keep the full text on the host, not in the sandbox mount.
+fn excerpt(dir: &Path, text: &str) -> Option<String> {
+    let mut file = tempfile::Builder::new().prefix("result-").suffix(".log").tempfile_in(dir).ok()?;
+    file.write_all(text.as_bytes()).ok()?;
+    let path = file.path().to_str()?;
+    let pointer = text.match_indices("local://").find_map(|(i, _)| {
+        let digits = text[i + 8..].bytes().take(20).take_while(u8::is_ascii_digit).count();
+        let suffix = &text[i + 8 + digits..];
+        (digits != 0 && suffix.starts_with(".log")).then(|| &text[i..i + 12 + digits])
+    });
+    let available = INLINE_BYTES.checked_sub(path.len() + 96 + pointer.map_or(0, str::len))?;
+    let head = text.floor_char_boundary(available * 2 / 3);
+    let tail = text.ceil_char_boundary(text.len() - (available - head));
+    let extra = pointer.filter(|s| !text[..head].contains(s) && !text[tail..].contains(s)).unwrap_or("");
+    let out = format!(
+        "{}\n[... omitted {} bytes; full output: {path} ...]\n{extra}\n{}",
+        &text[..head], tail - head, &text[tail..]
+    );
+    file.keep().ok()?;
+    Some(out)
+}
+
+pub fn mcp_reply(reply: &Value, dir: &Path) -> Result<Option<Value>> {
     let result = &reply["response"];
     let text = result
         .get("error")
         .unwrap_or(&result["output"])
         .as_str()
         .context("Missing tool output")?;
-    if text.len() > MCP_BYTES {
+    // Retain the existing lossless chunked path for very large results
+    // and use it as a fallback when the host cannot keep a recovery file.
+    let preview;
+    let text = if text.len() > VERBATIM_BYTES {
         return Ok(None);
-    }
+    } else if text.len() > INLINE_BYTES {
+        let Some(short) = excerpt(dir, text) else { return Ok(None) };
+        preview = short;
+        &preview
+    } else {
+        text
+    };
     let mut blocks = vec![json!({"type":"text","text":text})];
     for part in reply["parts"].as_array().into_iter().flatten() {
         blocks.push(image(part)?);
@@ -188,6 +220,37 @@ pub fn mcp_reply(reply: &Value) -> Result<Option<Value>> {
     Ok(Some(
         json!({"content":blocks,"isError":result.get("error").is_some()}),
     ))
+}
+
+fn replay_call(call: &Value, reply: Option<&Value>) -> String {
+    let applied = reply.is_some_and(|r| {
+        r["id"] == call["id"] && r["name"] == call["name"]
+            && r["response"]["output"].is_string() && r["response"].get("error").is_none()
+    });
+    if !applied || !matches!(call["name"].as_str(), Some("write" | "edit" | "write_file" | "edit_file"))
+        || call["args"].to_string().len() <= 4096
+    {
+        return call.to_string();
+    }
+    fn omit(value: &mut Value) {
+        match value {
+            Value::String(text) if text.len() > 1024 => {
+                *text = format!("[omitted {} bytes already applied]", text.len());
+            }
+            Value::Object(fields) => {
+                for (key, v) in fields {
+                    if !matches!(key.as_str(), "path" | "file_path" | "TargetFile" | "AbsolutePath") {
+                        omit(v);
+                    }
+                }
+            }
+            Value::Array(values) => values.iter_mut().for_each(omit),
+            _ => (),
+        }
+    }
+    let mut compact = call.clone();
+    omit(&mut compact["args"]);
+    compact.to_string()
 }
 
 #[derive(Default)]
@@ -232,13 +295,13 @@ impl Builder {
         self.blocks.push(image(part)?);
         Ok(())
     }
-    fn part(&mut self, part: &Value) -> Result<()> {
+    fn part(&mut self, part: &Value, reply: Option<&Value>) -> Result<()> {
         if let Some(t) = part["text"].as_str() {
             if part["thought"] != true {
                 self.append(t);
             }
         } else if let Some(f) = part.get("functionCall") {
-            self.append(&format!("\n[Previous tool call: {}]\n", f));
+            self.append(&format!("\n[Previous tool call: {}]\n", replay_call(f, reply)));
         } else if let Some(f) = part.get("functionResponse") {
             let result = &f["response"];
             let label = if result.get("error").is_some() {
@@ -286,6 +349,10 @@ pub fn prompts(entries: &[Value], hint: &str) -> Result<Vec<Vec<Value>>> {
                 "[User]\n"
             });
         }
+        // request::build places each batch's paired results in call order
+        // immediately after the model entry. IDs may recur in later batches.
+        let mut replies = entries.get(i + 1).and_then(|e| e["parts"].as_array())
+            .into_iter().flatten().filter_map(|p| p.get("functionResponse"));
         for (j, part) in entry["parts"]
             .as_array()
             .context("Missing input parts")?
@@ -295,7 +362,8 @@ pub fn prompts(entries: &[Value], hint: &str) -> Result<Vec<Vec<Value>>> {
             if j > 0 {
                 b.append("\n");
             }
-            b.part(part)?;
+            let reply = if part.get("functionCall").is_some() { replies.next() } else { None };
+            b.part(part, reply)?;
         }
     }
     if entries.last().is_some_and(|e| e["role"] == "model") {

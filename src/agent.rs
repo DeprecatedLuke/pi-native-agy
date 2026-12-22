@@ -748,7 +748,7 @@ pub async fn run(
     let mut resumed = false;
     if let Some(pending) = worker.state.pending.take() {
         let reply = &tail[0]["parts"][0]["functionResponse"];
-        let output = prompt::mcp_reply(reply)?;
+        let output = prompt::mcp_reply(reply, worker.dir.path())?;
         let call = worker.obtain_call(&pending.tool, pending.hold).await?;
         let steer = if output.is_some() { &tail[1..] } else { tail };
         if !steer.is_empty() {
