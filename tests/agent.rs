@@ -188,7 +188,9 @@ impl Gateway {
     }
 
     fn request(&self, context: &Value, mut options: Value) -> reqwest::RequestBuilder {
-        options["sessionId"] = json!("agent");
+        if options.get("sessionId").is_none() {
+            options["sessionId"] = json!("agent");
+        }
         options["reasoning"] = json!("high");
         self.client
             .post(format!("{}/stream", self.url))
@@ -602,6 +604,87 @@ async fn mcp_lookup_waits_for_omp_and_resumes_the_same_generation_history() -> R
     assert_eq!(prompt(&requests[0]), Some("Look up xyz."));
     assert!(client_declarations(&requests[0]).any(|d| d["name"] == "mcp_ide-tools_lookup"));
     check_lookup_response(&requests[1], result);
+    Ok(())
+}
+
+fn resumed_after_wave(requests: &[Value]) -> &Value {
+    let original = &requests[0];
+    // Unanswered children may send cancellation follow-ups as the gateway exits.
+    let cascade = original["labels"]["cascade_id"].as_str().unwrap();
+    let mut turns = requests[1..]
+        .iter()
+        .filter(|r| r["labels"]["cascade_id"] == cascade);
+    let resumed = turns.next().expect("original cascade was evicted");
+    assert!(turns.next().is_none(), "unexpected extra parent generation");
+    assert_eq!(resumed["sessionId"], original["sessionId"]);
+    let prefix = original["contents"].as_array().unwrap();
+    assert!(
+        resumed["contents"].as_array().unwrap().starts_with(prefix),
+        "lost original ACP prefix"
+    );
+    resumed
+}
+
+#[tokio::test]
+async fn mcp_capacity_terminal_child_yields_do_not_displace_a_parked_parent() -> Result<()> {
+    let g = Gateway::start(|n| match n {
+        1 => lookup("call-a", "STOP"),
+        2..=13 => finished(
+            "STOP",
+            &[json!({"functionCall":{
+                "id":format!("yield-{n}"),"name":"mcp_ide-tools_yield",
+                "args":{"data":"finished","toolSummary":"Submit child result"}
+            }})],
+        ),
+        _ => text_response("Parent complete."),
+    })
+    .await?;
+    let parent = with_lookup_result(&g, "parent record").await?;
+    let submit = client_tool("yield", json!({"data":{"type":"string"}}), &["data"]);
+    let child =
+        json!({"tools":[submit],"messages":[{"role":"user","content":"Submit the result."}]});
+    for i in 0..12 {
+        let options = json!({"sessionId":format!("agent/child-{i}")});
+        let message = g.turn_with_options(&child, "toolUse", options).await?;
+        let id = message["content"][0]["id"]
+            .as_str()
+            .context("missing yield id")?;
+        assert_eq!(
+            message["content"],
+            json!([{
+                "type":"toolCall","id":id,"name":"yield","arguments":{"data":"finished"}
+            }])
+        );
+        // A terminal yield ends the child without another provider request.
+    }
+    let answer = g.turn(&parent, "stop").await?;
+    assert_eq!(answer["content"][0]["text"], "Parent complete.");
+    let requests = g.finish().await?;
+    check_lookup_response(resumed_after_wave(&requests), "parent record");
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_capacity_identical_retry_does_not_evict_an_unrelated_completion() -> Result<()> {
+    let g = Gateway::start(|_| text_response("Counted.")).await?;
+    let mut context = json!({"messages":[{"role":"user","content":"Count the files."}]});
+    let first = g.turn(&context, "stop").await?;
+    // Twelve distinct sessions including the first; retry the newest, not the oldest.
+    for key in (1..12).chain([11]) {
+        let options = json!({"sessionId":format!("completed-{key}")});
+        let answer = g.turn_with_options(&context, "stop", options).await?;
+        assert_eq!(answer["content"][0]["text"], "Counted.");
+    }
+    context["messages"]
+        .as_array_mut()
+        .unwrap()
+        .extend([first, json!({"role":"user","content":"Which were empty?"})]);
+    g.turn(&context, "stop").await?;
+    let requests = g.finish().await?;
+    assert_eq!(
+        prompt(resumed_after_wave(&requests)),
+        Some("Which were empty?")
+    );
     Ok(())
 }
 
