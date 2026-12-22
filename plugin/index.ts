@@ -2,7 +2,7 @@ import type { Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { streamPiNative } from "@oh-my-pi/pi-ai/providers/pi-native-client";
 import { normalizeSchemaForGoogle, toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
-import { api, models, provider } from "./catalog";
+import { api, provider } from "./catalog";
 import { roster, stream } from "./client";
 
 type Schema = Record<string, unknown>;
@@ -89,22 +89,7 @@ export default function piNativeAgy(pi: ExtensionAPI) {
     streamSimple: dispatch,
     // Static overlays survive a successful refresh and put unavailable models
     // back on the list. Only the CLI can say which variants this login has.
-    async fetchDynamicModels() {
-      const rows = await roster(url, token);
-      return rows.flatMap((row) => {
-        const model = models.find((m) => m.id === row.id);
-        if (!model || row.api !== api || row.provider !== provider) return [];
-        return [
-          {
-            ...model,
-            baseUrl,
-            contextWindow: model.contextWindow!,
-            maxTokens: model.maxTokens!,
-            thinking: row.thinking,
-          },
-        ];
-      });
-    },
+    fetchDynamicModels: () => roster(url, token),
   });
   // An explicit --model can resolve against the bundled catalog before
   // extension registration. Rebind that selection to the native row.

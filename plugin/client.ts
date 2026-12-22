@@ -2,6 +2,8 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { streamPiNative } from "@oh-my-pi/pi-ai/providers/pi-native-client";
+import { fetchPiNativeModels } from "@oh-my-pi/pi-catalog";
+import { isChatModel, provider } from "./catalog";
 
 let ready: Promise<string> | undefined;
 
@@ -65,17 +67,19 @@ async function localRequest(path: string, init?: RequestInit) {
 
 export async function roster(url?: string, token?: string) {
   const signal = AbortSignal.timeout(65_000);
-  const response = url
-    ? await fetch(new URL("/v1/pi/models", url), {
-        headers: { authorization: `Bearer ${token}` },
-        signal,
-        redirect: "error",
-      })
-    : await localRequest("models", { signal });
-  if (!response.ok) throw new Error(`agy discovery returned HTTP ${response.status}`);
-  const payload = (await response.json()) as { models: Model[] };
-  if (!Array.isArray(payload.models)) throw new Error("Invalid agy model catalog");
-  return payload.models;
+  // The pi-native decoder whitelists model facts and binds them to our
+  // endpoint. No headers or routing overrides from a discovered row survive.
+  const rows = await fetchPiNativeModels({
+    providerId: provider,
+    baseUrl: url ?? "http://localhost",
+    apiKey: url ? token : undefined,
+    fetch: (input, init) =>
+      url
+        ? fetch(input, { ...init, signal, redirect: "error" })
+        : localRequest("models", { ...init, signal }),
+  });
+  if (!rows) throw new Error("agy gateway does not support model discovery");
+  return rows.filter(isChatModel);
 }
 
 export function stream(model: Model, context: Context, options: SimpleStreamOptions = {}) {

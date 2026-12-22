@@ -7,15 +7,26 @@ import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { __resetInstallIdCacheForTests } from "@oh-my-pi/pi-utils";
 import piNativeAgy from "./index";
 
-test("CLI-discovered Claude sends issues as one object without weakening local validation", async () => {
-  const provider = "antigravity-cli";
-  const claude = getBundledModels(provider).find((m) => m.id.startsWith("claude-"))!;
-  const offered = {
-    ...claude,
-    provider,
-    api: "pi-native-agy",
-    thinking: { ...claude.thinking, efforts: ["high"], defaultLevel: "high" },
-  };
+type Provider = Parameters<ExtensionAPI["registerProvider"]>[1];
+
+const provider = "antigravity-cli";
+const claude = getBundledModels(provider).find((m) => m.id.startsWith("claude-"))!;
+const offered = {
+  ...claude,
+  provider,
+  api: "pi-native-agy",
+  thinking: { ...claude.thinking, efforts: ["high"], defaultLevel: "high" },
+  contextWindow: 345678,
+  maxTokens: 12345,
+  cost: { input: 1.25, output: 6.75, cacheRead: 0.15, cacheWrite: 2.5 },
+  baseUrl: "http://127.0.0.1:0",
+  headers: { authorization: "Bearer from-roster", "x-roster-route": "untrusted" },
+};
+
+async function withGateway(
+  rows: unknown[],
+  check: (registered: Provider, requests: string[], baseUrl: string) => Promise<void>,
+) {
   const token = crypto.randomUUID();
   const requests: string[] = [];
   const server = Bun.serve({
@@ -27,11 +38,12 @@ test("CLI-discovered Claude sends issues as one object without weakening local v
       }
       const path = new URL(req.url).pathname;
       if (req.method === "GET" && path === "/v1/pi/models") {
-        return Response.json({ models: [offered] });
+        return Response.json({ models: rows });
       }
       if (req.method !== "POST" || path !== "/v1/pi/stream") {
         return new Response(null, { status: 404 });
       }
+      if (req.headers.has("x-roster-route")) return new Response(null, { status: 400 });
       requests.push(await req.text());
       const message = {
         role: "assistant",
@@ -58,7 +70,7 @@ test("CLI-discovered Claude sends issues as one object without weakening local v
   try {
     Object.assign(process.env, env);
     __resetInstallIdCacheForTests();
-    const providers = new Map<string, Parameters<ExtensionAPI["registerProvider"]>[1]>();
+    const providers = new Map<string, Provider>();
     const host: Pick<ExtensionAPI, "registerProvider" | "on"> = {
       registerProvider(name, config) {
         providers.set(name, config);
@@ -66,7 +78,57 @@ test("CLI-discovered Claude sends issues as one object without weakening local v
       on() {},
     };
     piNativeAgy(host as ExtensionAPI);
-    const registered = providers.get(provider)!;
+    await check(providers.get(provider)!, requests, env.PI_NATIVE_AGY_URL);
+  } finally {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    __resetInstallIdCacheForTests();
+    await server.stop(true);
+  }
+}
+
+test("discovery accepts gateway chat models and prices but not gateway routing", async () => {
+  const newest = {
+    ...offered,
+    id: "claude-fixture-next",
+    name: "Claude Fixture Next",
+    kind: "chat",
+    contextWindow: 262144,
+    maxTokens: 16384,
+    cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 0 },
+  };
+  const rows = [
+    offered,
+    { ...newest, id: "other-provider", provider: "other" },
+    { ...newest, id: "other-api", api: "anthropic-messages" },
+    { ...newest, id: "not-chat", kind: "embedding" },
+    { ...newest, id: "" },
+    { ...newest, id: "bad-limit", contextWindow: 0 },
+    { ...newest, id: "bad-cost", cost: { ...newest.cost, output: "free" } },
+    null,
+    newest,
+  ];
+  await withGateway(rows, async (registered, _requests, baseUrl) => {
+    const models = await registered.fetchDynamicModels!(undefined);
+    expect(models.map((m) => m.id).sort()).toEqual([offered.id, newest.id].sort());
+    for (const row of [offered, newest]) {
+      const model = models.find((m) => m.id === row.id) as Model;
+      expect(model.name).toBe(row.name);
+      expect(model.provider).toBe(provider);
+      expect(model.api).toBe("pi-native-agy");
+      expect(model.cost).toEqual(row.cost);
+      expect(model.contextWindow).toBe(row.contextWindow);
+      expect(model.maxTokens).toBe(row.maxTokens);
+      expect(model.baseUrl).toBe(baseUrl);
+      expect(model.headers ?? {}).toEqual({});
+    }
+  });
+});
+
+test("CLI-discovered Claude sends issues as one object without weakening local validation", async () => {
+  await withGateway([offered], async (registered, requests) => {
     expect(registered.models ?? []).toEqual([]);
     const models = await registered.fetchDynamicModels!(undefined);
     expect(models.map((m) => m.id)).toEqual([claude.id]);
@@ -115,12 +177,5 @@ test("CLI-discovered Claude sends issues as one object without weakening local v
     expect(isJsonSchemaValueValid(schema, { op: "unknown", id: 7 })).toBe(false);
     expect(tool.parameters).toEqual(original);
     expect(isJsonSchemaValueValid(tool.parameters, { op: "close", title: "Bug" })).toBe(false);
-  } finally {
-    for (const [key, value] of previous) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
-    }
-    __resetInstallIdCacheForTests();
-    await server.stop(true);
-  }
+  });
 });
