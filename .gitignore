@@ -1,4 +1,5 @@
 .env
+.omp/
 node_modules/
 .task/
 target/
