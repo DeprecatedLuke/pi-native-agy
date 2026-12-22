@@ -2,24 +2,35 @@ import { expect, test } from "bun:test";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { isJsonSchemaValueValid } from "@oh-my-pi/pi-ai/utils/schema";
 import { getBundledModels } from "@oh-my-pi/pi-catalog";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { __resetInstallIdCacheForTests } from "@oh-my-pi/pi-utils";
 import piNativeAgy from "../src/plugin";
 
-test("Claude sends issues as one object without weakening local branch validation", async () => {
+test("CLI-discovered Claude sends issues as one object without weakening local validation", async () => {
   const provider = "antigravity-cli";
   const claude = getBundledModels(provider).find((m) => m.id.startsWith("claude-"))!;
+  const offered = {
+    ...claude,
+    provider,
+    api: "pi-native-agy",
+    thinking: { ...claude.thinking, efforts: ["high"], defaultLevel: "high" },
+  };
   const token = crypto.randomUUID();
   const requests: string[] = [];
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     async fetch(req) {
-      if (req.method !== "POST" || new URL(req.url).pathname !== "/v1/pi/stream") {
-        return new Response(null, { status: 404 });
-      }
       if (req.headers.get("authorization") !== `Bearer ${token}`) {
         return new Response(null, { status: 401 });
+      }
+      const path = new URL(req.url).pathname;
+      if (req.method === "GET" && path === "/v1/pi/models") {
+        return Response.json({ models: [offered] });
+      }
+      if (req.method !== "POST" || path !== "/v1/pi/stream") {
+        return new Response(null, { status: 404 });
       }
       requests.push(await req.text());
       const message = {
@@ -56,9 +67,15 @@ test("Claude sends issues as one object without weakening local branch validatio
     };
     piNativeAgy(host as ExtensionAPI);
     const registered = providers.get(provider)!;
-    const model = registered.models!.find((m) => m.id === claude.id) as Model;
+    expect(registered.models ?? []).toEqual([]);
+    const models = await registered.fetchDynamicModels!(undefined);
+    expect(models.map((m) => m.id)).toEqual([claude.id]);
+    const model = models[0] as Model;
     expect(registered.api).toBe("pi-native-agy");
     expect(model.api).toBe("pi-native-agy");
+    expect(model.provider).toBe(provider);
+    expect(model.thinking?.efforts).toEqual([Effort.High]);
+    expect(model.thinking?.defaultLevel).toBe(Effort.High);
 
     const parameters = {
       anyOf: [
