@@ -2,7 +2,7 @@ use crate::{agent, mcp::Bridge};
 use anyhow::{Context, Result, bail, ensure};
 use axum::http::StatusCode;
 use serde_json::{Value, json};
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "fixtures"))]
 use std::os::unix::fs::OpenOptionsExt;
 use std::{
     collections::VecDeque,
@@ -56,7 +56,7 @@ impl Worker {
         }
         // The release binary never reads, stages or forwards a CLI credential.
         // Only loopback tests construct a synthetic profile.
-        #[cfg(debug_assertions)]
+        #[cfg(all(debug_assertions, feature = "fixtures"))]
         if let Some(port) = pool.wire_port.or(pool.acp_fixture_port) {
             let file = dir.path().join("antigravity-cli/antigravity-oauth-token");
             fs::create_dir(file.parent().unwrap())?;
@@ -89,7 +89,7 @@ impl Worker {
                 .env("AGY_CLI_DISABLE_AUTO_UPDATE", "1");
         }
         let profile = std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".gemini"));
-        #[cfg(debug_assertions)]
+        #[cfg(all(debug_assertions, feature = "fixtures"))]
         let profile = if pool.wire_port.is_some() || pool.acp_fixture_port.is_some() {
             Some(dir.path().to_owned())
         } else {
@@ -329,9 +329,9 @@ struct Idle {
     worker: Worker,
 }
 pub struct Pool {
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "fixtures"))]
     pub wire_port: Option<u16>,
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "fixtures"))]
     acp_fixture_port: Option<u16>,
     binary: PathBuf,
     pub slots: Semaphore,
@@ -341,8 +341,8 @@ pub struct Pool {
 impl Pool {
     pub fn new(
         binary: PathBuf,
-        #[cfg(debug_assertions)] wire_port: Option<u16>,
-        #[cfg(debug_assertions)] acp_fixture_port: Option<u16>,
+        #[cfg(all(debug_assertions, feature = "fixtures"))] wire_port: Option<u16>,
+        #[cfg(all(debug_assertions, feature = "fixtures"))] acp_fixture_port: Option<u16>,
     ) -> Result<Self> {
         let binary = if binary.is_relative() && binary.components().count() > 1 {
             binary.canonicalize()?
@@ -361,9 +361,9 @@ impl Pool {
             }
         });
         Ok(Self {
-            #[cfg(debug_assertions)]
+            #[cfg(all(debug_assertions, feature = "fixtures"))]
             wire_port,
-            #[cfg(debug_assertions)]
+            #[cfg(all(debug_assertions, feature = "fixtures"))]
             acp_fixture_port,
             binary,
             slots: Semaphore::new(12),

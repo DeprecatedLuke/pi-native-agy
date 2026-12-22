@@ -2,5 +2,5 @@
 # Supervisors must own the gateway PID: go-task consumes signals sent only to itself.
 set -eu
 cd "$(dirname "$0")"
-task build
-exec ./target/debug/pi-native-agy "$@"
+task release
+exec ./target/release/pi-native-agy "$@"

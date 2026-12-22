@@ -12,7 +12,7 @@ struct Segment {
 
 impl Segment {
     // Frames in one segment are cumulative patches, not additive deltas.
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "fixtures"))]
     fn merge(&mut self, m: &Value) {
         let n = |key: &str| m[key].as_u64();
         let prompt = n("promptTokenCount");
@@ -81,7 +81,7 @@ impl Usage {
         self.context = occupied.unwrap_or(total);
     }
 
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "fixtures"))]
     pub fn merge(&mut self, m: &Value) {
         self.current.merge(m);
     }

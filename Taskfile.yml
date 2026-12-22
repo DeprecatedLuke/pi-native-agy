@@ -38,12 +38,13 @@ tasks:
       - cargo build --release --locked
   test:
     cmds:
-      - cargo test --locked {{.CLI_ARGS}}
+      - cargo test --locked --features fixtures {{.CLI_ARGS}}
       - bun --no-env-file test ./tests
   check:
     cmds:
       - cargo fmt --check
       - cargo clippy --locked --all-targets -- -D warnings
+      - cargo clippy --locked --all-targets --features fixtures -- -D warnings
       - bun run tsgo --noEmit
       - bun run oxfmt --check src tests
   fmt:
@@ -51,11 +52,15 @@ tasks:
       - cargo fmt
       - bun run oxfmt --write src tests
   serve:
+    desc: Interactive loopback server. For PID-based supervision run ./serve.
     deps: [build]
     dotenv: ['.env']
     cmds:
       - exec ./target/debug/pi-native-agy {{.CLI_ARGS}}
   models:
+    deps: [build]
+    env:
+      PI_NATIVE_AGY_PROXY: '{{.TASKFILE_DIR}}/target/debug/pi-native-agy'
     dotenv: ['.env']
     cmds:
       - omp models antigravity-cli --no-extensions -e ./src/plugin.ts --json

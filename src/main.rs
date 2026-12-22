@@ -4,7 +4,7 @@ mod mcp;
 mod prompt;
 mod request;
 mod stream;
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "fixtures"))]
 mod upstream;
 mod usage;
 
@@ -48,11 +48,11 @@ struct Args {
     #[arg(long, env = "PI_NATIVE_AGY_BIN", default_value = "agy")]
     agy: PathBuf,
     /// Test the low-level SSE decoder against a loopback wire fixture.
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "fixtures"))]
     #[arg(long, conflicts_with_all=["child","acp_fixture_port"])]
     fixture_port: Option<u16>,
     /// Test the complete ACP agent with an isolated, synthetic CLI login.
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "fixtures"))]
     #[arg(long, conflicts_with = "child")]
     acp_fixture_port: Option<u16>,
 }
@@ -196,9 +196,9 @@ async fn main() -> Result<()> {
     let state = Arc::new(App {
         pool: acp::Pool::new(
             args.agy,
-            #[cfg(debug_assertions)]
+            #[cfg(all(debug_assertions, feature = "fixtures"))]
             args.fixture_port,
-            #[cfg(debug_assertions)]
+            #[cfg(all(debug_assertions, feature = "fixtures"))]
             args.acp_fixture_port,
         )?,
         models: serde_json::from_str(include_str!("../models.json"))?,

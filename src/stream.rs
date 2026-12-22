@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::{convert::Infallible, time::Duration};
 use tokio::{sync::mpsc, time::Instant};
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "fixtures"))]
 use {
     crate::{
         request::signature,
@@ -21,7 +21,7 @@ use {
 };
 
 type Sender = mpsc::Sender<Result<Event, Infallible>>;
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "fixtures"))]
 const MAX_SEGMENTS: usize = 32;
 const FLUSH_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -33,7 +33,7 @@ struct WireEvent<'a> {
     partial: Option<&'a Value>,
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "fixtures"))]
 enum Finish {
     Stop,
     Length,
@@ -53,11 +53,11 @@ pub struct Turn<'a> {
     pub hide_thinking: bool,
     // Everything from the first call onwards is private until the upstream
     // commits the turn. Even a partial snapshot can trigger early dispatch.
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "fixtures"))]
     staged: Vec<Value>,
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "fixtures"))]
     calls: HashMap<String, usize>,
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "fixtures"))]
     last_call: Option<usize>,
 }
 
@@ -163,7 +163,7 @@ impl Turn<'_> {
     }
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "fixtures"))]
 impl Turn<'_> {
     fn stage_call(&mut self, call: &Value, sig: Option<&str>) -> Result<()> {
         ensure!(
@@ -466,11 +466,11 @@ pub async fn run(
         flush_at: None,
         price: &model["cost"],
         hide_thinking: input.hide_thinking,
-        #[cfg(debug_assertions)]
+        #[cfg(all(debug_assertions, feature = "fixtures"))]
         staged: Vec::new(),
-        #[cfg(debug_assertions)]
+        #[cfg(all(debug_assertions, feature = "fixtures"))]
         calls: HashMap::new(),
-        #[cfg(debug_assertions)]
+        #[cfg(all(debug_assertions, feature = "fixtures"))]
         last_call: None,
         message: json!({"role":"assistant","content":[],"api":model["api"],"provider":model["provider"],
             "model":model["id"],"usage":usage.snapshot(&model["cost"]),"stopReason":"stop","timestamp":now_ms()}),
@@ -484,7 +484,7 @@ pub async fn run(
             .context("All agy dispatchers are busy")
             .context(StatusCode::SERVICE_UNAVAILABLE)?;
         let id = model["id"].as_str().context("Missing catalog ID")?;
-        #[cfg(debug_assertions)]
+        #[cfg(all(debug_assertions, feature = "fixtures"))]
         if let Some(port) = pool.wire_port {
             let (client, route) =
                 upstream::fixture(pool, port, &session, id, input.body, &input.effort).await?;
