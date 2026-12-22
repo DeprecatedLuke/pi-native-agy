@@ -5,7 +5,7 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::State,
-    http::{Uri, header::CONTENT_TYPE},
+    http::{StatusCode, Uri, header::CONTENT_TYPE},
     response::{IntoResponse, Response},
     routing::post,
 };
@@ -26,14 +26,15 @@ use tokio::{
 use uuid::Uuid;
 
 const CLOUD_MODEL: &str = "gemini-4-neon-high";
+const WARNING: &str = "\u{26a0}\u{fe0f} The cached reading may be stale.";
 
 struct Cloud {
     requests: Vec<Value>,
     reply: fn(usize) -> Response,
 }
 
-fn finished(reason: &str, part: Value) -> Response {
-    let usage = if part.get("functionCall").is_some() {
+fn finished(reason: &str, parts: &[Value]) -> Response {
+    let usage = if parts.iter().any(|p| p.get("functionCall").is_some()) {
         json!({"promptTokenCount":100,"cachedContentTokenCount":80,
             "candidatesTokenCount":10,"totalTokenCount":110})
     } else {
@@ -41,7 +42,7 @@ fn finished(reason: &str, part: Value) -> Response {
             "candidatesTokenCount":13,"totalTokenCount":5013})
     };
     let mut frame = json!({"response":{"candidates":[{
-        "content":{"role":"model","parts":[part]},"finishReason":reason
+        "content":{"role":"model","parts":parts},"finishReason":reason
     }],"usageMetadata":usage}});
     if reason == "CONTINUATION" {
         frame["response"]["candidates"][0]["continuationToken"] = json!("next");
@@ -54,15 +55,24 @@ fn finished(reason: &str, part: Value) -> Response {
 }
 
 fn text_response(text: impl AsRef<str>) -> Response {
-    finished("STOP", json!({"text":text.as_ref()}))
+    finished("STOP", &[json!({"text":text.as_ref()})])
+}
+
+fn failure(code: StatusCode, status: &str, message: &str) -> Response {
+    (
+        code,
+        Json(json!({"error":{"code":code.as_u16(),"status":status,"message":message}})),
+    )
+        .into_response()
+}
+
+fn lookup_part(id: &str) -> Value {
+    json!({"functionCall":{"id":id,"name":"mcp_omp_lookup",
+        "args":{"key":"xyz","toolSummary":"Look up key"}}})
 }
 
 fn lookup(id: &str, reason: &str) -> Response {
-    finished(
-        reason,
-        json!({"functionCall":{"id":id,"name":"mcp_omp_lookup",
-        "args":{"key":"xyz","toolSummary":"Look up key"}}}),
-    )
+    finished(reason, &[lookup_part(id)])
 }
 
 async fn cloud_code(State(cloud): State<Arc<Mutex<Cloud>>>, uri: Uri, body: Bytes) -> Response {
@@ -157,13 +167,27 @@ impl Gateway {
         })
     }
 
-    async fn turn(&self, context: &Value, reason: &str) -> Result<Value> {
-        let body = self
-            .client
+    fn request(&self, context: &Value, mut options: Value) -> reqwest::RequestBuilder {
+        options["sessionId"] = json!("agent");
+        options["reasoning"] = json!("high");
+        self.client
             .post(&self.url)
             .bearer_auth(&self.token)
-            .json(&json!({"modelId":"gemini-4-neon","context":context,
-                "options":{"sessionId":"agent","reasoning":"high"}}))
+            .json(&json!({"modelId":"gemini-4-neon","context":context,"options":options}))
+    }
+
+    async fn turn(&self, context: &Value, reason: &str) -> Result<Value> {
+        self.turn_with_options(context, reason, json!({})).await
+    }
+
+    async fn turn_with_options(
+        &self,
+        context: &Value,
+        reason: &str,
+        options: Value,
+    ) -> Result<Value> {
+        let body = self
+            .request(context, options)
             .send()
             .await?
             .error_for_status()?
@@ -175,9 +199,14 @@ impl Gateway {
             .map(serde_json::from_str::<Value>)
             .collect::<serde_json::Result<Vec<_>>>()?;
         let mut done = events.pop().context("missing terminal event")?;
-        assert_eq!(done["type"], "done", "{done}");
+        let (kind, field) = if reason == "error" {
+            ("error", "error")
+        } else {
+            ("done", "message")
+        };
+        assert_eq!(done["type"], kind, "{done}");
         assert_eq!(done["reason"], reason, "{done}");
-        let message = done["message"].take();
+        let message = done[field].take();
         assert_eq!(message["stopReason"], reason);
         let mut text = String::new();
         let mut blocks = Vec::new();
@@ -198,14 +227,15 @@ impl Gateway {
             }
             match event["type"].as_str() {
                 Some("text_delta") => text.push_str(event["delta"].as_str().unwrap()),
+                Some("text_end") => {
+                    blocks.push(json!({"type":"text","text":std::mem::take(&mut text)}));
+                }
                 Some("toolcall_end") => blocks.push(event["toolCall"].take()),
                 Some("done" | "error") => panic!("intermediate terminal event: {event}"),
                 _ => {}
             }
         }
-        if !text.is_empty() {
-            blocks.push(json!({"type":"text","text":text}));
-        }
+        assert!(text.is_empty(), "missing text_end: {text}");
         assert_eq!(message["content"], Value::Array(blocks));
         Ok(message)
     }
@@ -285,6 +315,93 @@ fn user_input(entry: &Value) -> Option<&str> {
 }
 
 #[tokio::test]
+async fn unsupported_controls_fail_before_generation_but_inert_options_pass() -> Result<()> {
+    let g = Gateway::start(|_| text_response("Accepted.")).await?;
+    let context = json!({"messages":[{"role":"user","content":"Read the gauge."}]});
+    let mut inert = json!({});
+    for (name, value) in [
+        ("maxTokens", json!(64)),
+        ("temperature", json!(0)),
+        ("topP", json!(0.9)),
+        ("topK", json!(10)),
+        ("minP", json!(0.05)),
+        ("repetitionPenalty", json!(1.2)),
+        ("presencePenalty", json!(0.5)),
+        ("frequencyPenalty", json!(0.25)),
+        ("stopSequences", json!(["END"])),
+    ] {
+        let response = g.request(&context, json!({(name):value})).send().await?;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{name}");
+        let body: Value = response.json().await?;
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .is_some_and(|s| s.contains(name)),
+            "{name}: {body}"
+        );
+        inert[name] = Value::Null;
+    }
+    assert!(g.cloud.lock().unwrap().requests.is_empty());
+    inert["stopSequences"] = json!([]);
+    let answer = g.turn_with_options(&context, "stop", inert).await?;
+    assert_eq!(answer["content"][0]["text"], "Accepted.");
+    assert_eq!(g.finish().await?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn generated_one_line_quota_warning_is_visible_text() -> Result<()> {
+    const PROSE: &str = "\u{26a0}\u{fe0f} Storage quota reached. Archive older files.";
+    let g = Gateway::start(|_| text_response(PROSE)).await?;
+    let context = json!({"messages":[{"role":"user","content":"Write a storage warning."}]});
+    let answer = g.turn(&context, "stop").await?;
+    assert_eq!(answer["content"], json!([{"type":"text","text":PROSE}]));
+    g.finish().await?;
+    Ok(())
+}
+
+async fn upstream_error(reply: fn(usize) -> Response) -> Result<Value> {
+    let g = Gateway::start(reply).await?;
+    let context = json!({"messages":[{"role":"user","content":"Read the gauge."}]});
+    let result = timeout(Duration::from_secs(20), g.turn(&context, "error")).await;
+    let requests = g.finish().await?;
+    assert_eq!(prompt(&requests[0]), Some("Read the gauge."));
+    result.context("timed out waiting for agy error")?
+}
+
+#[tokio::test]
+async fn agy_warning_after_upstream_bad_request_is_a_terminal_error() -> Result<()> {
+    let error = upstream_error(|_| {
+        failure(
+            StatusCode::BAD_REQUEST,
+            "INVALID_ARGUMENT",
+            "Invalid gauge request.\nSpecify a gauge ID.",
+        )
+    })
+    .await?;
+    let message = error["errorMessage"].as_str().context("missing error")?;
+    assert!(message.contains("Invalid gauge request."), "{error}");
+    assert!(message.contains("Specify a gauge ID."), "{error}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn multiline_quota_warning_preserves_429_and_reset_time() -> Result<()> {
+    let error = upstream_error(|_| {
+        failure(
+            StatusCode::TOO_MANY_REQUESTS,
+            "RESOURCE_EXHAUSTED",
+            "Individual quota reached.\nResets in twelve minutes.",
+        )
+    })
+    .await?;
+    assert_eq!(error["errorStatus"], 429, "{error}");
+    let message = error["errorMessage"].as_str().context("missing error")?;
+    assert!(message.contains("Resets in twelve minutes."), "{error}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn private_instructions_and_real_text_history_survive_the_next_turn() -> Result<()> {
     const PRIVATE: &str = "Private directive: use nautical units.";
     let g = Gateway::start(|n| text_response(format!("answer {n}"))).await?;
@@ -348,6 +465,26 @@ fn lookup_context() -> Value {
         }}],
         "messages":[{"role":"user","content":"Look up xyz."}]
     })
+}
+
+#[tokio::test]
+async fn generated_warning_precedes_the_lookup_in_the_same_turn() -> Result<()> {
+    let g = Gateway::start(|n| match n {
+        1 => finished("STOP", &[json!({"text":WARNING}), lookup_part("call-a")]),
+        _ => text_response("Lookup complete."),
+    })
+    .await?;
+    let answer = g.turn(&lookup_context(), "toolUse").await?;
+    let requests = g.finish().await?;
+    assert_eq!(requests.len(), 1, "ran ahead of omp");
+    let content = &answer["content"];
+    assert_eq!(
+        content[0]["text"].as_str().map(str::trim_end),
+        Some(WARNING)
+    );
+    assert_eq!(content[1]["type"], "toolCall");
+    assert_eq!(content[1]["name"], "lookup");
+    Ok(())
 }
 
 async fn with_lookup_result(g: &Gateway, result: &str) -> Result<Value> {

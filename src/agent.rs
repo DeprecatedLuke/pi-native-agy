@@ -61,9 +61,19 @@ impl State {
     }
 }
 
+fn reported_status(text: &str) -> Option<StatusCode> {
+    let (_, tail) = text.trim_start().lines().next()?.split_once("(code ")?;
+    let (code, _) = tail.split_once(')')?;
+    StatusCode::from_bytes(code.as_bytes())
+        .ok()
+        .filter(|c| c.is_client_error() || c.is_server_error())
+}
+
 fn failure(text: &str) -> anyhow::Error {
     let lower = text.to_ascii_lowercase();
-    let code = if lower.contains("resource_exhausted")
+    let code = if let Some(status) = reported_status(text) {
+        Some(status)
+    } else if lower.contains("resource_exhausted")
         || lower.contains("quota reached")
         || lower.contains("code 429")
     {
@@ -87,8 +97,10 @@ fn failure(text: &str) -> anyhow::Error {
     }
 }
 
-// Some agy versions report a final failure as a message chunk followed by
-// end_turn. Hold just a possible diagnostic, not every line of normal text.
+// agy 1.5.25 sends failures as a newline-framed message, sometimes with
+// multiple lines of detail, followed by end_turn. An ordinary model reply
+// can quote that exact message. A subsequent usage update or tool call
+// identifies it as output; the final usage can include *earlier* tool legs.
 #[derive(Default)]
 struct Output {
     held: String,
@@ -96,23 +108,41 @@ struct Output {
 }
 
 impl Output {
-    async fn text(&mut self, turn: &mut Turn<'_>, s: &str) -> Result<()> {
-        let mut text = std::mem::take(&mut self.held);
-        text.push_str(s);
-        let end = text.trim_end();
-        let last = end.rfind('\n').map_or(0, |n| n + 1);
-        let line = end[last..].trim_start();
-        if line.starts_with('\u{26a0}')
-            || "API error (attempt ".starts_with(line)
-            || line.starts_with("API error (attempt ")
+    async fn text(&mut self, turn: &mut Turn<'_>, s: &str, seed: bool) -> Result<()> {
+        const RETRY: &str = "API error (attempt ";
+        if s.starts_with("\n\u{26a0}") || self.held.ends_with('\n') && !self.held.trim().is_empty()
         {
-            self.held = text.split_off(last);
-            let e = failure(self.held.trim());
-            if e.downcast_ref::<StatusCode>() == Some(&StatusCode::TOO_MANY_REQUESTS) {
-                return Err(e);
-            }
+            self.release(turn, seed).await?;
         }
-        if !text.is_empty() {
+        self.held.push_str(s);
+        let line = self.held.trim_start();
+        if line.starts_with('\u{26a0}') || RETRY.starts_with(line) || line.starts_with(RETRY) {
+            return Ok(());
+        }
+        self.release(turn, seed).await
+    }
+
+    fn check_terminal(&self) -> Result<()> {
+        let text = self.held.trim();
+        let warning = text.strip_prefix('\u{26a0}');
+        let detail = warning
+            .unwrap_or(text)
+            .trim_start_matches('\u{fe0f}')
+            .trim_start();
+        let retry = detail
+            .strip_prefix("API error (attempt ")
+            .and_then(|s| s.split_once("):"))
+            .is_some_and(|(n, _)| n.parse::<u32>().is_ok());
+        let framed = self.held.starts_with('\n') && self.held.ends_with('\n');
+        if retry || (warning.is_some() && (framed || reported_status(detail).is_some())) {
+            return Err(failure(text));
+        }
+        Ok(())
+    }
+
+    async fn release(&mut self, turn: &mut Turn<'_>, seed: bool) -> Result<()> {
+        let text = std::mem::take(&mut self.held);
+        if !seed && !text.is_empty() {
             self.visible |= !text.trim().is_empty();
             turn.publish(json!({"type":"text","text":text})).await?;
         }
@@ -120,18 +150,7 @@ impl Output {
     }
 
     async fn finish(&mut self, turn: &mut Turn<'_>) -> Result<()> {
-        let text = self.held.trim();
-        if text.starts_with("API error (attempt ")
-            || (text.starts_with('\u{26a0}')
-                && (!self.visible || failure(text).downcast_ref::<StatusCode>().is_some()))
-        {
-            return Err(failure(text));
-        }
-        if !self.held.is_empty() {
-            self.visible |= !text.is_empty();
-            turn.publish(json!({"type":"text","text":std::mem::take(&mut self.held)}))
-                .await?;
-        }
+        self.release(turn, false).await?;
         turn.close_block().await
     }
 }
@@ -392,15 +411,15 @@ impl Worker {
                 let r = &msg["result"];
                 turn.usage.acp(&r["usage"], self.state.occupied);
                 turn.message["usage"] = turn.usage.snapshot(turn.price);
+                if r["stopReason"] == "end_turn" {
+                    output.check_terminal()?;
+                }
                 if seed {
                     ensure!(
                         r["stopReason"] == "end_turn",
                         "agy stopped during input delivery: {}",
                         r["stopReason"]
                     );
-                    if !output.held.is_empty() {
-                        return Err(failure(&output.held));
-                    }
                     return Ok(());
                 }
                 output.finish(turn).await?;
@@ -437,6 +456,7 @@ impl Worker {
                 Some("usage_update") => {
                     if let Some(n) = update["used"].as_u64() {
                         self.state.occupied = Some(n);
+                        output.release(turn, seed).await?;
                     }
                 }
                 Some("tool_call") => self.announce(update)?,
@@ -450,17 +470,12 @@ impl Worker {
                         Some("text") => {
                             let text =
                                 content["text"].as_str().context("Invalid ACP text block")?;
-                            if seed {
-                                if text.trim_start().starts_with('\u{26a0}')
-                                    || text.starts_with("API error (attempt ")
-                                {
-                                    output.held.push_str(text);
-                                }
-                            } else if thinking {
+                            if thinking {
+                                output.release(turn, false).await?;
                                 turn.publish(json!({"type":"thinking","thinking":text}))
                                     .await?;
                             } else {
-                                output.text(turn, text).await?;
+                                output.text(turn, text, seed).await?;
                             }
                         }
                         Some("image") if !seed => {

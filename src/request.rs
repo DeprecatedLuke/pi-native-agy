@@ -328,11 +328,43 @@ fn tools(body: &mut Value, context: &Value, choice: &Value) -> Result<()> {
     Ok(())
 }
 
-pub fn build(context: &Value, opts: &Value, model: &Value) -> Result<Input> {
+// Only the wire fixture consumes generationConfig. ACP exposes model and
+// effort selection, but no sampling, output budget or stop controls.
+fn generation_config(opts: &Value, wire_fixture: bool) -> Result<Value> {
+    let mut config = json!({});
+    for name in [
+        "maxTokens",
+        "temperature",
+        "topP",
+        "topK",
+        "minP",
+        "presencePenalty",
+        "frequencyPenalty",
+        "repetitionPenalty",
+        "stopSequences",
+    ] {
+        let value = &opts[name];
+        if value.is_null()
+            || (name == "stopSequences" && value.as_array().is_some_and(Vec::is_empty))
+        {
+            continue;
+        }
+        ensure!(wire_fixture, "agy ACP does not support {name}");
+        let key = if name == "maxTokens" {
+            "maxOutputTokens"
+        } else {
+            name
+        };
+        config[key] = value.clone();
+    }
+    Ok(config)
+}
+
+pub fn build(context: &Value, opts: &Value, model: &Value, wire_fixture: bool) -> Result<Input> {
     let messages = context["messages"]
         .as_array()
         .context("Expected context.messages array")?;
-    let mut body = json!({"generationConfig": {}});
+    let mut body = json!({"generationConfig": generation_config(opts, wire_fixture)?});
     body["contents"] = Value::Array(contents(messages, model)?);
     if let Some(key) = opts["promptCacheKey"]
         .as_str()
@@ -358,23 +390,6 @@ pub fn build(context: &Value, opts: &Value, model: &Value) -> Result<Input> {
         }
     }
     tools(&mut body, context, &opts["toolChoice"])?;
-    for name in [
-        "maxTokens",
-        "temperature",
-        "topP",
-        "topK",
-        "presencePenalty",
-        "frequencyPenalty",
-        "stopSequences",
-    ] {
-        if !opts[name].is_null() {
-            body["generationConfig"][if name == "maxTokens" {
-                "maxOutputTokens"
-            } else {
-                name
-            }] = opts[name].clone();
-        }
-    }
     Ok(Input {
         body,
         effort: effort(opts),

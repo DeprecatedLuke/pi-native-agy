@@ -132,6 +132,10 @@ async fn turn(State(app): State<Arc<App>>, body: axum::body::Bytes) -> Response 
         return error(StatusCode::NOT_FOUND, "Unknown Antigravity model");
     };
     let options = req["options"].take();
+    #[cfg(all(debug_assertions, feature = "fixtures"))]
+    let wire_fixture = app.pool.wire_port.is_some();
+    #[cfg(not(all(debug_assertions, feature = "fixtures")))]
+    let wire_fixture = false;
     let session = options["sessionId"].as_str().unwrap_or_default();
     let affinity = if session.is_empty() {
         options["promptCacheKey"].as_str().unwrap_or_default()
@@ -139,7 +143,7 @@ async fn turn(State(app): State<Arc<App>>, body: axum::body::Bytes) -> Response 
         session
     }
     .to_owned();
-    let input = match request::build(&req["context"], &options, &model) {
+    let input = match request::build(&req["context"], &options, &model, wire_fixture) {
         Ok(v) => v,
         Err(e) => return error(StatusCode::BAD_REQUEST, &e.to_string()),
     };
