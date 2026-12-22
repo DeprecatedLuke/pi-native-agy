@@ -10,7 +10,7 @@ function start() {
   const debug = join(import.meta.dir, "../target/debug/pi-native-agy");
   const binary = process.env.PI_NATIVE_AGY_PROXY || (existsSync(release) ? release : debug);
   if (!existsSync(binary)) {
-    throw new Error("Missing pi-native-agy binary. Run task release in the plugin directory.");
+    throw new Error("Missing pi-native-agy binary. Run task release from the repository root.");
   }
   const child = Bun.spawn([binary, "--child"], {
     cwd: import.meta.dir,

@@ -5,6 +5,8 @@ vars:
 
 tasks:
   setup:
+    desc: Set up the omp package in plugin/ from a local checkout or the frozen Bun lockfile.
+    dir: plugin
     cmds:
       - |
         root="{{.OMP_ROOT}}"
@@ -20,37 +22,45 @@ tasks:
           ln -sfnT "$root/node_modules/.bin/$bin" "node_modules/.bin/$bin"
         done
   catalog:
+    desc: Regenerate the gateway's models.json from the plugin's omp catalog.
+    dir: plugin
     cmds:
       - |
         bun -e 'import {getBundledModels,toPiNativeModelSpec} from "@oh-my-pi/pi-catalog";
         const models = getBundledModels("antigravity-cli").filter(m => !m.kind || m.kind === "chat")
           .map(m => ({...toPiNativeModelSpec(m), api: "pi-native-agy"}));
         if (!models.length) throw new Error("Empty Antigravity catalog");
-        await Bun.write("models.json",JSON.stringify(models,null,2)+"\n")'
+        await Bun.write("../models.json",JSON.stringify(models,null,2)+"\n")'
   lock:
+    desc: Regenerate Cargo.lock using the local Cargo cache.
     cmds:
       - cargo generate-lockfile --offline
   build:
+    desc: Build the debug gateway.
     cmds:
       - cargo build --locked
   release:
+    desc: Build the release gateway used by the linked plugin.
     cmds:
       - cargo build --release --locked
   test:
+    desc: Run the Rust integration suites and the omp plugin tests.
     cmds:
       - cargo test --locked --features fixtures {{.CLI_ARGS}}
-      - bun --no-env-file test ./tests
+      - cd plugin && bun --no-env-file test
   check:
+    desc: Check Rust, plugin types and formatting.
     cmds:
       - cargo fmt --check
       - cargo clippy --locked --all-targets -- -D warnings
       - cargo clippy --locked --all-targets --features fixtures -- -D warnings
-      - bun run tsgo --noEmit
-      - bun run oxfmt --check src tests
+      - cd plugin && bun run tsgo --noEmit
+      - cd plugin && bun run oxfmt --check *.ts
   fmt:
+    desc: Format Rust and plugin TypeScript.
     cmds:
       - cargo fmt
-      - bun run oxfmt --write src tests
+      - cd plugin && bun run oxfmt --write *.ts
   serve:
     desc: Interactive loopback server. For PID-based supervision run ./serve.
     deps: [build]
@@ -58,23 +68,27 @@ tasks:
     cmds:
       - exec ./target/debug/pi-native-agy {{.CLI_ARGS}}
   models:
-    deps: [build]
+    desc: List available models through the local plugin without installing it.
+    deps: [setup, build]
     env:
       PI_NATIVE_AGY_PROXY: '{{.TASKFILE_DIR}}/target/debug/pi-native-agy'
     dotenv: ['.env']
     cmds:
-      - omp models antigravity-cli --no-extensions -e ./src/plugin.ts --json
+      - omp models antigravity-cli --no-extensions -e ./plugin/index.ts --json
   run:
-    deps: [build]
+    desc: Run omp with the local plugin and the Antigravity prompt.
+    deps: [setup, build]
     env:
       PI_NATIVE_AGY_PROXY: '{{.TASKFILE_DIR}}/target/debug/pi-native-agy'
     dotenv: ['.env']
     cmds:
-      - omp --no-extensions -e ./src/plugin.ts --system-prompt-template "${PI_NATIVE_AGY_PROMPT:-$HOME/.omp/agent/prompts/antigravity.md}" {{.CLI_ARGS}}
+      - omp --no-extensions -e ./plugin/index.ts --system-prompt-template "${PI_NATIVE_AGY_PROMPT:-$HOME/.omp/agent/prompts/antigravity.md}" {{.CLI_ARGS}}
   link:
-    deps: [release]
+    desc: Build the release gateway and link plugin/ into omp.
+    deps: [setup, release]
     cmds:
-      - omp plugin link .
+      - omp plugin link ./plugin
   unlink:
+    desc: Remove the pi-native-agy link from omp.
     cmds:
       - omp plugin uninstall pi-native-agy

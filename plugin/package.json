@@ -3,11 +3,11 @@
   "version": "0.1.0",
   "type": "module",
   "private": true,
-  "description": "Pi-native streaming proxy for the Antigravity CLI",
+  "description": "omp provider for the pi-native-agy Rust gateway",
   "omp": {
     "name": "pi-native-agy",
     "version": "0.1.0",
-    "extensions": ["./src/plugin.ts"]
+    "extensions": ["./index.ts"]
   },
   "dependencies": {
     "@oh-my-pi/pi-ai": "^19.6.1",

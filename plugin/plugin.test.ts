@@ -5,7 +5,7 @@ import { getBundledModels } from "@oh-my-pi/pi-catalog";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { __resetInstallIdCacheForTests } from "@oh-my-pi/pi-utils";
-import piNativeAgy from "../src/plugin";
+import piNativeAgy from "./index";
 
 test("CLI-discovered Claude sends issues as one object without weakening local validation", async () => {
   const provider = "antigravity-cli";

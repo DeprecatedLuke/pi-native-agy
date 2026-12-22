@@ -1,0 +1,61 @@
+# pi-native-agy
+
+Use Antigravity CLI from omp with the existing `antigravity-cli/<model>` selectors. The [omp plugin](plugin/) speaks pi-native to a local [Rust gateway](src/). The gateway runs `agy acp`; agy owns login and conversation state, while omp validates and executes workspace tools over MCP.
+
+## Install
+
+On Linux, install [go-task](https://taskfile.dev/), Rust with Cargo (2024 edition), [Bun](https://bun.sh/), `omp` and [Antigravity CLI](https://antigravity.google/docs/cli/acp/). Run `agy` once to sign in. The integration suite was tested with agy 1.5.25.
+
+```sh
+git clone https://github.com/DeprecatedLuke/pi-native-agy.git
+cd pi-native-agy
+task link
+```
+
+`task link` installs the plugin dependencies, builds `target/release/pi-native-agy` and runs `omp plugin link ./plugin`. **If you linked the old repository root, run `task link` again.** Keep the checkout in place and start a new omp session.
+
+```sh
+omp models antigravity-cli --json
+omp --model antigravity-cli/gemini-4-neon --thinking high
+```
+
+Use a model and effort listed for your login. To remove the link, run `task unlink` from the repository root.
+
+## Try it without linking
+
+```sh
+task models
+task run -- --model antigravity-cli/gemini-4-neon --thinking high -p 'Read the package name in Cargo.toml.'
+```
+
+These commands load [plugin/index.ts](plugin/index.ts) explicitly with other extensions disabled and use a debug build. `task run` reads your Antigravity prompt template from `~/.omp/agent/prompts/antigravity.md`. Set `PI_NATIVE_AGY_PROMPT` to an absolute path if yours lives elsewhere. The template is not bundled. The linked plugin leaves normal omp prompt settings alone.
+
+## Configuration
+
+By default the plugin starts a private gateway on a Unix socket. No port or gateway token is needed. The child exits when omp closes its input.
+
+| Variable | Purpose |
+| --- | --- |
+| `PI_NATIVE_AGY_BIN` | Path to the Antigravity CLI if `agy` is not on `PATH`. |
+| `PI_NATIVE_AGY_PROXY` | Path to a prebuilt Rust gateway. Otherwise the linked plugin looks in `../target/release/`, then `../target/debug/`, relative to `plugin/`. |
+| `PI_NATIVE_AGY_URL` | Use an existing gateway at `http://127.0.0.1:PORT` instead of starting a child. |
+| `PI_NATIVE_AGY_TOKEN` | Shared bearer token for the optional TCP gateway, separate from the agy login. |
+
+For TCP mode, set `PI_NATIVE_AGY_TOKEN` to a fresh random value and `PI_NATIVE_AGY_URL=http://127.0.0.1:8791` in the ignored root `.env`. Start `task serve` in one terminal and use `task models` or `task run` in another. These tasks read `.env`; when launching `omp` directly, export the variables in its environment. For a process supervisor, pass the token in the environment and run `./serve` so the supervised PID belongs to the release gateway.
+
+## Development
+
+Run tasks from the repository root. The Rust gateway and its integration tests live in [src/](src/) and [tests/](tests/). The TypeScript package, test, compiler settings and Bun lockfile live directly in [plugin/](plugin/). Its [manifest](plugin/package.json) registers `./index.ts`.
+
+```sh
+task setup
+task check
+task test
+task release
+```
+
+- `task setup` uses `plugin/bun.lock` unless it finds a prepared omp checkout at `~/p/can1357/oh-my-pi-squared`. Set `OMP_ROOT` to the absolute path of another checkout to use its packages and tooling.
+- `task check` runs rustfmt, Clippy, TypeScript and oxfmt. `task fmt` applies formatting.
+- `task test` runs the Rust integration suites and the Bun plugin test. The CLI tests require `agy` on `PATH` but use an isolated profile and a local fixture, not a live account.
+- `task catalog` regenerates [models.json](models.json) from the installed omp catalog. Rebuild the gateway after changing it. Runtime discovery filters this catalog against the active CLI login.
+- `task release` rebuilds the binary for an existing link. Restart omp to pick up the new process.
