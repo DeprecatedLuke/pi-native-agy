@@ -57,8 +57,9 @@ tasks:
     cmds:
       - |
         bun -e 'import {getBundledModels,toPiNativeModelSpec} from "@oh-my-pi/pi-catalog";
-        const models = getBundledModels("antigravity-cli").filter(m => !m.kind || m.kind === "chat")
-          .map(m => ({...toPiNativeModelSpec(m), api: "pi-native-agy"}));
+        import {api, provider, sessionPolicy} from "./catalog";
+        const models = getBundledModels(provider).filter(m => !m.kind || m.kind === "chat")
+          .map(m => ({...toPiNativeModelSpec(m), api, ...sessionPolicy}));
         if (!models.length) throw new Error("Empty Antigravity catalog");
         const manifest = Bun.file("../models.json");
         if (await manifest.exists() && process.env.ALLOW_MODEL_REMOVAL !== "1") {

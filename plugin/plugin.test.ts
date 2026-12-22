@@ -3,11 +3,17 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import { isJsonSchemaValueValid } from "@oh-my-pi/pi-ai/utils/schema";
 import { getBundledModels } from "@oh-my-pi/pi-catalog";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
-import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+import type {
+  ExtensionAPI,
+  ExtensionContext,
+  ExtensionHandler,
+  SessionStartEvent,
+} from "@oh-my-pi/pi-coding-agent";
 import { __resetInstallIdCacheForTests } from "@oh-my-pi/pi-utils";
 import piNativeAgy from "./index";
 
 type Provider = Parameters<ExtensionAPI["registerProvider"]>[1];
+type StartSession = (model: Model, registered?: Model) => Promise<Model>;
 
 const provider = "antigravity-cli";
 const claude = getBundledModels(provider).find((m) => m.id.startsWith("claude-"))!;
@@ -25,7 +31,12 @@ const offered = {
 
 async function withGateway(
   rows: unknown[],
-  check: (registered: Provider, requests: string[], baseUrl: string) => Promise<void>,
+  check: (
+    registered: Provider,
+    requests: string[],
+    baseUrl: string,
+    startSession: StartSession,
+  ) => Promise<void>,
 ) {
   const token = crypto.randomUUID();
   const requests: string[] = [];
@@ -71,14 +82,32 @@ async function withGateway(
     Object.assign(process.env, env);
     __resetInstallIdCacheForTests();
     const providers = new Map<string, Provider>();
-    const host: Pick<ExtensionAPI, "registerProvider" | "on"> = {
+    let start: ExtensionHandler<SessionStartEvent> | undefined;
+    let selected: Model;
+    const host: Pick<ExtensionAPI, "registerProvider" | "on" | "getThinkingLevel" | "setModel"> = {
       registerProvider(name, config) {
         providers.set(name, config);
       },
-      on() {},
+      on(event: string, handler: unknown) {
+        if (event === "session_start") start = handler as ExtensionHandler<SessionStartEvent>;
+      },
+      getThinkingLevel: () => undefined,
+      async setModel(model) {
+        selected = model;
+        return true;
+      },
     };
     piNativeAgy(host as ExtensionAPI);
-    await check(providers.get(provider)!, requests, env.PI_NATIVE_AGY_URL);
+    const startSession: StartSession = async (model, registered) => {
+      selected = model;
+      const modelRegistry = {
+        find: (name: string, id: string) =>
+          registered?.provider === name && registered.id === id ? registered : undefined,
+      };
+      await start!({ type: "session_start" }, { model, modelRegistry } as ExtensionContext);
+      return selected;
+    };
+    await check(providers.get(provider)!, requests, env.PI_NATIVE_AGY_URL, startSession);
   } finally {
     for (const [key, value] of previous) {
       if (value === undefined) delete process.env[key];
@@ -95,6 +124,7 @@ test("discovery accepts gateway chat models and prices but not gateway routing",
     id: "claude-fixture-next",
     name: "Claude Fixture Next",
     kind: "chat",
+    sharesPromptCacheAcrossForks: false,
     contextWindow: 262144,
     maxTokens: 16384,
     cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 0 },
@@ -122,8 +152,33 @@ test("discovery accepts gateway chat models and prices but not gateway routing",
       expect(model.contextWindow).toBe(row.contextWindow);
       expect(model.maxTokens).toBe(row.maxTokens);
       expect(model.baseUrl).toBe(baseUrl);
+      expect(model).toMatchObject({ sharesPromptCacheAcrossForks: false });
       expect(model.headers ?? {}).toEqual({});
     }
+  });
+});
+
+test("explicit model rebind disables cold forks with or without a cached native row", async () => {
+  await withGateway([offered], async (registered, _requests, baseUrl, startSession) => {
+    const selected = { ...claude, sharesPromptCacheAcrossForks: true };
+    const native = {
+      id: claude.id,
+      api: "pi-native-agy",
+      baseUrl,
+      sharesPromptCacheAcrossForks: false,
+    };
+    expect(await startSession(selected)).toMatchObject({
+      ...native,
+      contextWindow: claude.contextWindow,
+    });
+
+    const [discovered] = await registered.fetchDynamicModels!(undefined);
+    // A previously cached native model may predate the fork capability.
+    const cached = { ...(discovered as Model), sharesPromptCacheAcrossForks: undefined };
+    expect(await startSession(selected, cached)).toMatchObject({
+      ...native,
+      contextWindow: offered.contextWindow,
+    });
   });
 });
 

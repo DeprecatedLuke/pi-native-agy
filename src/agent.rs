@@ -55,6 +55,7 @@ pub struct State {
     results: Vec<Fingerprint>,
     pending: Option<Pending>,
     automatic: Option<Fingerprint>,
+    text_only: bool,
     announced: VecDeque<Announcement>,
     answered: HashMap<String, (Fingerprint, Value)>,
     occupied: Option<u64>,
@@ -478,6 +479,10 @@ impl Worker {
         output: &mut Output,
         turn: &mut Turn<'_>,
     ) -> Result<bool> {
+        ensure!(
+            !self.state.text_only,
+            "agy attempted a tool with toolChoice=none"
+        );
         if let Some((key, answer)) = self.state.answered.get(&announcement.id) {
             ensure!(
                 *key == prompt::digest(&(&announcement.name, &announcement.args))?,
@@ -704,15 +709,17 @@ pub async fn run(
         .join("\n\n");
     let policy = &body["toolConfig"]["functionCallingConfig"];
     let required = policy["mode"] == "ANY";
+    let text_only = policy["mode"] == "NONE";
     let allowed = policy["allowedFunctionNames"].as_array();
     let declarations = body["tools"][0]["functionDeclarations"]
         .as_array()
         .into_iter()
         .flatten();
-    let tools =
-        tools::bridge(declarations.clone().filter(|t| {
-            policy["mode"] != "NONE" && allowed.is_none_or(|a| a.contains(&t["name"]))
-        }));
+    let tools = tools::bridge(
+        declarations
+            .clone()
+            .filter(|t| !text_only && allowed.is_none_or(|a| a.contains(&t["name"]))),
+    );
     // A forced choice applies to one generation, not the lifetime of the
     // worker. The exposed inventory, not the one-shot hint, determines reuse.
     let mut hint = String::new();
@@ -727,12 +734,12 @@ pub async fn run(
     let identity = |menu: &[tools::Tool]| {
         prompt::digest(&(session, model, &input.effort, &instructions, menu))
     };
-    let key = identity(&tools)?;
+    let mut key = identity(&tools)?;
     // A named choice temporarily hides the other tools. Permit only the
     // original full inventory to resume it, never a remapped alias.
     let mut automatic = None;
     if allowed.is_some() {
-        let full = tools::bridge(declarations);
+        let full = tools::bridge(declarations.clone());
         if full.len() > tools.len() && tools.iter().all(|t| full.contains(t)) {
             automatic = Some(identity(&full)?);
         }
@@ -743,7 +750,20 @@ pub async fn run(
         .store
         .as_ref()
         .filter(|_| !session.is_empty() && !session.contains(":side:"));
-    let mut worker = if let Some(w) = pool.take(key, |w| accepts(&w.state)) {
+    // A handoff is a text-only turn over a completed conversation. Keeping
+    // its existing MCP menu preserves the warm prefix. Enforce "none" at
+    // park() before granting permission or publishing any tool to omp.
+    let handoff = if text_only && !session.is_empty() {
+        let full_key = identity(&tools::bridge(declarations))?;
+        pool.take(full_key, |w| !w.state.parked() && accepts(&w.state))
+            .inspect(|_| {
+                key = full_key;
+                hint.push_str("\nRespond with text only. Do not call any tools.");
+            })
+    } else {
+        None
+    };
+    let mut worker = if let Some(w) = handoff.or_else(|| pool.take(key, |w| accepts(&w.state))) {
         w
     } else {
         let lease = match store {
@@ -792,6 +812,7 @@ pub async fn run(
         }
     }
     worker.state.automatic = automatic;
+    worker.state.text_only = text_only;
     let tail = &entries[worker.state.prefix.len()..];
     let mut resumed = false;
     if let Some(pending) = worker.state.pending.take() {

@@ -27,7 +27,10 @@
       "input": 4,
       "output": 20
     },
-    "supportsTools": true
+    "supportsTools": true,
+    "sharesPromptCacheAcrossForks": false,
+    "supportsLiveHandoff": true,
+    "omitMaxOutputTokens": true
   },
   {
     "id": "claude-sonnet-5-5",
@@ -57,7 +60,10 @@
       "input": 2,
       "output": 10
     },
-    "supportsTools": true
+    "supportsTools": true,
+    "sharesPromptCacheAcrossForks": false,
+    "supportsLiveHandoff": true,
+    "omitMaxOutputTokens": true
   },
   {
     "id": "gemini-3.8-flash",
@@ -87,7 +93,10 @@
       "input": 1.5,
       "output": 7.5
     },
-    "supportsTools": true
+    "supportsTools": true,
+    "sharesPromptCacheAcrossForks": false,
+    "supportsLiveHandoff": true,
+    "omitMaxOutputTokens": true
   },
   {
     "id": "gemini-4-argon",
@@ -117,7 +126,10 @@
       "input": 4,
       "output": 20
     },
-    "supportsTools": true
+    "supportsTools": true,
+    "sharesPromptCacheAcrossForks": false,
+    "supportsLiveHandoff": true,
+    "omitMaxOutputTokens": true
   },
   {
     "id": "gemini-4-carbon",
@@ -147,7 +159,10 @@
       "input": 4,
       "output": 20
     },
-    "supportsTools": true
+    "supportsTools": true,
+    "sharesPromptCacheAcrossForks": false,
+    "supportsLiveHandoff": true,
+    "omitMaxOutputTokens": true
   },
   {
     "id": "gemini-4-hydrogen",
@@ -178,7 +193,10 @@
       "input": 1.5,
       "output": 7.5
     },
-    "supportsTools": true
+    "supportsTools": true,
+    "sharesPromptCacheAcrossForks": false,
+    "supportsLiveHandoff": true,
+    "omitMaxOutputTokens": true
   },
   {
     "id": "gemini-4-neon",
@@ -209,7 +227,10 @@
       "input": 3,
       "output": 15
     },
-    "supportsTools": true
+    "supportsTools": true,
+    "sharesPromptCacheAcrossForks": false,
+    "supportsLiveHandoff": true,
+    "omitMaxOutputTokens": true
   },
   {
     "id": "gemini-helium",
@@ -241,7 +262,10 @@
       "input": 1.5,
       "output": 7.5
     },
-    "supportsTools": true
+    "supportsTools": true,
+    "sharesPromptCacheAcrossForks": false,
+    "supportsLiveHandoff": true,
+    "omitMaxOutputTokens": true
   },
   {
     "id": "gpt-oss-120b-medium",
@@ -260,6 +284,9 @@
       "input": 0.09,
       "output": 0.36
     },
-    "supportsTools": true
+    "supportsTools": true,
+    "sharesPromptCacheAcrossForks": false,
+    "supportsLiveHandoff": true,
+    "omitMaxOutputTokens": true
   }
 ]

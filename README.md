@@ -47,11 +47,15 @@ Tool-enabled sessions require both custom agents and MCP support in agy. The gat
 
 agy can emit text and thoughts from an attempt it later discards. The gateway buffers each response until the next client tool call or the end of the turn, then checks it against agy's local `transcript_full.jsonl` before sending any content to omp. If it cannot verify the response, the request fails. Usage includes the discarded attempts.
 
-The parent and each subagent have separate conversations. For direct pi-native calls, keep `options.sessionId` stable (`options.promptCacheKey` is the fallback). Reuse also requires the same model, effort, instructions, effective tools and matching history. Restarting the gateway loses its workers. To resume across omp restarts, keep the TCP gateway running.
+The parent and each subagent have separate conversations. For direct pi-native calls, keep `options.sessionId` stable (`options.promptCacheKey` is the fallback). Reuse also requires the same model, effort, instructions, effective tools and matching history. By default, restarting the gateway loses its workers. Set `PI_NATIVE_AGY_STATE_DIR` to resume completed conversations after idle eviction or restart.
 
 The gateway keeps up to **24 idle workers**. Completed conversations expire after 10 minutes. Scoped conversations can wait up to 30 minutes for a tool result: the gateway holds the ACP permission request so agy's three-minute MCP timeout hasn't started yet. Calls already authorized by agy and anonymous waits expire after 155 seconds. Waiting and completed conversations can borrow unused slots from each other's 12-slot share. The gateway evicts anonymous waits first and favors active parents over children parked on terminal `yield` calls.
 
-Reordering tools or schema keys does not start a new conversation. After a forced tool call, switching back to automatic selection preserves its siblings. agy applies the restored menu on the next prompt. Marked pruning or compaction keeps the original tool result in agy; an unmarked correction replays the amended history. Results over 46 KiB go through chunked ACP input before the MCP reply is released.
+Reordering tools or schema keys does not start a new conversation. After a forced tool call, switching back to automatic selection preserves its siblings. agy applies the restored menu on the next prompt. Marked pruning or compaction keeps the original tool result in agy; an unmarked correction replays the amended history.
+
+- **Tool results:** Up to 8 KiB of text goes inline. Through 46 KiB, the gateway sends a UTF-8 head and tail, an omitted-byte count and a host path to the full text. That file lasts for the worker's lifetime. Existing `local://` log references and inline images survive. Larger results use chunked ACP input, as do results the gateway cannot save.
+- **Cold replay:** For successful writes and edits with over 4 KiB of arguments, the gateway replaces large body fields with byte counts. It keeps paths, failed calls and unanswered calls intact.
+- **Usage:** Sibling calls share a generation. Its tokens appear once, at the first tool boundary. The final answer reports the balance of agy's total. When the CLI's generation metadata is unavailable, the aggregate still arrives at the end.
 
 ## Configuration
 
@@ -59,7 +63,7 @@ The gateway advertises the models in its compiled [catalog](models.json) that th
 
 agy ACP exposes model and effort selection, but not per-request sampling or output limits. `/v1/pi/stream` returns HTTP 400 before starting a generation for explicit `maxTokens`, `temperature`, `topP`, `topK`, `minP`, `presencePenalty`, `frequencyPenalty`, `repetitionPenalty` or nonempty `stopSequences`. Omit these options to use the CLI defaults.
 
-This also affects omp helpers that set their own limits, including automatic titles, local summaries and handoffs. Select a model that supports output limits for those jobs.
+The plugin and `/v1/pi/models` advertise `sharesPromptCacheAcrossForks: false` and `supportsLiveHandoff: true`. An omp host that honors these capabilities uses the title model instead of copying the transcript, skips automatic predictions, progress probes, recaps and speculative compaction, and can run a text-only handoff on the idle conversation. Explicit side requests stay separate. Older hosts need the [omp fork-cache changes](https://github.com/can1357/oh-my-pi/issues/23932) for this behavior. Use a model that supports output limits for helpers that require a cap, such as local summaries.
 
 By default the plugin starts a private gateway on a Unix socket. No port or gateway token is needed. The child exits when omp closes its input.
 
@@ -70,8 +74,23 @@ By default the plugin starts a private gateway on a Unix socket. No port or gate
 | `PI_NATIVE_AGY_PROXY` | Path to a prebuilt Rust gateway. Otherwise the linked plugin looks in `../target/release/`, then `../target/debug/`, relative to `plugin/`. |
 | `PI_NATIVE_AGY_URL` | Use an existing gateway at `http://127.0.0.1:PORT` instead of starting a child. |
 | `PI_NATIVE_AGY_TOKEN` | Shared bearer token for the optional TCP gateway, separate from the agy login. |
+| `PI_NATIVE_AGY_STATE_DIR` | Absolute directory for completed conversation checkpoints. Off by default. |
+| `PI_NATIVE_AGY_STATE_TTL_SECS` | Checkpoint lifetime, default `86400` (24 hours). |
+| `PI_NATIVE_AGY_STATE_MAX_BYTES` | Checkpoint budget, default `536870912` (512 MiB). Oldest unlocked checkpoints are removed first. |
+| `PI_NATIVE_AGY_DIAG_DIR` | Absolute directory for per-conversation JSONL with request IDs, token counts, boundary and discarded-attempt status. No prompts, tool bodies or credentials. Off by default. |
 
 For TCP mode, set `PI_NATIVE_AGY_TOKEN` to a fresh random value and `PI_NATIVE_AGY_URL=http://127.0.0.1:8791` in the ignored root `.env`. Start `task serve` in one terminal and use `task models` or `task run` in another. These tasks read `.env`; when launching `omp` directly, export the variables in its environment. For a process supervisor, pass the token in the environment and run `./serve` so the supervised PID belongs to the release gateway.
+
+### Optional restart recovery
+
+```sh
+export PI_NATIVE_AGY_STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/pi-native-agy"
+omp --model antigravity-cli/gemini-4-neon --thinking high
+```
+
+Resume the same omp session. The gateway checks the saved history and the latest completed agy step before `session/load`. Missing, changed, expired or corrupt state falls back to a new conversation and client replay. Pending tool calls and `:side:` requests are not checkpointed.
+
+Direct mode keeps a manifest alongside agy's existing profile data. In sandbox mode, the checkpoint also contains the conversation database and transcript, which can include source code and tool output. Only that conversation is copied into the new worker. Checkpoints never include the CLI login file. The retention settings apply to checkpoints, not the native profile or diagnostic logs.
 
 ### Optional filesystem sandbox
 
@@ -85,7 +104,7 @@ For TCP, start the **gateway** with `./serve --sandbox` (alias `--bwrap`) or `ta
 
 Both discovery and chat workers get a private home, `/tmp`, `/work` and process list. The checkout, host home, desktop keyring and other agy sessions are not mounted. The CLI keeps network access, read-only runtime files, DNS and TLS configuration. Only omp executes workspace tools, via the worker's private MCP socket. Bubblewrap does not restrict omp itself.
 
-The sandbox uses a temporary copy of `~/.gemini/antigravity-cli/antigravity-oauth-token`. If your login is only in the desktop keyring, run `SSH_TTY=pi-native-agy agy acp --login` once outside the sandbox. The CLI and its own tools can see the copy; token updates and worker state are discarded when the worker exits.
+The sandbox uses a temporary copy of `~/.gemini/antigravity-cli/antigravity-oauth-token`. If your login is only in the desktop keyring, run `SSH_TTY=pi-native-agy agy acp --login` once outside the sandbox. The CLI and its own tools can see the copy. Changes to the login are discarded on exit, even with restart recovery enabled.
 
 ## Development
 

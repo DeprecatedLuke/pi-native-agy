@@ -5,13 +5,15 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::State,
-    http::{StatusCode, Uri, header::CONTENT_TYPE},
+    http::{HeaderMap, StatusCode, Uri, header::CONTENT_TYPE},
     response::{IntoResponse, Response},
     routing::post,
 };
 use reqwest::Client;
 use serde_json::{Value, json};
 use std::{
+    fs,
+    path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex},
     time::Duration,
@@ -34,6 +36,7 @@ const NON_BLOCKING: &str = "enable-mcp-non-blocking-turn-load";
 struct Cloud {
     flags: &'static [&'static str],
     requests: Vec<Value>,
+    oauth_token: Option<String>,
     reply: Box<dyn Fn(usize) -> Response + Send>,
 }
 
@@ -71,15 +74,24 @@ fn failure(code: StatusCode, status: &str, message: &str) -> Response {
 }
 
 fn lookup_part(id: &str) -> Value {
+    keyed_lookup(id, "xyz")
+}
+
+fn keyed_lookup(id: &str, key: &str) -> Value {
     json!({"functionCall":{"id":id,"name":"mcp_ide-tools_lookup",
-        "args":{"key":"xyz","toolSummary":"Look up key"}}})
+        "args":{"key":key,"toolSummary":"Look up key"}}})
 }
 
 fn lookup(id: &str, reason: &str) -> Response {
     finished(reason, &[lookup_part(id)])
 }
 
-async fn cloud_code(State(cloud): State<Arc<Mutex<Cloud>>>, uri: Uri, body: Bytes) -> Response {
+async fn cloud_code(
+    State(cloud): State<Arc<Mutex<Cloud>>>,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     match uri.path() {
         "/v1internal:loadCodeAssist" => Json(json!({
             "cloudaicompanionProject":"local-fixture", "currentTier":{"id":"standard-tier"}
@@ -105,6 +117,11 @@ async fn cloud_code(State(cloud): State<Arc<Mutex<Cloud>>>, uri: Uri, body: Byte
                 return text_response("Fixture title");
             }
             let mut cloud = cloud.lock().unwrap();
+            cloud.oauth_token = headers
+                .get("authorization")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.strip_prefix("Bearer "))
+                .map(str::to_owned);
             cloud.requests.push(envelope["request"].take());
             (cloud.reply)(cloud.requests.len())
         }
@@ -123,11 +140,29 @@ struct Gateway {
 
 impl Gateway {
     async fn start(reply: impl Fn(usize) -> Response + Send + 'static) -> Result<Self> {
+        Self::start_configured(reply, |_| {}).await
+    }
+
+    async fn start_stateful(
+        state: &Path,
+        reply: impl Fn(usize) -> Response + Send + 'static,
+    ) -> Result<Self> {
+        Self::start_configured(reply, |cmd| {
+            cmd.env("PI_NATIVE_AGY_STATE_DIR", state);
+        })
+        .await
+    }
+
+    async fn start_configured(
+        reply: impl Fn(usize) -> Response + Send + 'static,
+        configure: impl FnOnce(&mut Command),
+    ) -> Result<Self> {
         Self::start_with(reply, |cmd, port| {
             cmd.args(["--acp-fixture-port", &port.to_string()]);
             if let Some(value) = std::env::var_os("PI_NATIVE_AGY_SANDBOX") {
                 cmd.env("PI_NATIVE_AGY_SANDBOX", value);
             }
+            configure(cmd);
         })
         .await
     }
@@ -139,6 +174,7 @@ impl Gateway {
         let cloud = Arc::new(Mutex::new(Cloud {
             flags: &[AGENT, MCP],
             requests: Vec::new(),
+            oauth_token: None,
             reply: Box::new(reply),
         }));
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
@@ -192,6 +228,15 @@ impl Gateway {
             token,
             cloud,
         })
+    }
+
+    fn oauth_token(&self) -> Result<String> {
+        self.cloud
+            .lock()
+            .unwrap()
+            .oauth_token
+            .clone()
+            .context("missing fixture login")
     }
 
     fn request(&self, context: &Value, mut options: Value) -> reqwest::RequestBuilder {
@@ -369,6 +414,15 @@ fn prompt(request: &Value) -> Option<&str> {
     user_input(request["contents"].as_array()?.last()?)
 }
 
+fn user_inputs(request: &Value) -> Vec<&str> {
+    request["contents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(user_input)
+        .collect()
+}
+
 fn user_input(entry: &Value) -> Option<&str> {
     let text = entry["parts"]
         .as_array()?
@@ -387,6 +441,30 @@ fn user_input(entry: &Value) -> Option<&str> {
     text.strip_prefix("<USER_REQUEST>\n")
         .and_then(|s| s.split_once("\n</USER_REQUEST>"))
         .map(|(input, _)| input)
+}
+
+async fn models(g: &Gateway) -> Result<(StatusCode, Value)> {
+    let response = g
+        .client
+        .get(format!("{}/models", g.url))
+        .bearer_auth(&g.token)
+        .send()
+        .await?;
+    Ok((response.status(), response.json().await?))
+}
+
+#[tokio::test]
+async fn discovered_models_opt_out_of_cross_fork_prompt_cache_sharing() -> Result<()> {
+    let g = Gateway::start(|_| unreachable!("discovery must not generate")).await?;
+    let (status, body) = models(&g).await?;
+    g.finish().await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows = body["models"].as_array().context("missing model roster")?;
+    assert!(rows.iter().any(|row| row["id"] == "gemini-4-neon"));
+    for row in rows {
+        assert_eq!(row["sharesPromptCacheAcrossForks"], false, "{row}");
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -533,6 +611,194 @@ async fn changed_history_cannot_reuse_the_live_cascade_for_the_same_session_id()
     Ok(())
 }
 
+fn state_files(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            files.extend(state_files(&entry.path())?);
+        } else if kind.is_file() {
+            files.push(entry.path());
+        }
+    }
+    Ok(files)
+}
+
+// Every invocation starts with a new process, HOME, and empty in-memory pool.
+async fn persisted_turn(state: &Path, context: &Value, session: &str) -> Result<(Value, Value)> {
+    let reply = format!("Reply to {session}");
+    let g = Gateway::start_stateful(state, move |_| text_response(&reply)).await?;
+    let options = json!({"sessionId":session,"promptCacheKey":"agent"});
+    let answer = g.turn_with_options(context, "stop", options).await?;
+    let mut requests = g.finish().await?;
+    assert_eq!(requests.len(), 1, "unexpected extra generation on restart");
+    Ok((answer, requests.pop().unwrap()))
+}
+
+fn check_cold(first: &Value, next: &Value, expected: &[&str]) {
+    let original = first["labels"]["cascade_id"].as_str().unwrap();
+    let current = next["labels"]["cascade_id"].as_str().unwrap();
+    assert_ne!(original, current, "reused a stale cascade");
+    let replay = prompt(next).expect("missing cold history");
+    for text in expected {
+        assert!(replay.contains(text), "missing replay of {text}");
+    }
+}
+
+#[tokio::test]
+async fn durable_tip_survives_a_side_fork_but_not_a_corrected_tool_result() -> Result<()> {
+    let state = tempfile::tempdir()?;
+    let g = Gateway::start_stateful(state.path(), |n| match n {
+        1 => lookup("call-a", "STOP"),
+        _ => text_response("Found the entry."),
+    })
+    .await?;
+    let mut context = with_lookup_result(&g, "Original record").await?;
+    let first = g.turn(&context, "stop").await?;
+    let oauth = g.oauth_token()?;
+    let requests = g.finish_pair().await?;
+    let tip = &requests[1];
+    for path in state_files(state.path())? {
+        let data = fs::read(path)?;
+        assert!(
+            !data.windows(oauth.len()).any(|w| w == oauth.as_bytes()),
+            "persisted the agy login"
+        );
+    }
+    context["messages"]
+        .as_array_mut()
+        .unwrap()
+        .extend([first, json!({"role":"user","content":"Which record?"})]);
+
+    let (_, side) = persisted_turn(state.path(), &context, "agent:side:42").await?;
+    check_cold(
+        tip,
+        &side,
+        &["Original record", "Found the entry.", "Which record?"],
+    );
+
+    let g = Gateway::start_stateful(state.path(), |n| match n {
+        1 => finished("STOP", &[keyed_lookup("call-b", "abc")]),
+        _ => text_response("Compared both records."),
+    })
+    .await?;
+    let tool = g.turn(&context, "toolUse").await?;
+    assert_eq!(billed(&tool), [20, 80, 10, 110]);
+    answer_tool(
+        &mut context,
+        tool,
+        "lookup",
+        &json!({"key":"abc"}),
+        "Second record",
+    )?;
+    let answer = g.turn(&context, "stop").await?;
+    let requests = g.finish_session().await?;
+    assert_eq!(requests.len(), 2);
+    let resumed = &requests[0];
+    assert_eq!(resumed["labels"]["cascade_id"], tip["labels"]["cascade_id"]);
+    // agy can append a system notice after the latest user entry on session/load.
+    assert_eq!(user_inputs(resumed), ["Look up xyz.", "Which record?"]);
+    check_lookup_response(resumed, "Original record");
+    assert!(!resumed["contents"].to_string().contains("agent:side:42"));
+    let result = batch_response(&requests[1], "call-b", "mcp_ide-tools_lookup");
+    assert_eq!(result, &json!({"output":"Second record"}));
+    assert_eq!(answer["content"][0]["text"], "Compared both records.");
+    assert_eq!(billed(&answer), [200, 4800, 13, 5013]);
+
+    context["messages"][2]["content"][0]["text"] = json!("Corrected record");
+    context["messages"]
+        .as_array_mut()
+        .unwrap()
+        .extend([answer, json!({"role":"user","content":"Check again."})]);
+    let (_, changed) = persisted_turn(state.path(), &context, "agent").await?;
+    check_cold(resumed, &changed, &["Corrected record", "Check again."]);
+    assert!(!changed["contents"].to_string().contains("Original record"));
+    Ok(())
+}
+
+async fn check_unusable_tip(invalidate: fn(&Path) -> std::io::Result<()>) -> Result<()> {
+    let state = tempfile::tempdir()?;
+    let mut context = json!({"messages":[{"role":"user","content":"Plan a trip."}]});
+    let (answer, first) = persisted_turn(state.path(), &context, "agent").await?;
+    context["messages"]
+        .as_array_mut()
+        .unwrap()
+        .extend([answer, json!({"role":"user","content":"Which route?"})]);
+    let files = state_files(state.path())?;
+    assert!(!files.is_empty(), "no checkpoint to invalidate");
+    for path in files {
+        invalidate(&path)?;
+    }
+    let (_, next) = persisted_turn(state.path(), &context, "agent").await?;
+    check_cold(
+        &first,
+        &next,
+        &["Plan a trip.", "Reply to agent", "Which route?"],
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn corrupt_durable_tip_falls_back_to_full_replay() -> Result<()> {
+    check_unusable_tip(|path| fs::write(path, b"corrupt")).await
+}
+
+#[tokio::test]
+async fn expired_durable_tip_falls_back_to_full_replay() -> Result<()> {
+    check_unusable_tip(|path| fs::File::open(path)?.set_modified(std::time::UNIX_EPOCH)).await
+}
+
+#[tokio::test]
+async fn cold_replay_omits_only_applied_large_mutations_even_with_reused_ids() -> Result<()> {
+    let written = "applied-write東京".repeat(12_000);
+    let edited = "applied-edit大阪".repeat(400);
+    let failed = "rejected-edit".repeat(500);
+    let interrupted = "unfinished-write".repeat(400);
+    let small = "keep-small".repeat(300);
+    let call = |id: &str, name: &str, args: Value| json!({"type":"toolCall","id":id,"name":name,"arguments":args});
+    let mut error = tool_result("e", "edit", "Patch rejected");
+    error["isError"] = json!(true);
+    // Results arrive out of order. Both IDs recur with the opposite outcome.
+    let context = json!({"messages":[
+        {"role":"user","content":"Update the project."},
+        {"role":"assistant","stopReason":"toolUse","content":[
+            {"type":"text","text":"First attempt."},
+            call("w","write",json!({"path":"/repo/main.ts","content":written})),
+            call("e","edit",json!({"path":"/repo/test.ts","input":failed}))
+        ]},
+        error,
+        tool_result("w","write","Saved main.ts"),
+        {"role":"assistant","stopReason":"toolUse","content":[
+            call("w","write",json!({"path":"/repo/unfinished.ts","content":interrupted})),
+            call("e","edit",json!({"path":"/repo/fixed.ts","input":edited})),
+            call("s","write",json!({"path":"/repo/small.ts","content":small}))
+        ]},
+        tool_result("e","edit","Applied patch"),
+        tool_result("s","write","Saved small.ts"),
+        {"role":"user","content":"What remains?"}
+    ]});
+    let g = Gateway::start(|_| text_response("Reviewed.")).await?;
+    g.turn(&context, "stop").await?;
+    let requests = g.finish().await?;
+    assert_eq!(requests.len(), 1, "applied payload forced chunked replay");
+    let replay = prompt(&requests[0]).context("missing history")?;
+    for (payload, path) in [(&written, "/repo/main.ts"), (&edited, "/repo/fixed.ts")] {
+        let line = replay
+            .lines()
+            .find(|line| line.contains(path))
+            .with_context(|| format!("missing applied path {path}"))?;
+        assert!(line.contains(&format!("{} bytes", payload.len())), "{path}");
+        assert!(line.contains("already applied"), "{path}");
+    }
+    assert!(!replay.contains("applied-write") && !replay.contains("applied-edit"));
+    assert!(replay.contains(&failed), "lost rejected edit arguments");
+    assert!(replay.contains(&interrupted), "lost unanswered write");
+    assert!(replay.contains(&small), "elided a sub-budget write");
+    assert!(replay.contains("Patch rejected") && replay.contains("Applied patch"));
+    Ok(())
+}
+
 fn lookup_context() -> Value {
     json!({
         "tools":[{"name":"lookup","description":"Find a key","parameters":{
@@ -665,6 +931,16 @@ fn check_lookup_response(request: &Value, expected: &str) {
     assert_eq!(response["response"], json!({"output":expected}));
 }
 
+fn billed(row: &Value) -> [u64; 4] {
+    let usage = &row["usage"];
+    assert_eq!(usage["cacheWrite"], 0, "{usage}");
+    ["input", "cacheRead", "output", "totalTokens"].map(|field| {
+        usage[field]
+            .as_u64()
+            .unwrap_or_else(|| panic!("missing {field}: {usage}"))
+    })
+}
+
 #[tokio::test]
 async fn mcp_lookup_waits_for_omp_and_resumes_the_same_generation_history() -> Result<()> {
     let g = Gateway::start(|n| match n {
@@ -676,17 +952,68 @@ async fn mcp_lookup_waits_for_omp_and_resumes_the_same_generation_history() -> R
     let context = with_lookup_result(&g, result).await?;
     let answer = g.turn(&context, "stop").await?;
     assert_eq!(answer["content"][0]["text"], "Lookup complete.");
-    let usage = &answer["usage"];
-    assert_eq!(usage["input"], 220);
-    assert_eq!(usage["cacheRead"], 4880);
-    assert_eq!(usage["output"], 23);
-    assert_eq!(usage["totalTokens"], 5123);
-    assert_eq!(usage["contextTokens"], 5013);
+    assert_eq!(billed(&context["messages"][1]), [20, 80, 10, 110]);
+    assert_eq!(billed(&answer), [200, 4800, 13, 5013]);
+    assert_eq!(answer["usage"]["contextTokens"], 5013);
 
     let requests = g.finish_pair().await?;
     assert_eq!(prompt(&requests[0]), Some("Look up xyz."));
     assert!(client_declarations(&requests[0]).any(|d| d["name"] == "mcp_ide-tools_lookup"));
     check_lookup_response(&requests[1], result);
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_tool_choice_none_keeps_a_live_handoff_but_rejects_new_calls() -> Result<()> {
+    const HANDOFF: &str = "Write a handoff using the completed lookup.";
+    const FOLLOW_UP: &str = "Shorten that handoff.";
+    const RECORD: &str = "xyz: shipment 173";
+    let mut context = lookup_context();
+    context["systemPrompt"] = json!(["Report shipment details."]);
+    let none = json!({"toolChoice":"none"});
+
+    // A fresh worker must still start without the client's tool menu.
+    let cold = Gateway::start(|_| text_response("No shipment data.")).await?;
+    cold.turn_with_options(&context, "stop", none.clone())
+        .await?;
+    let requests = cold.finish().await?;
+    assert!(requests[0]["tools"].is_null() || client_declarations(&requests[0]).next().is_none());
+
+    let g = Gateway::start(|n| match n {
+        1 => lookup("call-a", "STOP"),
+        2 => text_response("Lookup complete."),
+        3 => text_response("Hand off shipment 173."),
+        4 => finished("STOP", &[keyed_lookup("call-b", "blocked")]),
+        _ => text_response("Unexpected continuation."),
+    })
+    .await?;
+    answer_lookup(&g, &mut context, RECORD, 1).await?;
+    let done = g.turn(&context, "stop").await?;
+    context["messages"]
+        .as_array_mut()
+        .unwrap()
+        .extend([done, json!({"role":"user","content":HANDOFF})]);
+    let handoff = g.turn_with_options(&context, "stop", none.clone()).await?;
+    assert_eq!(
+        handoff["content"],
+        json!([{"type":"text","text":"Hand off shipment 173."}])
+    );
+    context["messages"]
+        .as_array_mut()
+        .unwrap()
+        .extend([handoff, json!({"role":"user","content":FOLLOW_UP})]);
+    let error = g.turn_with_options(&context, "error", none).await?;
+    assert_eq!(error["content"], json!([]), "disabled tool reached omp");
+
+    let requests = g.finish_session().await?;
+    for (request, question) in [(&requests[2], HANDOFF), (&requests[3], FOLLOW_UP)] {
+        check_lookup_response(request, RECORD);
+        let input = prompt(request).context("missing handoff prompt")?;
+        assert!(input.contains(question));
+        for previous in ["Look up xyz.", RECORD, "Lookup complete."] {
+            assert!(!input.contains(previous), "replayed {previous}");
+        }
+    }
     Ok(())
 }
 
@@ -897,7 +1224,11 @@ async fn mcp_reversed_tool_inventory_preserves_both_parked_lookups() -> Result<(
     context["tools"].as_array_mut().unwrap().reverse();
     let second = answer_lookup(&g, &mut context, "matched xyz", 1).await?;
     assert_ne!(first, second);
-    g.turn(&context, "stop").await?;
+    let answer = g.turn(&context, "stop").await?;
+    // Both calls came from one planner generation, not one per MCP result.
+    assert_eq!(billed(&context["messages"][1]), [20, 80, 10, 110]);
+    assert_eq!(billed(&context["messages"][3]), [0, 0, 0, 0]);
+    assert_eq!(billed(&answer), [200, 4800, 13, 5013]);
     let requests = g.finish_pair().await?;
     assert_eq!(responses(&requests[1]).count(), 2);
     for id in ["call-a", "call-b"] {
@@ -1436,9 +1767,11 @@ async fn check_recovered_lookup(g: Gateway, lookup_generation: usize) -> Result<
         assert!(!request["contents"].to_string().contains(FAILED));
     }
     assert_eq!(answer["content"], json!([{"type":"text","text":SUCCEEDED}]));
-    // ACP reports the tool leg and both text generations together at end_turn.
-    assert_eq!(context["messages"][1]["usage"]["totalTokens"], 0);
-    assert_eq!(answer["usage"]["totalTokens"], 5013 + 110 + 5013);
+    // The discarded generation is billable whether it preceded or followed the tool.
+    let tool = billed(&context["messages"][1]);
+    let stop = billed(&answer);
+    let total = std::array::from_fn(|i| tool[i] + stop[i]);
+    assert_eq!(total, [420, 9680, 36, 5013 + 110 + 5013]);
     assert_eq!(answer["usage"]["contextTokens"], 5013);
     Ok(())
 }
@@ -1463,6 +1796,75 @@ async fn agy_recovery_discards_text_after_a_lookup_result() -> Result<()> {
     })
     .await?;
     check_recovered_lookup(g, 1).await
+}
+
+#[tokio::test]
+async fn diagnostics_export_generation_usage_without_prompts_or_credentials() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let g = Gateway::start_configured(
+        |n| match n {
+            1 => lookup("call-a", "STOP"),
+            2 => finished("MAX_TOKENS", &[json!({"text":FAILED})]),
+            _ => text_response(SUCCEEDED),
+        },
+        |cmd| {
+            cmd.env("PI_NATIVE_AGY_DIAG_DIR", dir.path());
+        },
+    )
+    .await?;
+    let mut context = lookup_context();
+    context["systemPrompt"] = json!(["Private system directive"]);
+    answer_lookup(&g, &mut context, "Private lookup result", 1).await?;
+    g.turn(&context, "stop").await?;
+    let bearer = g.token.clone();
+    let oauth = g.oauth_token()?;
+    let requests = g.finish_session().await?;
+    let mut rows = Vec::new();
+    for entry in fs::read_dir(dir.path())? {
+        let path = entry?.path();
+        assert!(path.extension().is_some_and(|ext| ext == "jsonl"));
+        let export = fs::read_to_string(path)?;
+        for secret in [
+            "Private system directive",
+            "Look up xyz.",
+            "Private lookup result",
+            FAILED,
+            SUCCEEDED,
+            &bearer,
+            &oauth,
+        ] {
+            assert!(!export.contains(secret), "sensitive diagnostic output");
+        }
+        for line in export.lines() {
+            rows.push(serde_json::from_str::<Value>(line)?);
+        }
+    }
+    assert_eq!(requests.len(), 3);
+    assert_eq!(
+        rows.len(),
+        requests.len(),
+        "missing or duplicate generation"
+    );
+    for (i, request) in requests.iter().enumerate() {
+        let labels = &request["labels"];
+        let id = labels["request_id"]
+            .as_str()
+            .context("missing request id")?;
+        let row = rows
+            .iter()
+            .find(|r| r["request_id"] == id)
+            .context("missing generation")?;
+        assert_eq!(row["cascade_id"], labels["cascade_id"]);
+        assert_eq!(row["sessionID"], request["sessionId"]);
+        let counts = if i == 0 {
+            [20, 80, 10, 110]
+        } else {
+            [200, 4800, 13, 5013]
+        };
+        assert_eq!(billed(row), counts);
+    }
+    assert!(rows.iter().any(|row| row["discardedAttempt"] == true));
+    Ok(())
 }
 
 #[tokio::test]
@@ -1641,45 +2043,144 @@ async fn oversized_lookup_result_continues_in_full_on_the_same_cascade() -> Resu
     check_chunks(g, context, &text).await
 }
 
+async fn answer_lookup_batch<'a>(
+    g: &Gateway,
+    keys: &[&str],
+    mut output: impl FnMut(&str) -> &'a str,
+) -> Result<Value> {
+    let mut context = lookup_context();
+    let mut pending: std::collections::HashSet<_> = keys.iter().copied().collect();
+    let mut ids = std::collections::HashSet::new();
+    // Siblings can arrive in one message or on successive turns.
+    while !pending.is_empty() {
+        let message = g.turn(&context, "toolUse").await?;
+        let mut replies = Vec::new();
+        for call in message["content"].as_array().unwrap() {
+            assert_eq!(call["type"], "toolCall");
+            assert_eq!(call["name"], "lookup");
+            let id = call["id"].as_str().context("missing lookup id")?;
+            assert!(ids.insert(id.to_owned()), "duplicate client id {id}");
+            let key = call["arguments"]["key"].as_str().context("missing key")?;
+            assert!(pending.remove(key), "unexpected or repeated lookup {key}");
+            replies.push(tool_result(id, "lookup", output(key)));
+        }
+        assert!(!replies.is_empty(), "missing batch sibling");
+        let messages = context["messages"].as_array_mut().unwrap();
+        messages.push(message);
+        messages.extend(replies);
+    }
+    g.turn(&context, "stop").await
+}
+
+fn sized_log(kib: usize, middle: &str) -> String {
+    const STATUS: &str = "\n[exit code 23]";
+    let head = "東京".repeat(kib * 1024 / 2 / "東京".len());
+    let mut text = format!("log {kib}: {head}{middle}");
+    let remaining = kib * 1024 - text.len() - STATUS.len();
+    text.push_str(&"大阪".repeat(remaining / "大阪".len()));
+    text.push_str(&"x".repeat(remaining % "大阪".len()));
+    text.push_str(STATUS);
+    text
+}
+
+fn check_excerpt(output: &str, original: &str, local: Option<&str>) -> Result<()> {
+    assert!(output.len() <= 8192, "{} inline bytes", output.len());
+    let (head, rest) = output
+        .split_once("[... omitted ")
+        .context("missing count")?;
+    let (count, rest) = rest
+        .split_once(" bytes; full output: ")
+        .context("missing recovery pointer")?;
+    let (path, tail) = rest.split_once(" ...]").context("incomplete pointer")?;
+    if let Some(local) = local {
+        assert!(output.contains(local), "lost the original omp log pointer");
+    }
+    if path.starts_with("local://") {
+        assert_eq!(Some(path), local);
+    } else {
+        assert!(Path::new(path).is_absolute(), "{path}");
+        assert!(fs::read(path)? == original.as_bytes(), "bad spill: {path}");
+    }
+    let head = head.trim_end_matches('\n');
+    let tail = tail.trim_start_matches('\n');
+    let tail = local
+        .and_then(|uri| tail.strip_prefix(uri))
+        .unwrap_or(tail)
+        .trim_start_matches('\n');
+    assert!(head.contains("東京") && original.starts_with(head));
+    assert!(tail.contains("大阪") && original.ends_with(tail));
+    assert_eq!(
+        count.parse::<usize>()?,
+        original.len() - head.len() - tail.len()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_medium_results_keep_utf8_and_recovery_pointers_without_steering() -> Result<()> {
+    let logs = [
+        ("twelve", sized_log(12, "private middle"), None),
+        (
+            "thirty-two",
+            sized_log(32, "[raw output: local://72.log]"),
+            Some("local://72.log"),
+        ),
+        ("exact", sized_log(8, "unchanged sibling"), None),
+    ];
+    let keys = logs.each_ref().map(|(key, ..)| *key);
+    let g = Gateway::start(move |n| match n {
+        1 => finished("STOP", &keys.map(|key| keyed_lookup(key, key))),
+        _ => text_response("Logs received."),
+    })
+    .await?;
+    answer_lookup_batch(&g, &keys, |key| {
+        &logs.iter().find(|row| row.0 == key).unwrap().1
+    })
+    .await?;
+    // Read host pointers while the worker still owns its temporary directory.
+    let request = g.cloud.lock().unwrap().requests[1].clone();
+    assert_eq!(responses(&request).count(), logs.len());
+    for (key, original, local) in logs {
+        let reply = batch_response(&request, key, "mcp_ide-tools_lookup");
+        let output = reply["output"].as_str().context("missing inline output")?;
+        if original.len() == 8192 {
+            assert!(output == original, "changed the 8 KiB sibling");
+        } else {
+            check_excerpt(output, &original, local)?;
+        }
+    }
+    assert_eq!(
+        user_inputs(&request),
+        ["Look up xyz."],
+        "unexpected steering prompt"
+    );
+    let contents = request["contents"].to_string();
+    assert!(!contents.contains("private middle"), "steered full log");
+    for marker in ["<truncated ", "output was truncated", "/output.txt"] {
+        assert!(!contents.contains(marker), "agy spill: {marker}");
+    }
+    g.finish_pair().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn mcp_oversized_first_result_preserves_its_batch_sibling_and_tail() -> Result<()> {
     const TAIL: &str = "end of oversized record";
     const SIBLING: &str = "sibling record: 2031";
     let large = format!("{}{TAIL}", "x".repeat(55 * 1024 - TAIL.len()));
     let g = Gateway::start(|n| match n {
-        1 => {
-            let mut sibling = lookup_part("call-b");
-            sibling["functionCall"]["args"]["key"] = json!("abc");
-            finished("STOP", &[lookup_part("call-a"), sibling])
-        }
+        1 => finished(
+            "STOP",
+            &[lookup_part("call-a"), keyed_lookup("call-b", "abc")],
+        ),
         _ => text_response("Both records received."),
     })
     .await?;
-    let completed = timeout(Duration::from_secs(15), async {
-        let mut context = lookup_context();
-        let mut pending = std::collections::HashSet::from(["xyz", "abc"]);
-        let mut ids = std::collections::HashSet::new();
-        // The client may receive the two calls in one message or on successive turns.
-        while !pending.is_empty() {
-            let message = g.turn(&context, "toolUse").await?;
-            let mut replies = Vec::new();
-            for call in message["content"].as_array().unwrap() {
-                assert_eq!(call["type"], "toolCall");
-                assert_eq!(call["name"], "lookup");
-                let id = call["id"].as_str().context("missing lookup id")?;
-                assert!(ids.insert(id.to_owned()), "duplicate client id {id}");
-                let key = call["arguments"]["key"].as_str().context("missing key")?;
-                assert!(pending.remove(key), "unexpected or repeated lookup {key}");
-                let output = if pending.is_empty() { SIBLING } else { &large };
-                replies.push(tool_result(id, "lookup", output));
-            }
-            assert!(!replies.is_empty(), "missing batch sibling");
-            let messages = context["messages"].as_array_mut().unwrap();
-            messages.push(message);
-            messages.extend(replies);
-        }
-        g.turn(&context, "stop").await
-    })
+    let mut outputs = [large.as_str(), SIBLING].into_iter();
+    let completed = timeout(
+        Duration::from_secs(15),
+        answer_lookup_batch(&g, &["xyz", "abc"], |_| outputs.next().unwrap()),
+    )
     .await;
     let requests = g.finish_session().await?;
     let answer = completed.context("stalled on oversized result in a batch")??;
@@ -1837,16 +2338,6 @@ exec "$(command -pv bwrap)" "$@"
             )
             .await
         }
-    }
-
-    async fn models(g: &Gateway) -> Result<(StatusCode, Value)> {
-        let response = g
-            .client
-            .get(format!("{}/models", g.url))
-            .bearer_auth(&g.token)
-            .send()
-            .await?;
-        Ok((response.status(), response.json().await?))
     }
 
     #[tokio::test]

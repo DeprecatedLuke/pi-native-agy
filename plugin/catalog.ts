@@ -3,6 +3,12 @@ import type { ModelSpec } from "@oh-my-pi/pi-catalog";
 export const provider = "antigravity-cli";
 export const api = "pi-native-agy";
 
+export const sessionPolicy = {
+  sharesPromptCacheAcrossForks: false,
+  supportsLiveHandoff: true,
+  omitMaxOutputTokens: true,
+} as const;
+
 function validLimit(value: number | null) {
   return value !== null && Number.isSafeInteger(value) && value > 0;
 }

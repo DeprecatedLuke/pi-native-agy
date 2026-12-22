@@ -2,7 +2,7 @@ import type { Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { streamPiNative } from "@oh-my-pi/pi-ai/providers/pi-native-client";
 import { normalizeSchemaForGoogle, toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
-import { api, provider } from "./catalog";
+import { api, provider, sessionPolicy } from "./catalog";
 import { roster, stream } from "./client";
 
 type Schema = Record<string, unknown>;
@@ -82,6 +82,7 @@ export default function piNativeAgy(pi: ExtensionAPI) {
   pi.registerProvider(provider, {
     api,
     baseUrl,
+    ...sessionPolicy,
     // The private Unix socket uses file permissions, not an HTTP credential.
     apiKey: url ? "PI_NATIVE_AGY_TOKEN" : api,
     // Register the custom API directly. A provider-wide `stream` override
@@ -94,10 +95,20 @@ export default function piNativeAgy(pi: ExtensionAPI) {
   // An explicit --model can resolve against the bundled catalog before
   // extension registration. Rebind that selection to the native row.
   pi.on("session_start", async (_event, ctx) => {
-    if (ctx.model?.provider !== provider || ctx.model.api === api) return;
+    if (ctx.model?.provider !== provider) return;
     const selected = ctx.model;
+    if (
+      selected.api === api &&
+      Object.entries(sessionPolicy).every(([key, value]) => Reflect.get(selected, key) === value)
+    )
+      return;
     const found = ctx.modelRegistry.find(provider, selected.id);
-    const native = found?.api === api ? found : { ...selected, api, baseUrl };
+    const native = {
+      ...(found?.api === api ? found : selected),
+      api,
+      baseUrl,
+      ...sessionPolicy,
+    };
     const effort = pi.getThinkingLevel();
     if ((await pi.setModel(native)) && effort && pi.getThinkingLevel() !== effort) {
       pi.setThinkingLevel(effort);

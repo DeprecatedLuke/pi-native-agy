@@ -3,7 +3,7 @@ import { join } from "node:path";
 import type { Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { streamPiNative } from "@oh-my-pi/pi-ai/providers/pi-native-client";
 import { fetchPiNativeModels } from "@oh-my-pi/pi-catalog";
-import { isChatModel, provider } from "./catalog";
+import { isChatModel, provider, sessionPolicy } from "./catalog";
 
 let ready: Promise<string> | undefined;
 
@@ -88,7 +88,8 @@ export async function roster(url?: string, token?: string) {
         : localRequest("models", { ...init, signal }),
   });
   if (!rows) throw new Error("agy gateway does not support model discovery");
-  return rows.filter(isChatModel);
+  // Older pi-native decoders omit session capabilities from discovery.
+  return rows.filter(isChatModel).map((row) => ({ ...row, ...sessionPolicy }));
 }
 
 export function stream(model: Model, context: Context, options: SimpleStreamOptions = {}) {
