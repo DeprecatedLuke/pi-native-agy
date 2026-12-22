@@ -1,5 +1,6 @@
 use crate::{
     acp::{Pool, Worker},
+    attempts,
     mcp::{self, Call},
     prompt::{self, Fingerprint},
     request::{Input, ResultStamp},
@@ -57,6 +58,7 @@ pub struct State {
     announced: VecDeque<Announcement>,
     answered: HashMap<String, (Fingerprint, Value)>,
     occupied: Option<u64>,
+    confirmed_step: Option<u64>,
 }
 
 impl State {
@@ -185,22 +187,23 @@ fn failure(text: &str) -> anyhow::Error {
 #[derive(Default)]
 struct Output {
     held: String,
+    staged: Vec<Value>,
     visible: bool,
 }
 
 impl Output {
-    async fn text(&mut self, turn: &mut Turn<'_>, s: &str, seed: bool) -> Result<()> {
+    fn text(&mut self, s: &str, seed: bool) {
         const RETRY: &str = "API error (attempt ";
         if s.starts_with("\n\u{26a0}") || self.held.ends_with('\n') && !self.held.trim().is_empty()
         {
-            self.release(turn, seed).await?;
+            self.release(seed);
         }
         self.held.push_str(s);
         let line = self.held.trim_start();
         if line.starts_with('\u{26a0}') || RETRY.starts_with(line) || line.starts_with(RETRY) {
-            return Ok(());
+            return;
         }
-        self.release(turn, seed).await
+        self.release(seed);
     }
 
     fn check_terminal(&self) -> Result<()> {
@@ -221,17 +224,32 @@ impl Output {
         Ok(())
     }
 
-    async fn release(&mut self, turn: &mut Turn<'_>, seed: bool) -> Result<()> {
+    fn release(&mut self, seed: bool) {
         let text = std::mem::take(&mut self.held);
         if !seed && !text.is_empty() {
-            self.visible |= !text.trim().is_empty();
-            turn.publish(json!({"type":"text","text":text})).await?;
+            self.staged.push(json!({"type":"text","text":text}));
         }
-        Ok(())
     }
 
-    async fn finish(&mut self, turn: &mut Turn<'_>) -> Result<()> {
-        self.release(turn, false).await?;
+    async fn finish(&mut self, worker: &mut Worker, turn: &mut Turn<'_>) -> Result<()> {
+        self.release(false);
+        if !self.staged.is_empty() {
+            // Neither usage nor an ACP chunk is a commit point. A partial
+            // snapshot is irreversible once an omp consumer has seen it.
+            let (step, blocks) = attempts::confirm(
+                worker,
+                worker.state.confirmed_step,
+                turn.hide_thinking,
+                std::mem::take(&mut self.staged),
+            )
+            .await?;
+            worker.state.confirmed_step = Some(step);
+            for block in blocks {
+                self.visible |= block["type"] == "image"
+                    || block["text"].as_str().is_some_and(|s| !s.trim().is_empty());
+                turn.publish(block).await?;
+            }
+        }
         turn.close_block().await
     }
 }
@@ -365,10 +383,7 @@ impl Worker {
     async fn unannounced_call(&self) -> Option<(u64, Fingerprint)> {
         let root = self.profile.clone()?;
         let sandboxed = self.sandboxed;
-        let id = Uuid::parse_str(&self.session).ok()?;
-        let path = std::path::Path::new("antigravity-cli/brain")
-            .join(id.to_string())
-            .join(".system_generated/logs/transcript_full.jsonl");
+        let path = attempts::path(&self.session).ok()?;
         tokio::task::spawn_blocking(move || {
             use std::io::{Read, Seek, SeekFrom};
             let mut file = crate::sandbox::open_transcript(&root, &path, sandboxed)?;
@@ -487,7 +502,8 @@ impl Worker {
                 return Ok(false);
             }
         };
-        output.finish(turn).await?;
+        let name = name.to_owned();
+        output.finish(self, turn).await?;
         let id = Uuid::new_v4().to_string();
         if let Some(n) = self.state.occupied {
             turn.message["usage"]["contextTokens"] = json!(n);
@@ -496,7 +512,7 @@ impl Worker {
             .await?;
         self.state.pending = Some(Pending {
             client_id: id,
-            client_name: name.to_owned(),
+            client_name: name,
             tool: announcement,
             hold,
         });
@@ -522,7 +538,6 @@ impl Worker {
                 // Read ready ACP announcements before an already-queued MCP call.
                 biased;
                 _=sleep_until(idle)=>return Err(anyhow::anyhow!("Timed out waiting for agy").context(StatusCode::GATEWAY_TIMEOUT)),
-                _=sleep_until(turn.flush_at.unwrap_or(idle)),if turn.flush_at.is_some()=>{turn.flush().await?;continue;},
                 line=self.lines.next_line()=>line?.context("agy closed before completing the prompt")?,
                 call=self.bridge.as_mut().context("Missing MCP bridge")?.next()=>{
                     let call=call?;
@@ -578,28 +593,27 @@ impl Worker {
                     );
                     return Ok(());
                 }
-                // Do not let the session preload alone certify agent tool access.
-                if r["stopReason"] == "end_turn" {
-                    self.bridge
-                        .as_mut()
-                        .context("Missing MCP bridge")?
-                        .check_agent()
-                        .await?;
-                }
-                output.finish(turn).await?;
-                turn.message["stopReason"] = match r["stopReason"].as_str() {
+                let reason = match r["stopReason"].as_str() {
                     Some("end_turn") => {
+                        // The session preload alone cannot certify agent tool access.
+                        self.bridge
+                            .as_mut()
+                            .context("Missing MCP bridge")?
+                            .check_agent()
+                            .await?;
                         ensure!(!require, "agy did not invoke the required client tool");
-                        ensure!(
-                            output.visible || accept_empty,
-                            "agy returned no text or tool calls"
-                        );
-                        json!("stop")
+                        "stop"
                     }
-                    Some("max_tokens" | "max_turn_requests") => json!("length"),
+                    Some("max_tokens" | "max_turn_requests") => "length",
                     Some("cancelled") => bail!("agy cancelled the request"),
                     reason => bail!("Unexpected agy stop reason: {reason:?}"),
                 };
+                output.finish(self, turn).await?;
+                ensure!(
+                    reason == "length" || output.visible || accept_empty,
+                    "agy returned no text or tool calls"
+                );
+                turn.message["stopReason"] = json!(reason);
                 return Ok(());
             }
             if !msg["id"].is_null() {
@@ -620,18 +634,11 @@ impl Worker {
                 Some("usage_update") => {
                     if let Some(n) = update["used"].as_u64() {
                         self.state.occupied = Some(n);
-                        output.release(turn, seed).await?;
+                        output.release(seed);
                     }
                 }
                 Some("tool_call") => self.announce(update)?,
                 Some("agent_message_chunk" | "agent_thought_chunk") => {
-                    if !seed {
-                        self.bridge
-                            .as_mut()
-                            .context("Missing MCP bridge")?
-                            .check_agent()
-                            .await?;
-                    }
                     let thinking = update["sessionUpdate"] == "agent_thought_chunk";
                     if thinking && (seed || turn.hide_thinking) {
                         continue;
@@ -642,17 +649,17 @@ impl Worker {
                             let text =
                                 content["text"].as_str().context("Invalid ACP text block")?;
                             if thinking {
-                                output.release(turn, false).await?;
-                                turn.publish(json!({"type":"thinking","thinking":text}))
-                                    .await?;
+                                output.release(false);
+                                output
+                                    .staged
+                                    .push(json!({"type":"thinking","thinking":text}));
                             } else {
-                                output.text(turn, text, seed).await?;
+                                output.text(text, seed);
                             }
                         }
                         Some("image") if !seed => {
-                            output.finish(turn).await?;
-                            output.visible = true;
-                            turn.publish(content).await?;
+                            output.release(false);
+                            output.staged.push(content);
                         }
                         _ if seed => (),
                         other => bail!("Unsupported agy output: {other:?}"),

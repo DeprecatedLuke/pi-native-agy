@@ -4,7 +4,7 @@ Use Antigravity CLI from omp with the existing `antigravity-cli/<model>` selecto
 
 ## Install
 
-On Linux, install [go-task](https://taskfile.dev/), Rust with Cargo (2024 edition), [Bun](https://bun.sh/), `omp` and [Antigravity CLI](https://antigravity.google/docs/cli/acp/). Run `agy` once to sign in. The integration suite was tested with agy 1.5.25.
+On Linux, install [go-task](https://taskfile.dev/), Rust with Cargo (2024 edition), [Bun](https://bun.sh/), `omp` and [Antigravity CLI](https://antigravity.google/docs/cli/acp/). Run `agy` once to sign in. The integration suite covers agy 1.5.25 and 1.6.2.
 
 ```sh
 git clone https://github.com/DeprecatedLuke/pi-native-agy.git
@@ -43,9 +43,13 @@ The model sees `mcp_ide-tools_` names. omp receives its own tool names and argum
 
 `edit_file` uses `TargetFile`, `Target` and `Replacement` for a string-replacement editor. Patch editors keep their own input format. Other tools such as `task` and `wait` retain their names and schemas. Each agent sees only its enabled tools.
 
+Tool-enabled sessions require both custom agents and MCP support in agy. The gateway registers the workspace server in `session/new` and in the agent definition, and waits for the requested tool list before sending a prompt. If agy loads the server but disables the agent's MCP tools, the gateway reports an error instead of accepting a tool-free answer.
+
+agy can emit text and thoughts from an attempt it later discards. The gateway buffers each response until the next client tool call or the end of the turn, then checks it against agy's local `transcript_full.jsonl` before sending any content to omp. If it cannot verify the response, the request fails. Usage includes the discarded attempts.
+
 The parent and each subagent have separate conversations. For direct pi-native calls, keep `options.sessionId` stable (`options.promptCacheKey` is the fallback). Reuse also requires the same model, effort, instructions, effective tools and matching history. Restarting the gateway loses its workers. To resume across omp restarts, keep the TCP gateway running.
 
-The gateway keeps up to **24 idle workers**. Completed conversations expire after 10 minutes, and conversations waiting for tool results after 30 minutes. Each group can borrow unused slots from the other's 12-slot share. Anonymous tool waits are limited to 12, expire after 155 seconds and are evicted first. Under pressure, an active parent takes priority over children parked on terminal `yield` calls.
+The gateway keeps up to **24 idle workers**. Completed conversations expire after 10 minutes. Scoped conversations can wait up to 30 minutes for a tool result: the gateway holds the ACP permission request so agy's three-minute MCP timeout hasn't started yet. Calls already authorized by agy and anonymous waits expire after 155 seconds. Waiting and completed conversations can borrow unused slots from each other's 12-slot share. The gateway evicts anonymous waits first and favors active parents over children parked on terminal `yield` calls.
 
 Reordering tools or schema keys does not start a new conversation. After a forced tool call, switching back to automatic selection preserves its siblings. agy applies the restored menu on the next prompt. Marked pruning or compaction keeps the original tool result in agy; an unmarked correction replays the amended history. Results over 46 KiB go through chunked ACP input before the MCP reply is released.
 

@@ -240,6 +240,7 @@ impl Gateway {
         let message = done[field].take();
         assert_eq!(message["stopReason"], reason);
         let mut text = String::new();
+        let mut thinking = String::new();
         let mut arguments = String::new();
         let mut blocks = Vec::new();
         for event in events {
@@ -261,6 +262,16 @@ impl Gateway {
                 Some("text_end") => {
                     assert_eq!(event["content"], text, "text_end disagrees with deltas");
                     blocks.push(json!({"type":"text","text":std::mem::take(&mut text)}));
+                }
+                Some("thinking_delta") => thinking.push_str(event["delta"].as_str().unwrap()),
+                Some("thinking_end") => {
+                    assert_eq!(
+                        event["content"], thinking,
+                        "thinking_end disagrees with deltas"
+                    );
+                    blocks.push(json!({
+                        "type":"thinking","thinking":std::mem::take(&mut thinking),"summary":true
+                    }));
                 }
                 Some("toolcall_delta") => arguments.push_str(event["delta"].as_str().unwrap()),
                 Some("toolcall_end") => {
@@ -284,6 +295,13 @@ impl Gateway {
                 Some("text_start" | "text_delta") => {
                     assert_eq!(open, [json!({"type":"text","text":text})], "{event}");
                 }
+                Some("thinking_start" | "thinking_delta") => {
+                    assert_eq!(
+                        open,
+                        [json!({"type":"thinking","thinking":thinking,"summary":true})],
+                        "{event}"
+                    );
+                }
                 Some("toolcall_start" | "toolcall_delta") => {
                     assert!(matches!(open, [b] if b["type"] == "toolCall"), "{event}");
                 }
@@ -291,6 +309,7 @@ impl Gateway {
             }
         }
         assert!(text.is_empty(), "missing text_end: {text}");
+        assert!(thinking.is_empty(), "missing thinking_end: {thinking}");
         assert!(arguments.is_empty(), "missing toolcall_end: {arguments}");
         assert_eq!(message["content"], Value::Array(blocks));
         Ok(message)
@@ -1296,6 +1315,173 @@ async fn mcp_forced_read_batch_resumes_under_auto_and_expands_on_next_user_turn(
     Ok(())
 }
 
+const FAILED: &str = "Job FAILED.";
+const SUCCEEDED: &str = "Job succeeded.";
+
+async fn check_text_recovery(reason: &'static str) -> Result<()> {
+    let g = Gateway::start(move |n| match n {
+        1 => finished(reason, &[json!({"text":FAILED})]),
+        2 => text_response(SUCCEEDED),
+        _ => text_response("No more jobs."),
+    })
+    .await?;
+    let mut context = json!({"messages":[{"role":"user","content":"Job status?"}]});
+    let answer = g.turn(&context, "stop").await?;
+    assert_eq!(
+        answer["content"],
+        json!([{"type":"text","text":SUCCEEDED}]),
+        "{reason}"
+    );
+    // The discarded generation still counts towards usage, not window occupancy.
+    assert_eq!(answer["usage"]["totalTokens"], 2 * 5013);
+    assert_eq!(answer["usage"]["contextTokens"], 5013);
+    context["messages"]
+        .as_array_mut()
+        .unwrap()
+        .extend([answer, json!({"role":"user","content":"Any more?"})]);
+    for session in ["agent", "cold"] {
+        let next = g
+            .turn_with_options(&context, "stop", json!({"sessionId":session}))
+            .await?;
+        assert_eq!(
+            next["content"],
+            json!([{"type":"text","text":"No more jobs."}])
+        );
+    }
+    let requests = g.finish().await?;
+    assert_eq!(requests.len(), 4, "expected one internal recovery");
+    let cascade = requests[0]["labels"]["cascade_id"].as_str().unwrap();
+    assert_eq!(requests[1]["labels"]["cascade_id"], cascade);
+    assert_eq!(requests[2]["labels"]["cascade_id"], cascade);
+    assert_ne!(
+        requests[3]["labels"]["cascade_id"].as_str().unwrap(),
+        cascade
+    );
+    assert_eq!(prompt(&requests[2]), Some("Any more?"));
+    for request in &requests[2..] {
+        let history = request["contents"].to_string();
+        assert_eq!(history.matches(SUCCEEDED).count(), 1, "{history}");
+        assert!(!history.contains(FAILED), "{history}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn agy_recovery_discards_max_tokens_text() -> Result<()> {
+    check_text_recovery("MAX_TOKENS").await
+}
+
+#[tokio::test]
+async fn agy_recovery_discards_malformed_function_call_text() -> Result<()> {
+    check_text_recovery("MALFORMED_FUNCTION_CALL").await
+}
+
+#[tokio::test]
+async fn agy_recovery_separates_message_text_but_not_thoughts() -> Result<()> {
+    let g = Gateway::start(|n| {
+        let (reason, thought, text) = match n {
+            1 => ("MAX_TOKENS", "discarded\n\n", "discarded text\n\n"),
+            _ => ("STOP", "current", "\n\nActual"),
+        };
+        finished(
+            reason,
+            &[json!({"thought":true,"text":thought}), json!({"text":text})],
+        )
+    })
+    .await?;
+    let context = json!({"messages":[{"role":"user","content":"Job status?"}]});
+    let answer = g.turn(&context, "stop").await?;
+    assert_eq!(g.finish_session().await?.len(), 2);
+    assert_eq!(
+        answer["content"],
+        json!([
+            {"type":"thinking","thinking":"current","summary":true},
+            {"type":"text","text":"\n\nActual"}
+        ])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn agy_recovery_preserves_a_successful_multi_paragraph_answer() -> Result<()> {
+    let g = Gateway::start(|_| {
+        finished(
+            "STOP",
+            &[
+                json!({"text":FAILED}),
+                json!({"text":"\n\n"}),
+                json!({"text":SUCCEEDED}),
+            ],
+        )
+    })
+    .await?;
+    let context = json!({"messages":[{"role":"user","content":"Report both jobs."}]});
+    let answer = g.turn(&context, "stop").await?;
+    assert_eq!(g.finish().await?.len(), 1);
+    assert_eq!(
+        answer["content"],
+        json!([{"type":"text","text":"Job FAILED.\n\nJob succeeded."}])
+    );
+    Ok(())
+}
+
+async fn check_recovered_lookup(g: Gateway, lookup_generation: usize) -> Result<()> {
+    let mut context = lookup_context();
+    answer_lookup(&g, &mut context, "matched xyz", lookup_generation).await?;
+    let answer = g.turn(&context, "stop").await?;
+    let requests = g.finish_session().await?;
+    assert_eq!(requests.len(), 3);
+    for request in &requests[lookup_generation..] {
+        check_lookup_response(request, "matched xyz");
+        assert!(!request["contents"].to_string().contains(FAILED));
+    }
+    assert_eq!(answer["content"], json!([{"type":"text","text":SUCCEEDED}]));
+    // ACP reports the tool leg and both text generations together at end_turn.
+    assert_eq!(context["messages"][1]["usage"]["totalTokens"], 0);
+    assert_eq!(answer["usage"]["totalTokens"], 5013 + 110 + 5013);
+    assert_eq!(answer["usage"]["contextTokens"], 5013);
+    Ok(())
+}
+
+#[tokio::test]
+async fn agy_recovery_discards_text_before_a_successful_lookup() -> Result<()> {
+    let g = Gateway::start(|n| match n {
+        1 => finished("MALFORMED_FUNCTION_CALL", &[json!({"text":FAILED})]),
+        2 => lookup("call-a", "STOP"),
+        _ => text_response(SUCCEEDED),
+    })
+    .await?;
+    check_recovered_lookup(g, 2).await
+}
+
+#[tokio::test]
+async fn agy_recovery_discards_text_after_a_lookup_result() -> Result<()> {
+    let g = Gateway::start(|n| match n {
+        1 => lookup("call-a", "STOP"),
+        2 => finished("MAX_TOKENS", &[json!({"text":FAILED})]),
+        _ => text_response(SUCCEEDED),
+    })
+    .await?;
+    check_recovered_lookup(g, 1).await
+}
+
+#[tokio::test]
+async fn agy_recovery_keeps_both_segments_of_a_successful_continuation() -> Result<()> {
+    let g = Gateway::start(|n| match n {
+        1 => finished("CONTINUATION", &[json!({"text":"Job suc"})]),
+        _ => text_response("ceeded."),
+    })
+    .await?;
+    let context = json!({"messages":[{"role":"user","content":"Job status?"}]});
+    let answer = g.turn(&context, "stop").await?;
+    let requests = g.finish_session().await?;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1]["continuationToken"], "next");
+    assert_eq!(answer["content"], json!([{"type":"text","text":SUCCEEDED}]));
+    assert_eq!(answer["usage"]["totalTokens"], 5000 + 13 + 13);
+    Ok(())
+}
+
 #[tokio::test]
 async fn max_tokens_call_never_dispatches_before_text_recovery() -> Result<()> {
     let g = Gateway::start(|n| match n {
@@ -1521,6 +1707,7 @@ mod sandbox {
     use tempfile::NamedTempFile;
 
     const LOGIN: &str = "{\"fixture\":true}\n";
+    const SESSION: &str = "5eaf8123-084e-4332-b613-cda8c86708bf";
 
     // This runs without --acp-fixture-port: that mode already replaces HOME and
     // clears the environment, which could hide a missing sandbox.
@@ -1554,9 +1741,11 @@ set -C
 : > "${TMPDIR:-/tmp}/${root##*/}.scratch"
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"_meta":{"antigravity":{"systemPrompt":{"append":true}}}}}}'
 IFS= read -r session
-printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"probe","configOptions":[{"id":"model","currentValue":"gemini-4-neon-high","options":[{"value":"gemini-4-neon-high"}]}]}}'
+printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"%s","configOptions":[{"id":"model","currentValue":"gemini-4-neon-high","options":[{"value":"gemini-4-neon-high"}]}]}}\n' "$id"
 IFS= read -r prompt || exit 0
-printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"probe","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Private worker"}}}}'
+logs="$HOME/.gemini/antigravity-cli/brain/$id/.system_generated/logs"
+printf '%s\n' '{"type":"PLANNER_RESPONSE","step_index":1,"status":"DONE","content":"Private worker"}' > "$logs/transcript_full.jsonl"
+printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Private worker"}}}}\n' "$id"
 printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"max_tokens"}}'
 "#;
 
@@ -1585,7 +1774,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"max_tokens"}}'
             fs::write(dir.join("scratch/sibling"), "caller temporary data")?;
             fs::write(dir.join("calls"), "")?;
             let script = format!(
-                "#!/bin/sh\nroot='{}'\nunrelated='{}'\nparent={}\n{PROBE}",
+                "#!/bin/sh\nroot='{}'\nunrelated='{}'\nparent={}\nid={SESSION}\n{PROBE}",
                 dir.display(),
                 unrelated.path().display(),
                 std::process::id()
@@ -1606,6 +1795,23 @@ printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"max_tokens"}}'
 
         async fn start(&self, setting: Option<&str>, hide_bwrap: bool) -> Result<Gateway> {
             let dir = self.root.path();
+            if !hide_bwrap {
+                // The private root has /bin/sh but no mkdir. Prepare only the
+                // empty log directory in the worker's scratch cwd, then exec
+                // the real bwrap with its original arguments and mounts.
+                let setup = dir.join("bwrap");
+                let script = format!(
+                    r#"#!/bin/sh
+set -eu
+if [ -d antigravity-cli/brain ]; then
+    mkdir -p antigravity-cli/brain/{SESSION}/.system_generated/logs
+fi
+exec "$(command -pv bwrap)" "$@"
+"#
+                );
+                fs::write(&setup, script)?;
+                fs::set_permissions(setup, fs::Permissions::from_mode(0o700))?;
+            }
             Gateway::start_with(
                 |_| unreachable!("the probe does not use Cloud Code"),
                 |cmd, _| {
@@ -1617,6 +1823,8 @@ printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"max_tokens"}}'
                         .current_dir(dir.join("checkout"));
                     if hide_bwrap {
                         cmd.env("PATH", dir.join("bin")).stderr(Stdio::piped());
+                    } else {
+                        cmd.env("PATH", dir);
                     }
                     if let Some(value) = setting {
                         if value.starts_with("--") {

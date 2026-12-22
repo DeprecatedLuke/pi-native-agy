@@ -1,5 +1,6 @@
 mod acp;
 mod agent;
+mod attempts;
 mod mcp;
 mod prompt;
 mod request;
