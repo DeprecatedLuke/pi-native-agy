@@ -77,7 +77,7 @@ pub struct Bridge {
     tools: watch::Sender<Inventory>,
     listed: watch::Receiver<Option<Inventory>>,
     agent_listed: watch::Receiver<Option<Inventory>>,
-    pub session_server: Value,
+    pub session_servers: Vec<Value>,
     pub routes: HashMap<String, Route>,
 }
 
@@ -115,27 +115,31 @@ impl Bridge {
         // session/new preloads the server before the first model request, even
         // when agy loads agent customizations in the background. 1.5 also
         // requires the same name in the agent's own allowlist.
-        let args = json!(["--mcp", socket]);
-        let session_server = json!({"name":SERVER_NAME,"command":program,"args":args,"env":[]});
-        let program = serde_json::to_string(&program)?;
-        agent.push_str(&format!(
-            "mcpServers:\n  - name: {SERVER_NAME}\n    command: {program}\n    args: {args}\n"
-        ));
+        let mut session_servers = Vec::new();
         let agents = dir.join(".agents/agents");
         fs::create_dir_all(&agents)?;
         // Even a disabled agent MCP feature completes the ACP preload, then
         // strips the tools. Only the agent can start this empty inventory.
         let probe = UnixListener::bind(agents.join("check.sock"))?;
         if !definitions.is_empty() {
+            let args = json!(["--mcp", socket]);
+            session_servers
+                .push(json!({"name":SERVER_NAME,"command":program,"args":args,"env":[]}));
+            let program = serde_json::to_string(&program)?;
+            agent.push_str(&format!(
+                "mcpServers:\n  - name: {SERVER_NAME}\n    command: {program}\n    args: {args}\n"
+            ));
             let path = socket.with_file_name(".agents").join("agents/check.sock");
             let check_args = json!(["--mcp", path]);
             agent.push_str(&format!(
                 "  - name: pi-check\n    command: {program}\n    args: {check_args}\n"
             ));
+            agent.push_str(&format!(
+                "---\nUse the client's {TOOL_PREFIX} tools for workspace actions. The workspace is managed by the client.\n"
+            ));
+        } else {
+            agent.push_str("---\nThe workspace is managed by the client.\n");
         }
-        agent.push_str(&format!(
-            "---\nUse the client's {TOOL_PREFIX} tools for workspace actions. The workspace is managed by the client.\n"
-        ));
         let (agent_ready, agent_listed) = watch::channel(None);
         fs::write(agents.join("pi-native-agy.md"), agent)?;
         let (tx, calls) = mpsc::channel(16);
@@ -164,7 +168,7 @@ impl Bridge {
             tools,
             listed,
             agent_listed,
-            session_server,
+            session_servers,
             routes,
         })
     }
@@ -184,6 +188,9 @@ impl Bridge {
 
     pub async fn ready(&mut self) -> Result<()> {
         let current = self.tools.borrow().clone();
+        if current.is_empty() {
+            return Ok(());
+        }
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
             self.listed

@@ -197,10 +197,11 @@ impl Worker {
         } else {
             self.dir.path()
         };
-        let mut params = json!({"cwd":cwd,"mcpServers":[]});
-        if let Some(bridge) = &self.bridge {
-            params["mcpServers"] = json!([bridge.session_server]);
-        }
+        let servers = self
+            .bridge
+            .as_ref()
+            .map_or(&[][..], |b| b.session_servers.as_slice());
+        let mut params = json!({"cwd":cwd,"mcpServers":servers});
         if !self.instructions.is_empty() {
             ensure!(
                 init["agentCapabilities"]["_meta"]["antigravity"]["systemPrompt"]["append"] == true,
