@@ -38,6 +38,9 @@ function start() {
       NO_PROXY: process.env.NO_PROXY,
       PI_NATIVE_AGY_BIN: process.env.PI_NATIVE_AGY_BIN,
       PI_NATIVE_AGY_DIAG_DIR: process.env.PI_NATIVE_AGY_DIAG_DIR,
+      PI_NATIVE_AGY_STATE_DIR: process.env.PI_NATIVE_AGY_STATE_DIR,
+      PI_NATIVE_AGY_STATE_TTL_SECS: process.env.PI_NATIVE_AGY_STATE_TTL_SECS,
+      PI_NATIVE_AGY_STATE_MAX_BYTES: process.env.PI_NATIVE_AGY_STATE_MAX_BYTES,
     },
   });
   const handshake = (async () => {

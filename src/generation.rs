@@ -52,32 +52,75 @@ struct Wave {
 
 fn read_since(source: &Source, next: u32) -> Result<Vec<Wave>> {
     source.read(|db| {
-        let mut stmt = db.prepare("SELECT idx, data FROM gen_metadata WHERE idx >= ? ORDER BY idx LIMIT 256")?;
+        let mut stmt =
+            db.prepare("SELECT idx, data FROM gen_metadata WHERE idx >= ? ORDER BY idx LIMIT 256")?;
         let mut rows = stmt.query([next])?;
         let mut waves = Vec::new();
         while let Some(row) = rows.next()? {
             let index = row.get(0)?;
             let blob = row.get_ref(1)?.as_blob()?;
-            let mut item = Record::decode(blob)?.generation.context("Missing generation")?;
+            let mut item = Record::decode(blob)?
+                .generation
+                .context("Missing generation")?;
             let c = item.counters.context("Missing token counters")?;
-            let request = item.labels.remove("request_id").context("Missing request ID")?;
-            ensure!(item.labels.get("cascade_id") == Some(&source.session.to_string())
-                && !request.is_empty() && request.len() <= 128
-                && request.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)), "Invalid generation identity");
-            let tokens = Tokens {input:c.input,output:c.output,cache_read:c.cached,cache_write:c.written,reasoning_tokens:c.thoughts};
-            ensure!(tokens.reasoning_tokens <= tokens.output && tokens.total() <= 100_000_000, "Unknown agy usage schema");
-            let session = c.metadata.get("sessionID").filter(|s| s.parse::<i64>().is_ok()).cloned();
-            waves.push(Wave { index, request, session, tokens });
+            let request = item
+                .labels
+                .remove("request_id")
+                .context("Missing request ID")?;
+            ensure!(
+                item.labels.get("cascade_id") == Some(&source.session.to_string())
+                    && !request.is_empty()
+                    && request.len() <= 128
+                    && request
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)),
+                "Invalid generation identity"
+            );
+            let tokens = Tokens {
+                input: c.input,
+                output: c.output,
+                cache_read: c.cached,
+                cache_write: c.written,
+                reasoning_tokens: c.thoughts,
+            };
+            ensure!(
+                tokens.reasoning_tokens <= tokens.output && tokens.total() <= 100_000_000,
+                "Unknown agy usage schema"
+            );
+            let session = c
+                .metadata
+                .get("sessionID")
+                .filter(|s| s.parse::<i64>().is_ok())
+                .cloned();
+            waves.push(Wave {
+                index,
+                request,
+                session,
+                tokens,
+            });
         }
         Ok(waves)
     })
 }
 
-fn export(dir: &Path, source: &Source, waves: &[Wave], rejected: bool, boundary: &str) -> Result<()> {
+fn export(
+    dir: &Path,
+    source: &Source,
+    waves: &[Wave],
+    rejected: bool,
+    boundary: &str,
+) -> Result<()> {
     let file = dir.join(format!("{}.jsonl", source.session));
-    let mut out = OpenOptions::new().create(true).append(true).mode(0o600)
-        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32).open(file)?;
-    ensure!(out.metadata()?.is_file(), "Expected regular diagnostic file");
+    let mut out = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+        .open(file)?;
+    ensure!(
+        out.metadata()?.is_file(),
+        "Expected regular diagnostic file"
+    );
     for w in waves {
         let mut usage = serde_json::to_value(w.tokens)?;
         usage["totalTokens"] = json!(w.tokens.total());
@@ -104,7 +147,10 @@ pub struct Meter {
 
 impl Meter {
     pub fn new(diagnostics: Option<PathBuf>) -> Self {
-        Self { diagnostics, ..Self::default() }
+        Self {
+            diagnostics,
+            ..Self::default()
+        }
     }
     pub async fn begin(&mut self, source: Option<Source>, fresh: bool) {
         self.source = source.clone();
@@ -115,14 +161,27 @@ impl Meter {
             Some(0)
         } else {
             tokio::task::spawn_blocking(move || {
-                source?.read(|db| Ok(db.query_row("SELECT coalesce(max(idx)+1,0) FROM gen_metadata", [], |r| r.get(0))?)).ok()
-            }).await.ok().flatten()
+                source?
+                    .read(|db| {
+                        Ok(db.query_row(
+                            "SELECT coalesce(max(idx)+1,0) FROM gen_metadata",
+                            [],
+                            |r| r.get(0),
+                        )?)
+                    })
+                    .ok()
+            })
+            .await
+            .ok()
+            .flatten()
         };
         self.started = true;
     }
 
     pub async fn collect(&mut self, boundary: &'static str) -> Tokens {
-        let (Some(source), Some(next)) = (self.source.clone(), self.next) else { return Tokens::default() };
+        let (Some(source), Some(next)) = (self.source.clone(), self.next) else {
+            return Tokens::default();
+        };
         let waves = tokio::task::spawn_blocking(move || {
             // The last transaction can land just after the tool announcement.
             let mut result = read_since(&source, next);
@@ -131,15 +190,22 @@ impl Meter {
                 result = read_since(&source, next);
             }
             result
-        }).await;
-        let Ok(Ok(mut waves)) = waves else { return Tokens::default() };
+        })
+        .await;
+        let Ok(Ok(mut waves)) = waves else {
+            return Tokens::default();
+        };
         if let Some(last) = waves.last() {
             self.next = last.index.checked_add(1);
         }
         waves.retain(|w| self.seen.insert(w.request.clone()));
         let mut tokens = Tokens::default();
-        for wave in &waves { tokens.charge(wave.tokens); }
-        if let (Some(dir), Some(source)) = (&self.diagnostics, &self.source) && !waves.is_empty() {
+        for wave in &waves {
+            tokens.charge(wave.tokens);
+        }
+        if let (Some(dir), Some(source)) = (&self.diagnostics, &self.source)
+            && !waves.is_empty()
+        {
             let _ = export(dir, source, &waves, self.rejected, boundary);
         }
         self.rejected = false;
@@ -152,15 +218,20 @@ impl Meter {
     }
 
     pub async fn finish(&mut self) {
-        if self.diagnostics.is_some() { self.collect("end").await; }
+        if self.diagnostics.is_some() {
+            self.collect("end").await;
+        }
         self.source = None;
     }
 
     pub fn abort(&self) {
         if let (Some(dir), Some(source), Some(next)) = (&self.diagnostics, &self.source, self.next)
-            && let Ok(mut waves) = read_since(source, next) {
+            && let Ok(mut waves) = read_since(source, next)
+        {
             waves.retain(|w| !self.seen.contains(&w.request));
-            if !waves.is_empty() { let _ = export(dir, source, &waves, self.rejected, "aborted"); }
+            if !waves.is_empty() {
+                let _ = export(dir, source, &waves, self.rejected, "aborted");
+            }
         }
     }
 }

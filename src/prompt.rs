@@ -174,21 +174,33 @@ fn image(part: &Value) -> Result<Value> {
 // Some accounts spill at 10 KiB, and agy's private output.txt cannot be
 // opened by omp. Keep the full text on the host, not in the sandbox mount.
 fn excerpt(dir: &Path, text: &str) -> Option<String> {
-    let mut file = tempfile::Builder::new().prefix("result-").suffix(".log").tempfile_in(dir).ok()?;
+    let mut file = tempfile::Builder::new()
+        .prefix("result-")
+        .suffix(".log")
+        .tempfile_in(dir)
+        .ok()?;
     file.write_all(text.as_bytes()).ok()?;
     let path = file.path().to_str()?;
     let pointer = text.match_indices("local://").find_map(|(i, _)| {
-        let digits = text[i + 8..].bytes().take(20).take_while(u8::is_ascii_digit).count();
+        let digits = text[i + 8..]
+            .bytes()
+            .take(20)
+            .take_while(u8::is_ascii_digit)
+            .count();
         let suffix = &text[i + 8 + digits..];
         (digits != 0 && suffix.starts_with(".log")).then(|| &text[i..i + 12 + digits])
     });
     let available = INLINE_BYTES.checked_sub(path.len() + 96 + pointer.map_or(0, str::len))?;
     let head = text.floor_char_boundary(available * 2 / 3);
     let tail = text.ceil_char_boundary(text.len() - (available - head));
-    let extra = pointer.filter(|s| !text[..head].contains(s) && !text[tail..].contains(s)).unwrap_or("");
+    let extra = pointer
+        .filter(|s| !text[..head].contains(s) && !text[tail..].contains(s))
+        .unwrap_or("");
     let out = format!(
         "{}\n[... omitted {} bytes; full output: {path} ...]\n{extra}\n{}",
-        &text[..head], tail - head, &text[tail..]
+        &text[..head],
+        tail - head,
+        &text[tail..]
     );
     file.keep().ok()?;
     Some(out)
@@ -207,7 +219,9 @@ pub fn mcp_reply(reply: &Value, dir: &Path) -> Result<Option<Value>> {
     let text = if text.len() > VERBATIM_BYTES {
         return Ok(None);
     } else if text.len() > INLINE_BYTES {
-        let Some(short) = excerpt(dir, text) else { return Ok(None) };
+        let Some(short) = excerpt(dir, text) else {
+            return Ok(None);
+        };
         preview = short;
         &preview
     } else {
@@ -224,10 +238,16 @@ pub fn mcp_reply(reply: &Value, dir: &Path) -> Result<Option<Value>> {
 
 fn replay_call(call: &Value, reply: Option<&Value>) -> String {
     let applied = reply.is_some_and(|r| {
-        r["id"] == call["id"] && r["name"] == call["name"]
-            && r["response"]["output"].is_string() && r["response"].get("error").is_none()
+        r["id"] == call["id"]
+            && r["name"] == call["name"]
+            && r["response"]["output"].is_string()
+            && r["response"].get("error").is_none()
     });
-    if !applied || !matches!(call["name"].as_str(), Some("write" | "edit" | "write_file" | "edit_file"))
+    if !applied
+        || !matches!(
+            call["name"].as_str(),
+            Some("write" | "edit" | "write_file" | "edit_file")
+        )
         || call["args"].to_string().len() <= 4096
     {
         return call.to_string();
@@ -239,7 +259,10 @@ fn replay_call(call: &Value, reply: Option<&Value>) -> String {
             }
             Value::Object(fields) => {
                 for (key, v) in fields {
-                    if !matches!(key.as_str(), "path" | "file_path" | "TargetFile" | "AbsolutePath") {
+                    if !matches!(
+                        key.as_str(),
+                        "path" | "file_path" | "TargetFile" | "AbsolutePath"
+                    ) {
                         omit(v);
                     }
                 }
@@ -301,7 +324,10 @@ impl Builder {
                 self.append(t);
             }
         } else if let Some(f) = part.get("functionCall") {
-            self.append(&format!("\n[Previous tool call: {}]\n", replay_call(f, reply)));
+            self.append(&format!(
+                "\n[Previous tool call: {}]\n",
+                replay_call(f, reply)
+            ));
         } else if let Some(f) = part.get("functionResponse") {
             let result = &f["response"];
             let label = if result.get("error").is_some() {
@@ -351,8 +377,12 @@ pub fn prompts(entries: &[Value], hint: &str) -> Result<Vec<Vec<Value>>> {
         }
         // request::build places each batch's paired results in call order
         // immediately after the model entry. IDs may recur in later batches.
-        let mut replies = entries.get(i + 1).and_then(|e| e["parts"].as_array())
-            .into_iter().flatten().filter_map(|p| p.get("functionResponse"));
+        let mut replies = entries
+            .get(i + 1)
+            .and_then(|e| e["parts"].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p.get("functionResponse"));
         for (j, part) in entry["parts"]
             .as_array()
             .context("Missing input parts")?
@@ -362,7 +392,11 @@ pub fn prompts(entries: &[Value], hint: &str) -> Result<Vec<Vec<Value>>> {
             if j > 0 {
                 b.append("\n");
             }
-            let reply = if part.get("functionCall").is_some() { replies.next() } else { None };
+            let reply = if part.get("functionCall").is_some() {
+                replies.next()
+            } else {
+                None
+            };
             b.part(part, reply)?;
         }
     }

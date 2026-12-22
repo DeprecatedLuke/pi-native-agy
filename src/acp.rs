@@ -28,6 +28,7 @@ pub struct Worker {
     pub bridge: Option<Bridge>,
     pub state: agent::State,
     pub meter: crate::generation::Meter,
+    pub lease: Option<Arc<crate::checkpoint::Lease>>,
     instructions: String,
     pub dir: TempDir,
     pub sandboxed: bool,
@@ -44,10 +45,22 @@ impl Drop for Worker {
 
 impl Worker {
     pub fn launch(pool: &Pool, tools: Option<&[Tool]>, instructions: String) -> Result<Self> {
-        let dir = tempfile::Builder::new()
+        Self::spawn(pool, tools, instructions, Self::scratch()?)
+    }
+
+    pub fn scratch() -> Result<TempDir> {
+        Ok(tempfile::Builder::new()
             .prefix("pi-native-agy-")
             .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir()?;
+            .tempdir()?)
+    }
+
+    pub fn spawn(
+        pool: &Pool,
+        tools: Option<&[Tool]>,
+        instructions: String,
+        dir: TempDir,
+    ) -> Result<Self> {
         let sandboxed = pool.launcher.sandboxed();
         let bridge = tools
             .map(|t| Bridge::install(dir.path(), t, sandboxed))
@@ -58,7 +71,7 @@ impl Worker {
         #[cfg(all(debug_assertions, feature = "fixtures"))]
         let profile = if fixture.is_some() {
             let file = dir.path().join("antigravity-cli/antigravity-oauth-token");
-            fs::create_dir(file.parent().unwrap())?;
+            fs::create_dir_all(file.parent().unwrap())?;
             let expiry = (time::OffsetDateTime::now_utc() + time::Duration::hours(1))
                 .format(&time::format_description::well_known::Rfc3339)?;
             let sink = fs::OpenOptions::new()
@@ -132,6 +145,7 @@ impl Worker {
             instructions,
             state: agent::State::default(),
             meter: crate::generation::Meter::new(pool.diag_dir.clone()),
+            lease: None,
             session: String::new(),
             serial: 0,
         })
@@ -217,14 +231,25 @@ impl Worker {
             );
             params["_meta"] = json!({"antigravity":{"systemPrompt":{"append":std::mem::take(&mut self.instructions)}}});
         }
-        let session = self.rpc("session/new", params).await?;
+        let session = if self.session.is_empty() {
+            let created = self.rpc("session/new", params).await?;
+            self.session = created["sessionId"]
+                .as_str()
+                .context("Missing ACP sessionId")?
+                .to_owned();
+            created
+        } else {
+            params["sessionId"] = json!(self.session);
+            let loaded = self.rpc("session/load", params).await?;
+            ensure!(
+                loaded["sessionId"].is_null() || loaded["sessionId"] == self.session,
+                "agy loaded a different conversation"
+            );
+            loaded
+        };
         if let Some(bridge) = &mut self.bridge {
             bridge.ready().await?;
         }
-        self.session = session["sessionId"]
-            .as_str()
-            .context("Missing ACP sessionId")?
-            .to_owned();
         option(&session, "model").context("agy supplied no model list")?;
         Ok(session)
     }
@@ -403,6 +428,7 @@ pub struct Pool {
     acp_fixture_port: Option<u16>,
     launcher: sandbox::Launcher,
     diag_dir: Option<PathBuf>,
+    pub store: Option<crate::checkpoint::Store>,
     pub slots: Semaphore,
     idle: Arc<Mutex<VecDeque<Idle>>>,
 }
@@ -412,6 +438,7 @@ impl Pool {
         binary: PathBuf,
         sandboxed: bool,
         diag_dir: Option<PathBuf>,
+        state: crate::checkpoint::Options,
         #[cfg(all(debug_assertions, feature = "fixtures"))] wire_port: Option<u16>,
         #[cfg(all(debug_assertions, feature = "fixtures"))] acp_fixture_port: Option<u16>,
     ) -> Result<Self> {
@@ -419,6 +446,11 @@ impl Pool {
         if let Some(path) = &diag_dir {
             crate::conversation::private_dir(path)?;
         }
+        #[cfg(all(debug_assertions, feature = "fixtures"))]
+        let fixture = acp_fixture_port.is_some() || wire_port.is_some();
+        #[cfg(not(all(debug_assertions, feature = "fixtures")))]
+        let fixture = false;
+        let store = crate::checkpoint::Store::new(state, sandboxed, fixture)?;
         let idle = Arc::new(Mutex::new(VecDeque::<Idle>::new()));
         let weak = Arc::downgrade(&idle);
         tokio::spawn(async move {
@@ -435,6 +467,7 @@ impl Pool {
             acp_fixture_port,
             launcher,
             diag_dir,
+            store,
             slots: Semaphore::new(CAPACITY),
             idle,
         })

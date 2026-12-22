@@ -1,6 +1,7 @@
 mod acp;
 mod agent;
 mod attempts;
+mod checkpoint;
 mod conversation;
 mod generation;
 mod mcp;
@@ -55,6 +56,8 @@ struct Args {
     /// Write per-generation counters and request IDs, without prompts or credentials.
     #[arg(long, env = "PI_NATIVE_AGY_DIAG_DIR")]
     diag_dir: Option<PathBuf>,
+    #[command(flatten)]
+    state: checkpoint::Options,
     /// Isolate agy with Linux bubblewrap. Never fall back to an unrestricted process.
     #[arg(
         long, visible_alias = "bwrap", env = "PI_NATIVE_AGY_SANDBOX",
@@ -218,6 +221,7 @@ async fn main() -> Result<()> {
             args.agy,
             args.sandbox,
             args.diag_dir,
+            args.state,
             #[cfg(all(debug_assertions, feature = "fixtures"))]
             args.fixture_port,
             #[cfg(all(debug_assertions, feature = "fixtures"))]

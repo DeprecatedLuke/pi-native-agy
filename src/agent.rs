@@ -317,7 +317,9 @@ impl Worker {
 
     async fn begin_prompt(&mut self, blocks: Vec<Value>) -> Result<()> {
         let source = crate::conversation::Source::of(self);
-        self.meter.begin(source, self.state.confirmed_step.is_none()).await;
+        self.meter
+            .begin(source, self.state.confirmed_step.is_none())
+            .await;
         self.serial += 1;
         self.state.announced.clear();
         self.state.answered.clear();
@@ -373,7 +375,10 @@ impl Worker {
                     "agy did not settle the parked prompt: {}",
                     msg["result"]["stopReason"]
                 );
-                turn.usage.add(self.meter.remaining(&msg["result"]["usage"]), self.state.occupied);
+                turn.usage.add(
+                    self.meter.remaining(&msg["result"]["usage"]),
+                    self.state.occupied,
+                );
                 turn.message["usage"] = turn.usage.snapshot(turn.price);
                 return Ok(());
             }
@@ -583,7 +588,8 @@ impl Worker {
                     return Err(failure(message));
                 }
                 let r = &msg["result"];
-                turn.usage.add(self.meter.remaining(&r["usage"]), self.state.occupied);
+                turn.usage
+                    .add(self.meter.remaining(&r["usage"]), self.state.occupied);
                 turn.message["usage"] = turn.usage.snapshot(turn.price);
                 if r["stopReason"] == "end_turn" {
                     output.check_terminal()?;
@@ -731,22 +737,59 @@ pub async fn run(
             automatic = Some(identity(&full)?);
         }
     }
-    let mut worker = match pool.take(key, |w| {
-        w.state
-            .accepts(&history, entries, input.markup_defused, &input.results)
-    }) {
-        Some(worker) => worker,
-        None => {
+    let accepts =
+        |state: &State| state.accepts(&history, entries, input.markup_defused, &input.results);
+    let store = pool
+        .store
+        .as_ref()
+        .filter(|_| !session.is_empty() && !session.contains(":side:"));
+    let mut worker = if let Some(w) = pool.take(key, |w| accepts(&w.state)) {
+        w
+    } else {
+        let lease = match store {
+            Some(store) => store.acquire(key).await,
+            None => None,
+        };
+        let mut loaded = None;
+        if let Some(lease) = &lease
+            && let Some((dir, tip)) = lease.load().await
+        {
+            let state = State {
+                prefix: tip.prefix,
+                results: tip.results,
+                confirmed_step: Some(tip.confirmed_step),
+                ..State::default()
+            };
+            if accepts(&state) {
+                let mut w = Worker::spawn(pool, Some(&tools), instructions.clone(), dir)?;
+                w.session = tip.session;
+                w.state = state;
+                // Never retry a generation, only a failed load before prompting.
+                if let Ok(Ok(())) =
+                    timeout(Duration::from_secs(60), w.configure(model, &input.effort)).await
+                {
+                    loaded = Some(w);
+                }
+            }
+        }
+        let mut worker = if let Some(w) = loaded {
+            w
+        } else {
             let mut w = Worker::launch(pool, Some(&tools), instructions)?;
             timeout(Duration::from_secs(60), w.configure(model, &input.effort))
                 .await
                 .context(StatusCode::GATEWAY_TIMEOUT)??;
             w
-        }
+        };
+        worker.lease = lease;
+        worker
     };
     if worker.state.can_expand(key) {
         let bridge = worker.bridge.as_mut().context("Missing MCP bridge")?;
         bridge.expand(&tools).await?;
+        if let Some(store) = store {
+            worker.lease = store.acquire(key).await;
+        }
     }
     worker.state.automatic = automatic;
     let tail = &entries[worker.state.prefix.len()..];
@@ -795,6 +838,26 @@ pub async fn run(
         && let Some(id) = prompt::assistant(&turn.message)?
     {
         worker.state.prefix.push(id);
+        if turn.message["stopReason"] == "stop"
+            && !worker.state.parked()
+            && let (Some(lease), Some(confirmed_step), Some(source)) = (
+                &worker.lease,
+                worker.state.confirmed_step,
+                crate::conversation::Source::of(&worker),
+            )
+        {
+            lease
+                .save(
+                    source,
+                    crate::checkpoint::Tip {
+                        session: worker.session.clone(),
+                        prefix: worker.state.prefix.clone(),
+                        results: worker.state.results.clone(),
+                        confirmed_step,
+                    },
+                )
+                .await;
+        }
         pool.put(key, worker, !session.is_empty());
     }
     Ok(())

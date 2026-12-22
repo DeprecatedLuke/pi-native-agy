@@ -110,7 +110,13 @@ impl Bridge {
             let program = std::path::PathBuf::from(format!("/proc/{}/exe", std::process::id()));
             #[cfg(not(target_os = "linux"))]
             let program = std::env::current_exe()?;
-            (program, path)
+            // agy persists the agent's MCP commands across session/load. Both
+            // the gateway PID and scratch directory change on restart. Resolve
+            // them from the new worker's private cwd, not the retired worker.
+            if !definitions.is_empty() {
+                std::os::unix::fs::symlink(program, dir.join("bridge"))?;
+            }
+            ("./bridge".into(), "client.sock".into())
         };
         // session/new preloads the server before the first model request, even
         // when agy loads agent customizations in the background. 1.5 also

@@ -59,8 +59,10 @@ pub struct Tokens {
 
 impl Tokens {
     pub fn total(self) -> u64 {
-        self.input.saturating_add(self.output)
-            .saturating_add(self.cache_read).saturating_add(self.cache_write)
+        self.input
+            .saturating_add(self.output)
+            .saturating_add(self.cache_read)
+            .saturating_add(self.cache_write)
     }
 
     pub fn charge(&mut self, other: Self) {

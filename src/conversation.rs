@@ -11,9 +11,17 @@ use std::{
 use uuid::Uuid;
 
 pub fn private_dir(path: &Path) -> Result<()> {
-    ensure!(path.is_absolute(), "Expected an absolute directory path: {}", path.display());
+    ensure!(
+        path.is_absolute(),
+        "Expected an absolute directory path: {}",
+        path.display()
+    );
     DirBuilder::new().recursive(true).mode(0o700).create(path)?;
-    ensure!(path.symlink_metadata()?.is_dir(), "Not a directory: {}", path.display());
+    ensure!(
+        path.symlink_metadata()?.is_dir(),
+        "Not a directory: {}",
+        path.display()
+    );
     Ok(())
 }
 
@@ -67,11 +75,21 @@ impl Source {
         } else {
             self.root.join(relative)
         };
-        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+        let db = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
         db.busy_timeout(Duration::from_millis(50))?;
         db.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
-        let id: String = db.query_row("SELECT cascade_id FROM trajectory_meta LIMIT 1", [], |row| row.get(0))?;
-        ensure!(id == self.session.to_string(), "Mismatched agy conversation");
+        let id: String = db.query_row(
+            "SELECT cascade_id FROM trajectory_meta LIMIT 1",
+            [],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            id == self.session.to_string(),
+            "Mismatched agy conversation"
+        );
         operation(&db)
     }
 }
