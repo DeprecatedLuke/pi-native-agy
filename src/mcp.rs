@@ -63,7 +63,7 @@ impl Drop for Bridge {
 }
 
 impl Bridge {
-    pub fn install(dir: &Path, definitions: &[Value]) -> Result<Self> {
+    pub fn install(dir: &Path, definitions: &[Value], sandboxed: bool) -> Result<Self> {
         let path = dir.join("client.sock");
         let listener = UnixListener::bind(&path).context("Cannot open private MCP socket")?;
         let names = definitions
@@ -77,14 +77,22 @@ impl Bridge {
         let mut agent = String::from(
             "---\nname: pi-native-agy\ndescription: Workspace agent for the pi-native client\nmainAgent: true\nsubagent: false\ntools: []\nexcludeDefaultComponents: true\ninheritCustomizations: false\n",
         );
-        // Linux appends " (deleted)" to current_exe() after a rebuild.
-        // Address the running image so even a parked worker uses its own ABI.
-        #[cfg(target_os = "linux")]
-        let program = format!("/proc/{}/exe", std::process::id());
-        #[cfg(not(target_os = "linux"))]
-        let program = std::env::current_exe()?;
+        // A private PID namespace cannot resolve the host's /proc/<pid>/exe.
+        // Both paths refer to the running gateway image, even after a rebuild.
+        let (program, socket) = if sandboxed {
+            (
+                Path::new(crate::sandbox::BRIDGE).to_owned(),
+                Path::new(crate::sandbox::CWD).join("client.sock"),
+            )
+        } else {
+            #[cfg(target_os = "linux")]
+            let program = std::path::PathBuf::from(format!("/proc/{}/exe", std::process::id()));
+            #[cfg(not(target_os = "linux"))]
+            let program = std::env::current_exe()?;
+            (program, path)
+        };
         let program = serde_json::to_string(&program)?;
-        let args = serde_json::to_string(&json!(["--mcp", path]))?;
+        let args = serde_json::to_string(&json!(["--mcp", socket]))?;
         agent.push_str(&format!(
             "mcpServers:\n  - name: omp\n    command: {program}\n    args: {args}\n"
         ));

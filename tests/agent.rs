@@ -117,6 +117,19 @@ struct Gateway {
 
 impl Gateway {
     async fn start(reply: fn(usize) -> Response) -> Result<Self> {
+        Self::start_with(reply, |cmd, port| {
+            cmd.args(["--acp-fixture-port", &port.to_string()]);
+            if let Some(value) = std::env::var_os("PI_NATIVE_AGY_SANDBOX") {
+                cmd.env("PI_NATIVE_AGY_SANDBOX", value);
+            }
+        })
+        .await
+    }
+
+    async fn start_with(
+        reply: fn(usize) -> Response,
+        configure: impl FnOnce(&mut Command, u16),
+    ) -> Result<Self> {
         let cloud = Arc::new(Mutex::new(Cloud {
             requests: Vec::new(),
             reply,
@@ -130,8 +143,8 @@ impl Gateway {
 
         let home = tempfile::tempdir()?;
         let token = Uuid::new_v4().to_string();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_pi-native-agy"))
-            .env_clear()
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pi-native-agy"));
+        cmd.env_clear()
             .env(
                 "PATH",
                 std::env::var_os("PATH").context("agy requires PATH")?,
@@ -140,15 +153,22 @@ impl Gateway {
             .env("TMPDIR", home.path())
             .env("PI_NATIVE_AGY_TOKEN", &token)
             .current_dir(home.path())
-            .args(["--port", "0", "--acp-fixture-port", &port.to_string()])
+            .args(["--port", "0"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
+            .kill_on_drop(true);
+        configure(&mut cmd, port);
+        let mut child = cmd.spawn()?;
         let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-        let line = timeout(Duration::from_secs(10), lines.next_line())
-            .await??
-            .context("gateway exited before binding")?;
+        let Some(line) = timeout(Duration::from_secs(10), lines.next_line()).await?? else {
+            let output = timeout(Duration::from_secs(10), child.wait_with_output()).await??;
+            assert!(!output.status.success(), "gateway exited before binding");
+            anyhow::bail!(
+                "gateway exited before binding ({}): {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
         let port: u16 = line
             .strip_prefix("pi-native-agy listening on http://127.0.0.1:")
             .context("expected a loopback listener")?
@@ -161,7 +181,7 @@ impl Gateway {
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(75))
                 .build()?,
-            url: format!("http://127.0.0.1:{port}/v1/pi/stream"),
+            url: format!("http://127.0.0.1:{port}/v1/pi"),
             token,
             cloud,
         })
@@ -171,7 +191,7 @@ impl Gateway {
         options["sessionId"] = json!("agent");
         options["reasoning"] = json!("high");
         self.client
-            .post(&self.url)
+            .post(format!("{}/stream", self.url))
             .bearer_auth(&self.token)
             .json(&json!({"modelId":"gemini-4-neon","context":context,"options":options}))
     }
@@ -731,4 +751,214 @@ async fn oversized_lookup_result_continues_in_full_on_the_same_cascade() -> Resu
     let text = large_input();
     let context = with_lookup_result(&g, &text).await?;
     check_chunks(g, context, &text).await
+}
+
+#[cfg(target_os = "linux")]
+mod sandbox {
+    use super::*;
+    use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
+    use tempfile::NamedTempFile;
+
+    const LOGIN: &str = "{\"fixture\":true}\n";
+
+    // This runs without --acp-fixture-port: that mode already replaces HOME and
+    // clears the environment, which could hide a missing sandbox.
+    const PROBE: &str = r#"
+set -eu
+if [ -f "$root/calls" ]; then printf 'called\n' >> "$root/calls"; fi
+visible=''
+[ ! -e "$root/home/private" ] && [ ! -e "$HOME/private" ] || visible="$visible home"
+[ ! -e "$root/home/.gemini/antigravity-cli/sibling" ] &&
+    [ ! -e "$HOME/.gemini/antigravity-cli/sibling" ] || visible="$visible profile"
+[ ! -e "$root/checkout/project" ] && [ ! -e ./project ] || visible="$visible checkout"
+[ ! -e "$root/bin/sibling" ] && [ ! -e "${0%/*}/sibling" ] || visible="$visible bin"
+[ ! -e "$unrelated" ] || visible="$visible tmp"
+[ ! -e "$root/scratch/sibling" ] && [ ! -e "${TMPDIR:-/tmp}/sibling" ] || visible="$visible scratch"
+[ ! -e "/proc/$parent/status" ] || visible="$visible pid"
+[ -z "${PROBE_SECRET+x}" ] || visible="$visible secret"
+[ -z "${PI_NATIVE_AGY_TOKEN+x}" ] || visible="$visible bearer"
+IFS= read -r init
+if [ -n "$visible" ]; then
+    printf '{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"visible:%s"}}\n' "$visible"
+    exit 0
+fi
+[ -r /proc/self/status ] || exit 1
+token="$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
+IFS= read -r login < "$token"
+[ "$login" = '{"fixture":true}' ] || exit 1
+printf '%s\n' '{"fixture":"refreshed"}' > "$token"
+# Both workers must be able to create the same files without seeing each other's copies.
+set -C
+: > "$HOME/${root##*/}.home"
+: > "${TMPDIR:-/tmp}/${root##*/}.scratch"
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"_meta":{"antigravity":{"systemPrompt":{"append":true}}}}}}'
+IFS= read -r session
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"probe","configOptions":[{"id":"model","currentValue":"gemini-4-neon-high","options":[{"value":"gemini-4-neon-high"}]}]}}'
+IFS= read -r prompt || exit 0
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"probe","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Private worker"}}}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"max_tokens"}}'
+"#;
+
+    struct Probe {
+        root: TempDir,
+        login: PathBuf,
+        _unrelated: NamedTempFile,
+    }
+
+    impl Probe {
+        fn new() -> Result<Self> {
+            let root = tempfile::tempdir_in("/tmp")?;
+            let unrelated = NamedTempFile::new_in("/tmp")?;
+            let dir = root.path();
+            let profile = dir.join("home/.gemini/antigravity-cli");
+            fs::create_dir_all(&profile)?;
+            let login = profile.join("antigravity-oauth-token");
+            fs::write(&login, LOGIN)?;
+            fs::write(profile.join("sibling"), "other profile data")?;
+            fs::write(dir.join("home/private"), "private")?;
+            fs::create_dir(dir.join("checkout"))?;
+            fs::write(dir.join("checkout/project"), "project")?;
+            fs::create_dir(dir.join("bin"))?;
+            fs::write(dir.join("bin/sibling"), "not the CLI")?;
+            fs::create_dir(dir.join("scratch"))?;
+            fs::write(dir.join("scratch/sibling"), "caller temporary data")?;
+            fs::write(dir.join("calls"), "")?;
+            let script = format!(
+                "#!/bin/sh\nroot='{}'\nunrelated='{}'\nparent={}\n{PROBE}",
+                dir.display(),
+                unrelated.path().display(),
+                std::process::id()
+            );
+            let agy = dir.join("bin/agy");
+            fs::write(&agy, script)?;
+            fs::set_permissions(agy, fs::Permissions::from_mode(0o700))?;
+            Ok(Self {
+                root,
+                login,
+                _unrelated: unrelated,
+            })
+        }
+
+        fn invoked(&self) -> Result<bool> {
+            Ok(!fs::read(self.root.path().join("calls"))?.is_empty())
+        }
+
+        async fn start(&self, setting: Option<&str>, hide_bwrap: bool) -> Result<Gateway> {
+            let dir = self.root.path();
+            Gateway::start_with(
+                |_| unreachable!("the probe does not use Cloud Code"),
+                |cmd, _| {
+                    cmd.arg("--agy")
+                        .arg(dir.join("bin/agy"))
+                        .env("HOME", dir.join("home"))
+                        .env("TMPDIR", dir.join("scratch"))
+                        .env("PROBE_SECRET", "synthetic")
+                        .current_dir(dir.join("checkout"));
+                    if hide_bwrap {
+                        cmd.env("PATH", dir.join("bin")).stderr(Stdio::piped());
+                    }
+                    if let Some(value) = setting {
+                        if value.starts_with("--") {
+                            cmd.arg(value);
+                        } else {
+                            cmd.env("PI_NATIVE_AGY_SANDBOX", value);
+                        }
+                    }
+                },
+            )
+            .await
+        }
+    }
+
+    async fn models(g: &Gateway) -> Result<(StatusCode, Value)> {
+        let response = g
+            .client
+            .get(format!("{}/models", g.url))
+            .bearer_auth(&g.token)
+            .send()
+            .await?;
+        Ok((response.status(), response.json().await?))
+    }
+
+    #[tokio::test]
+    async fn disabled_or_unset_runs_directly_and_exposes_the_probe_markers() -> Result<()> {
+        for setting in [None, Some("0"), Some("false")] {
+            let probe = Probe::new()?;
+            let g = probe.start(setting, true).await?;
+            let (status, body) = models(&g).await?;
+            g.finish().await?;
+            assert!(status.is_server_error(), "{setting:?}: {body}");
+            assert!(
+                body["error"]["message"].as_str().is_some_and(|s| {
+                    s.contains("visible: home profile checkout bin tmp scratch pid secret")
+                }),
+                "{setting:?}: {body}"
+            );
+            assert!(probe.invoked()?, "{setting:?}: missed a direct launch");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn missing_bwrap_rejects_the_request_without_invoking_agy() -> Result<()> {
+        let probe = Probe::new()?;
+        for setting in ["--sandbox", "--bwrap", "1", "true"] {
+            let error = match probe.start(Some(setting), true).await {
+                Err(err) => format!("{err:#}"),
+                Ok(g) => {
+                    let (status, body) = models(&g).await?;
+                    g.finish().await?;
+                    assert!(status.is_server_error(), "{setting}: {body}");
+                    body["error"]["message"]
+                        .as_str()
+                        .context("missing sandbox error")?
+                        .to_owned()
+                }
+            };
+            assert!(!probe.invoked()?, "{setting}: ran agy without bwrap");
+            let message = error.to_ascii_lowercase();
+            assert!(
+                !message.contains("unexpected argument")
+                    && ["bwrap", "bubblewrap", "sandbox"]
+                        .into_iter()
+                        .any(|name| message.contains(name)),
+                "{setting}: {error}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires working bubblewrap"]
+    async fn sandbox_isolates_discovery_and_prompt_workers() -> Result<()> {
+        for setting in ["--sandbox", "1"] {
+            let probe = Probe::new()?;
+            let g = probe.start(Some(setting), false).await?;
+            let (status, body) = models(&g).await?;
+            assert_eq!(status, StatusCode::OK, "{setting}: {body}");
+            assert_eq!(
+                body["models"][0]["id"], "gemini-4-neon",
+                "{setting}: {body}"
+            );
+            assert_eq!(body["models"][0]["thinking"]["efforts"], json!(["high"]));
+            assert_eq!(
+                fs::read_to_string(&probe.login)?,
+                LOGIN,
+                "{setting}: discovery"
+            );
+
+            // The shell reports a length-limited answer. The real-CLI tests
+            // above exercise full MCP initialization and end_turn.
+            let context = json!({"messages":[{"role":"user","content":"Probe the worker."}]});
+            let answer = g.turn(&context, "length").await?;
+            assert_eq!(answer["content"][0]["text"], "Private worker");
+            g.finish().await?;
+            assert_eq!(
+                fs::read_to_string(&probe.login)?,
+                LOGIN,
+                "{setting}: prompt"
+            );
+        }
+        Ok(())
+    }
 }

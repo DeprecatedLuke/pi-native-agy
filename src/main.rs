@@ -3,6 +3,7 @@ mod agent;
 mod mcp;
 mod prompt;
 mod request;
+mod sandbox;
 mod stream;
 #[cfg(all(debug_assertions, feature = "fixtures"))]
 mod upstream;
@@ -47,6 +48,14 @@ struct Args {
     mcp: Option<PathBuf>,
     #[arg(long, env = "PI_NATIVE_AGY_BIN", default_value = "agy")]
     agy: PathBuf,
+    /// Isolate agy with Linux bubblewrap. Never fall back to an unrestricted process.
+    #[arg(
+        long, visible_alias = "bwrap", env = "PI_NATIVE_AGY_SANDBOX",
+        action = clap::ArgAction::Set, num_args = 0..=1, require_equals = true,
+        default_missing_value = "true", default_value_t = false,
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    sandbox: bool,
     /// Test the low-level SSE decoder against a loopback wire fixture.
     #[cfg(all(debug_assertions, feature = "fixtures"))]
     #[arg(long, conflicts_with_all=["child","acp_fixture_port"])]
@@ -200,6 +209,7 @@ async fn main() -> Result<()> {
     let state = Arc::new(App {
         pool: acp::Pool::new(
             args.agy,
+            args.sandbox,
             #[cfg(all(debug_assertions, feature = "fixtures"))]
             args.fixture_port,
             #[cfg(all(debug_assertions, feature = "fixtures"))]

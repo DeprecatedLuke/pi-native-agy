@@ -1,4 +1,4 @@
-use crate::{agent, mcp::Bridge};
+use crate::{agent, mcp::Bridge, sandbox};
 use anyhow::{Context, Result, bail, ensure};
 use axum::http::StatusCode;
 use serde_json::{Value, json};
@@ -16,7 +16,7 @@ use std::{
 use tempfile::TempDir;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
-    process::{Child, ChildStdin, ChildStdout, Command},
+    process::{Child, ChildStdin, ChildStdout},
     sync::Semaphore,
     time::timeout,
 };
@@ -29,6 +29,7 @@ pub struct Worker {
     pub state: agent::State,
     instructions: String,
     dir: TempDir,
+    pub sandboxed: bool,
     pub profile: Option<PathBuf>,
     pub session: String,
     pub serial: u32,
@@ -40,24 +41,15 @@ impl Worker {
             .prefix("pi-native-agy-")
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir()?;
-        let bridge = tools.map(|t| Bridge::install(dir.path(), t)).transpose()?;
-        let mut cmd = Command::new(&pool.binary);
-        cmd.arg("acp")
-            .arg("--include-default-customizations=false")
-            .env_remove("PI_NATIVE_AGY_TOKEN")
-            .env("AGY_CLI_DISABLE_AUTO_UPDATE", "1")
-            .current_dir(dir.path())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        if bridge.is_some() {
-            cmd.args(["--agent", "pi-native-agy"]);
-        }
-        // The release binary never reads, stages or forwards a CLI credential.
-        // Only loopback tests construct a synthetic profile.
+        let sandboxed = pool.launcher.sandboxed();
+        let bridge = tools
+            .map(|t| Bridge::install(dir.path(), t, sandboxed))
+            .transpose()?;
+        let profile = std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".gemini"));
         #[cfg(all(debug_assertions, feature = "fixtures"))]
-        if let Some(port) = pool.wire_port.or(pool.acp_fixture_port) {
+        let fixture = pool.wire_port.or(pool.acp_fixture_port);
+        #[cfg(all(debug_assertions, feature = "fixtures"))]
+        let profile = if fixture.is_some() {
             let file = dir.path().join("antigravity-cli/antigravity-oauth-token");
             fs::create_dir(file.parent().unwrap())?;
             let expiry = (time::OffsetDateTime::now_utc() + time::Duration::hours(1))
@@ -74,30 +66,52 @@ impl Worker {
                     "token": {"access_token": uuid::Uuid::new_v4().to_string(), "token_type": "Bearer", "expiry": expiry}
                 }),
             )?;
-            cmd.arg("--cloud_code_endpoint")
-                .arg(format!("http://127.0.0.1:{port}"))
-                .arg("--disable-telemetry")
-                .arg("--gemini-dir")
-                .arg(dir.path())
-                .env_clear()
-                .env("HOME", dir.path())
-                .env("HTTPS_PROXY", "http://127.0.0.1:1")
-                .env("HTTP_PROXY", "http://127.0.0.1:1")
-                .env("NO_PROXY", "127.0.0.1,localhost")
-                .env("SSH_TTY", "pi-native-agy")
-                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-                .env("AGY_CLI_DISABLE_AUTO_UPDATE", "1");
-        }
-        let profile = std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".gemini"));
-        #[cfg(all(debug_assertions, feature = "fixtures"))]
-        let profile = if pool.wire_port.is_some() || pool.acp_fixture_port.is_some() {
             Some(dir.path().to_owned())
         } else {
             profile
         };
-        let mut process = cmd
-            .spawn()
-            .context("Cannot start agy acp; install agy or set PI_NATIVE_AGY_BIN")?;
+        let mut cmd = pool
+            .launcher
+            .command(dir.path(), profile.as_deref(), bridge.is_some())?;
+        cmd.arg("acp")
+            .arg("--include-default-customizations=false")
+            .env_remove("PI_NATIVE_AGY_TOKEN")
+            .current_dir(dir.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        if bridge.is_some() {
+            cmd.args(["--agent", "pi-native-agy"]);
+        }
+        #[cfg(all(debug_assertions, feature = "fixtures"))]
+        if let Some(port) = fixture {
+            if !sandboxed {
+                cmd.arg("--gemini-dir")
+                    .arg(dir.path())
+                    .env_clear()
+                    .env("HOME", dir.path())
+                    .env("PATH", std::env::var_os("PATH").unwrap_or_default());
+            }
+            cmd.arg("--cloud_code_endpoint")
+                .arg(format!("http://127.0.0.1:{port}"))
+                .arg("--disable-telemetry")
+                .env("HTTPS_PROXY", "http://127.0.0.1:1")
+                .env("HTTP_PROXY", "http://127.0.0.1:1")
+                .env("NO_PROXY", "127.0.0.1,localhost")
+                .env("SSH_TTY", "pi-native-agy");
+        }
+        cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "1");
+        let profile = if sandboxed {
+            Some(dir.path().to_owned())
+        } else {
+            profile
+        };
+        let mut process = cmd.spawn().context(if sandboxed {
+            "Cannot start agy in the bwrap sandbox"
+        } else {
+            "Cannot start agy acp; install agy or set PI_NATIVE_AGY_BIN"
+        })?;
         let stdin = process.stdin.take().unwrap();
         let lines = BufReader::new(process.stdout.take().unwrap()).lines();
         Ok(Self {
@@ -105,6 +119,7 @@ impl Worker {
             stdin,
             lines,
             dir,
+            sandboxed,
             profile,
             bridge,
             instructions,
@@ -145,8 +160,12 @@ impl Worker {
             }
             if let Some(e) = msg["error"]["message"].as_str() {
                 if msg["error"]["code"] == -32000 {
-                    return Err(anyhow::anyhow!("agy authentication required")
-                        .context(StatusCode::UNAUTHORIZED));
+                    let reason = if self.sandboxed {
+                        "agy file login required for the sandbox; run SSH_TTY=pi-native-agy agy acp --login"
+                    } else {
+                        "agy authentication required"
+                    };
+                    return Err(anyhow::anyhow!(reason).context(StatusCode::UNAUTHORIZED));
                 }
                 bail!("agy {method}: {e}");
             }
@@ -167,8 +186,18 @@ impl Worker {
                     }
                 }),
             )
-            .await?;
-        let mut params = json!({"cwd":self.dir.path(),"mcpServers":[]});
+            .await;
+        let init = if self.sandboxed {
+            init.context("agy bwrap sandbox initialization failed; check bubblewrap and unprivileged user namespaces")?
+        } else {
+            init?
+        };
+        let cwd = if self.sandboxed {
+            std::path::Path::new(sandbox::CWD)
+        } else {
+            self.dir.path()
+        };
+        let mut params = json!({"cwd":cwd,"mcpServers":[]});
         if !self.instructions.is_empty() {
             ensure!(
                 init["agentCapabilities"]["_meta"]["antigravity"]["systemPrompt"]["append"] == true,
@@ -333,7 +362,7 @@ pub struct Pool {
     pub wire_port: Option<u16>,
     #[cfg(all(debug_assertions, feature = "fixtures"))]
     acp_fixture_port: Option<u16>,
-    binary: PathBuf,
+    launcher: sandbox::Launcher,
     pub slots: Semaphore,
     idle: Arc<Mutex<VecDeque<Idle>>>,
 }
@@ -341,14 +370,11 @@ pub struct Pool {
 impl Pool {
     pub fn new(
         binary: PathBuf,
+        sandboxed: bool,
         #[cfg(all(debug_assertions, feature = "fixtures"))] wire_port: Option<u16>,
         #[cfg(all(debug_assertions, feature = "fixtures"))] acp_fixture_port: Option<u16>,
     ) -> Result<Self> {
-        let binary = if binary.is_relative() && binary.components().count() > 1 {
-            binary.canonicalize()?
-        } else {
-            binary
-        };
+        let launcher = sandbox::Launcher::new(binary, sandboxed)?;
         let idle = Arc::new(Mutex::new(VecDeque::<Idle>::new()));
         let weak = Arc::downgrade(&idle);
         tokio::spawn(async move {
@@ -365,7 +391,7 @@ impl Pool {
             wire_port,
             #[cfg(all(debug_assertions, feature = "fixtures"))]
             acp_fixture_port,
-            binary,
+            launcher,
             slots: Semaphore::new(12),
             idle,
         })

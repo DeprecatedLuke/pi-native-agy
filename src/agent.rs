@@ -238,15 +238,15 @@ impl Worker {
     // a repeated id. A quiet stream alone is not evidence of that deadlock:
     // inspect only the last unfinished planner batch of this conversation.
     async fn unannounced_call(&self) -> Option<(u64, Fingerprint)> {
-        let root = self.profile.as_ref()?;
+        let root = self.profile.clone()?;
+        let sandboxed = self.sandboxed;
         let id = Uuid::parse_str(&self.session).ok()?;
-        let path = root
-            .join("antigravity-cli/brain")
+        let path = std::path::Path::new("antigravity-cli/brain")
             .join(id.to_string())
             .join(".system_generated/logs/transcript_full.jsonl");
         tokio::task::spawn_blocking(move || {
             use std::io::{Read, Seek, SeekFrom};
-            let mut file = std::fs::File::open(path).ok()?;
+            let mut file = crate::sandbox::open_transcript(&root, &path, sandboxed)?;
             let start = file.metadata().ok()?.len().saturating_sub(128 * 1024);
             file.seek(SeekFrom::Start(start)).ok()?;
             let mut tail = Vec::new();

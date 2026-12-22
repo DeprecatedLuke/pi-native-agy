@@ -14,7 +14,12 @@ function start() {
   if (!existsSync(binary)) {
     throw new Error("Missing pi-native-agy binary. Run task release from the repository root.");
   }
-  const child = Bun.spawn([binary, "--child"], {
+  // An older, already-built gateway must reject a sandbox request instead of
+  // silently ignoring an environment variable it doesn't recognize.
+  const args = [binary, "--child"];
+  const sandbox = process.env.PI_NATIVE_AGY_SANDBOX;
+  if (sandbox !== undefined) args.push(`--sandbox=${sandbox}`);
+  const child = Bun.spawn(args, {
     cwd: import.meta.dir,
     stdin: "pipe",
     stdout: "pipe",

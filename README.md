@@ -41,11 +41,26 @@ By default the plugin starts a private gateway on a Unix socket. No port or gate
 | Variable | Purpose |
 | --- | --- |
 | `PI_NATIVE_AGY_BIN` | Path to the Antigravity CLI if `agy` is not on `PATH`. |
+| `PI_NATIVE_AGY_SANDBOX` | `1` or `true` to run agy in bubblewrap on Linux. Off by default. |
 | `PI_NATIVE_AGY_PROXY` | Path to a prebuilt Rust gateway. Otherwise the linked plugin looks in `../target/release/`, then `../target/debug/`, relative to `plugin/`. |
 | `PI_NATIVE_AGY_URL` | Use an existing gateway at `http://127.0.0.1:PORT` instead of starting a child. |
 | `PI_NATIVE_AGY_TOKEN` | Shared bearer token for the optional TCP gateway, separate from the agy login. |
 
 For TCP mode, set `PI_NATIVE_AGY_TOKEN` to a fresh random value and `PI_NATIVE_AGY_URL=http://127.0.0.1:8791` in the ignored root `.env`. Start `task serve` in one terminal and use `task models` or `task run` in another. These tasks read `.env`; when launching `omp` directly, export the variables in its environment. For a process supervisor, pass the token in the environment and run `./serve` so the supervised PID belongs to the release gateway.
+
+### Optional filesystem sandbox
+
+Install `bubblewrap` and enable unprivileged user namespaces. If the plugin is already linked, run `task release` to rebuild its gateway. Start a new session with:
+
+```sh
+PI_NATIVE_AGY_SANDBOX=1 omp --model antigravity-cli/gemini-4-neon --thinking high
+```
+
+For TCP, start the **gateway** with `./serve --sandbox` (alias `--bwrap`) or `task serve -- --sandbox`. Setting the variable on a client cannot change an already running server. A requested sandbox never falls back to running agy directly.
+
+Both discovery and chat workers get a private home, `/tmp`, `/work` and process list. The checkout, host home, desktop keyring and other agy sessions are not mounted. The CLI keeps network access, read-only runtime files, DNS and TLS configuration. Only omp executes workspace tools, via the worker's private MCP socket. Bubblewrap does not restrict omp itself.
+
+The sandbox uses a temporary copy of `~/.gemini/antigravity-cli/antigravity-oauth-token`. If your login is only in the desktop keyring, run `SSH_TTY=pi-native-agy agy acp --login` once outside the sandbox. The CLI and its own tools can see the copy; token updates and worker state are discarded when the worker exits.
 
 ## Development
 
@@ -61,5 +76,6 @@ task release
 - `task setup` uses `plugin/bun.lock` unless it finds a prepared omp checkout at `~/p/can1357/oh-my-pi-squared`. Set `OMP_ROOT` to the absolute path of another checkout to use its packages and tooling.
 - `task check` runs rustfmt, Clippy, TypeScript and oxfmt. `task fmt` applies formatting.
 - `task test` runs the Rust integration suites and the Bun plugin tests. The CLI tests require `agy` on `PATH` but use an isolated profile and a local fixture, not a live account.
+- `task test:sandbox` runs the real CLI suite in bubblewrap and checks that both discovery and chat workers are isolated. It requires working Linux user namespaces and `bwrap` on `PATH`.
 - `task catalog` regenerates [models.json](models.json) from the installed omp catalog. It refuses to drop model IDs unless you run `task catalog ALLOW_MODEL_REMOVAL=1`. Review price changes and rebuild the gateway after regeneration.
 - `task release` rebuilds the binary for an existing link. Restart omp to pick up the new process.

@@ -704,6 +704,7 @@ dependencies = [
  "futures-util",
  "httpdate",
  "reqwest",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

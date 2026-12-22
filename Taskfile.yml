@@ -84,6 +84,10 @@ tasks:
     cmds:
       - cargo test --locked --features fixtures {{.CLI_ARGS}}
       - cd plugin && bun --no-env-file test
+  test:sandbox:
+    desc: Run the real CLI suite and filesystem isolation checks in bubblewrap.
+    cmds:
+      - PI_NATIVE_AGY_SANDBOX=1 cargo test --locked --features fixtures --test agent -- --include-ignored {{.CLI_ARGS}}
   check:
     desc: Check Rust, plugin types and formatting.
     cmds:
