@@ -1,13 +1,51 @@
 import type { Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { streamPiNative } from "@oh-my-pi/pi-ai/providers/pi-native-client";
-import {
-  mergeRootObjectUnion,
-  normalizeSchemaForGoogle,
-  toolWireSchema,
-} from "@oh-my-pi/pi-ai/utils/schema";
+import { normalizeSchemaForGoogle, toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { api, models, provider } from "./catalog";
 import { roster, stream } from "./client";
+
+type Schema = Record<string, unknown>;
+
+// The fork's mergeRootObjectUnion is not exported by published omp builds.
+// Keep alternative field schemas (especially discriminators) on the wire,
+// but require only keys common to every branch of an anyOf/oneOf.
+function objectRoot(schema: Schema): Schema {
+  const keys = (s: Schema): string[] =>
+    Array.isArray(s.required) ? s.required.filter((k) => typeof k === "string") : [];
+  for (const kind of ["anyOf", "oneOf", "allOf"]) {
+    const branches = schema[kind];
+    if (!Array.isArray(branches) || !branches.length) continue;
+    if (
+      !branches.every(
+        (b) => b && typeof b === "object" && !Array.isArray(b) && (!b.type || b.type === "object"),
+      )
+    ) {
+      throw new Error(`Unsupported non-object tool root: ${kind}`);
+    }
+    const properties = new Map<string, unknown[]>();
+    for (const branch of [schema, ...branches]) {
+      for (const [name, field] of Object.entries(branch.properties ?? {})) {
+        const variants = properties.get(name) ?? [];
+        if (!variants.some((v) => Bun.deepEquals(v, field))) variants.push(field);
+        properties.set(name, variants);
+      }
+    }
+    const required = new Set(keys(schema));
+    const sets = branches.map((b) => new Set(keys(b)));
+    const fields = Object.fromEntries(
+      Array.from(properties, ([name, variants]) => {
+        const needed = (set: Set<string>) => set.has(name);
+        if (kind === "allOf" ? sets.some(needed) : sets.every(needed)) required.add(name);
+        return [name, variants.length === 1 ? variants[0] : { anyOf: variants }];
+      }),
+    );
+    schema = { ...schema, type: "object", properties: fields };
+    delete schema[kind];
+    if (required.size) schema.required = [...required];
+  }
+  return schema;
+}
 
 export default function piNativeAgy(pi: ExtensionAPI) {
   const url = process.env.PI_NATIVE_AGY_URL?.trim() || undefined;
@@ -25,7 +63,7 @@ export default function piNativeAgy(pi: ExtensionAPI) {
         const schema = toolWireSchema(tool);
         // Claude and GPT reject root unions such as the issues tool. Keep
         // the precise branch validation on omp's execution side.
-        const root = model.id.startsWith("gemini-") ? schema : mergeRootObjectUnion(schema);
+        const root = model.id.startsWith("gemini-") ? schema : objectRoot(schema);
         return {
           name: tool.name,
           description: tool.description,

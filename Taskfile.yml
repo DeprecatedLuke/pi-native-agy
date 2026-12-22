@@ -9,7 +9,7 @@ tasks:
       - |
         root="{{.OMP_ROOT}}"
         if [ ! -x "$root/node_modules/.bin/tsgo" ]; then
-          exec bun install
+          exec bun install --frozen-lockfile
         fi
         mkdir -p node_modules/@oh-my-pi node_modules/@types node_modules/.bin
         for pkg in ai catalog coding-agent utils; do
