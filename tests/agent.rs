@@ -40,9 +40,12 @@ fn finished(reason: &str, part: Value) -> Response {
         json!({"promptTokenCount":5000,"cachedContentTokenCount":4800,
             "candidatesTokenCount":13,"totalTokenCount":5013})
     };
-    let frame = json!({"response":{"candidates":[{
+    let mut frame = json!({"response":{"candidates":[{
         "content":{"role":"model","parts":[part]},"finishReason":reason
     }],"usageMetadata":usage}});
+    if reason == "CONTINUATION" {
+        frame["response"]["candidates"][0]["continuationToken"] = json!("next");
+    }
     (
         [(CONTENT_TYPE, "text/event-stream")],
         format!("data: {frame}\n\n"),
@@ -54,10 +57,10 @@ fn text_response(text: impl AsRef<str>) -> Response {
     finished("STOP", json!({"text":text.as_ref()}))
 }
 
-fn lookup(reason: &str) -> Response {
+fn lookup(id: &str, reason: &str) -> Response {
     finished(
         reason,
-        json!({"functionCall":{"id":"call-a","name":"mcp_omp_lookup",
+        json!({"functionCall":{"id":id,"name":"mcp_omp_lookup",
         "args":{"key":"xyz","toolSummary":"Look up key"}}}),
     )
 }
@@ -349,15 +352,26 @@ fn lookup_context() -> Value {
 
 async fn with_lookup_result(g: &Gateway, result: &str) -> Result<Value> {
     let mut context = lookup_context();
-    let message = g.turn(&context, "toolUse").await?;
+    answer_lookup(g, &mut context, result, 1).await?;
+    Ok(context)
+}
+
+async fn answer_lookup(
+    g: &Gateway,
+    context: &mut Value,
+    result: &str,
+    generations: usize,
+) -> Result<String> {
+    let message = g.turn(context, "toolUse").await?;
     assert_eq!(
         g.cloud.lock().unwrap().requests.len(),
-        1,
+        generations,
         "ran ahead of omp"
     );
     let id = message["content"][0]["id"]
         .as_str()
-        .context("missing call id")?;
+        .context("missing call id")?
+        .to_owned();
     assert!(!id.is_empty());
     assert_eq!(
         message["content"],
@@ -371,17 +385,21 @@ async fn with_lookup_result(g: &Gateway, result: &str) -> Result<Value> {
         .as_array_mut()
         .unwrap()
         .extend([message, reply]);
-    Ok(context)
+    Ok(id)
 }
 
-fn check_lookup_response(request: &Value, expected: &str) {
-    let response = request["contents"]
+fn responses(request: &Value) -> impl DoubleEndedIterator<Item = &Value> {
+    request["contents"]
         .as_array()
         .unwrap()
         .iter()
         .flat_map(|entry| entry["parts"].as_array().unwrap())
-        .rev()
-        .find_map(|part| part.get("functionResponse"))
+        .filter_map(|part| part.get("functionResponse"))
+}
+
+fn check_lookup_response(request: &Value, expected: &str) {
+    let response = responses(request)
+        .next_back()
         .expect("missing lookup response");
     assert_eq!(response["id"], "call-a");
     assert_eq!(response["name"], "mcp_omp_lookup");
@@ -391,7 +409,7 @@ fn check_lookup_response(request: &Value, expected: &str) {
 #[tokio::test]
 async fn mcp_lookup_waits_for_omp_and_resumes_the_same_generation_history() -> Result<()> {
     let g = Gateway::start(|n| match n {
-        1 => lookup("STOP"),
+        1 => lookup("call-a", "STOP"),
         _ => text_response("Lookup complete."),
     })
     .await?;
@@ -422,7 +440,7 @@ async fn mcp_lookup_waits_for_omp_and_resumes_the_same_generation_history() -> R
 #[tokio::test]
 async fn max_tokens_call_never_dispatches_before_text_recovery() -> Result<()> {
     let g = Gateway::start(|n| match n {
-        1 => lookup("MAX_TOKENS"),
+        1 => lookup("call-a", "MAX_TOKENS"),
         _ => text_response("Recovered without executing."),
     })
     .await?;
@@ -439,7 +457,7 @@ async fn max_tokens_call_never_dispatches_before_text_recovery() -> Result<()> {
 #[tokio::test]
 async fn repeated_agy_call_id_resumes_without_dispatching_lookup_twice() -> Result<()> {
     let g = Gateway::start(|n| match n {
-        1 | 2 => lookup("STOP"),
+        1 | 2 => lookup("call-a", "STOP"),
         _ => text_response("Resolved once."),
     })
     .await?;
@@ -448,12 +466,7 @@ async fn repeated_agy_call_id_resumes_without_dispatching_lookup_twice() -> Resu
     let requests = g.finish_session().await?;
     assert_eq!(answer["content"][0]["text"], "Resolved once.");
     assert!(requests.len() >= 3, "duplicate did not reach recovery");
-    let mut responses = requests.last().unwrap()["contents"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .flat_map(|entry| entry["parts"].as_array().unwrap())
-        .filter_map(|part| part.get("functionResponse"));
+    let mut responses = responses(requests.last().unwrap());
     let first = responses
         .next()
         .context("lost the original lookup result")?;
@@ -466,6 +479,64 @@ async fn repeated_agy_call_id_resumes_without_dispatching_lookup_twice() -> Resu
         "duplicate lookup returned another result"
     );
     Ok(())
+}
+
+fn segmented_lookup(n: usize, second_id: &str) -> Response {
+    match n {
+        1 => lookup("call-a", "CONTINUATION"),
+        2 => lookup(second_id, "STOP"),
+        _ => text_response("All lookups complete."),
+    }
+}
+
+async fn check_segments(g: Gateway, expected: &[(&str, &str)]) -> Result<()> {
+    let completed = timeout(Duration::from_secs(20), async {
+        let mut context = lookup_context();
+        let mut ids = Vec::new();
+        for &(_, result) in expected {
+            let id = answer_lookup(&g, &mut context, result, 2).await?;
+            assert!(!ids.contains(&id), "reused client call ID {id}");
+            ids.push(id);
+        }
+        g.turn(&context, "stop").await
+    })
+    .await;
+    let requests = g.finish_session().await?;
+    let answer = completed.context("stalled after segmented lookup")??;
+    assert_eq!(
+        answer["content"],
+        json!([{"type":"text","text":"All lookups complete."}])
+    );
+    assert_eq!(requests[1]["continuationToken"], "next");
+
+    // Cancellation records are not successful tool executions. Match results by ID,
+    // irrespective of how agy orders the response parts.
+    let mut outputs: Vec<_> = responses(requests.last().unwrap())
+        .filter_map(|r| {
+            let text = r["response"]["output"].as_str()?;
+            assert_eq!(r["name"], "mcp_omp_lookup");
+            Some((r["id"].as_str().unwrap(), text))
+        })
+        .collect();
+    outputs.sort_unstable();
+    assert_eq!(outputs.as_slice(), expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn repeated_lookup_id_across_continuation_segments_executes_once() -> Result<()> {
+    let g = Gateway::start(|n| segmented_lookup(n, "call-a")).await?;
+    check_segments(g, &[("call-a", "first result")]).await
+}
+
+#[tokio::test]
+async fn identical_lookups_with_distinct_segment_ids_execute_independently() -> Result<()> {
+    let g = Gateway::start(|n| segmented_lookup(n, "call-b")).await?;
+    check_segments(
+        g,
+        &[("call-a", "first result"), ("call-b", "second result")],
+    )
+    .await
 }
 
 fn large_input() -> String {
@@ -516,7 +587,7 @@ async fn large_utf8_prompt_arrives_intact_and_only_the_final_answer_streams() ->
 #[tokio::test]
 async fn oversized_lookup_result_continues_in_full_on_the_same_cascade() -> Result<()> {
     let g = Gateway::start(|n| match n {
-        1 => lookup("STOP"),
+        1 => lookup("call-a", "STOP"),
         _ => text_response(format!("chunk {n}")),
     })
     .await?;

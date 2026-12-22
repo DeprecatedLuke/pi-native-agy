@@ -217,19 +217,15 @@ impl Worker {
 
     // agy 1.5.25 can suppress *both* tool_call and request_permission for
     // a repeated id. A quiet stream alone is not evidence of that deadlock:
-    // require a new, unannounced planner step after a completed tool.
-    async fn unannounced_repeat(&self) -> bool {
-        let Some(root) = &self.profile else {
-            return false;
-        };
-        let Ok(id) = Uuid::parse_str(&self.session) else {
-            return false;
-        };
+    // inspect only the last unfinished planner batch of this conversation.
+    async fn unannounced_call(&self) -> Option<(u64, Fingerprint)> {
+        let root = self.profile.as_ref()?;
+        let id = Uuid::parse_str(&self.session).ok()?;
         let path = root
             .join("antigravity-cli/brain")
             .join(id.to_string())
             .join(".system_generated/logs/transcript_full.jsonl");
-        let found = tokio::task::spawn_blocking(move || -> Option<Fingerprint> {
+        tokio::task::spawn_blocking(move || {
             use std::io::{Read, Seek, SeekFrom};
             let mut file = std::fs::File::open(path).ok()?;
             let start = file.metadata().ok()?.len().saturating_sub(128 * 1024);
@@ -237,23 +233,35 @@ impl Worker {
             let mut tail = Vec::new();
             file.take(128 * 1024).read_to_end(&mut tail).ok()?;
             let mut lines = tail.rsplit(|b| *b == b'\n').filter(|s| !s.is_empty());
-            let mut last: Value = serde_json::from_slice(lines.next()?).ok()?;
-            let prior: Value = serde_json::from_slice(lines.next()?).ok()?;
-            if prior["type"] != "GENERIC"
-                || prior["status"] != "DONE"
-                || last["type"] != "PLANNER_RESPONSE"
-                || last["status"] != "DONE"
-                || last["tool_calls"].as_array()?.len() != 1
-            {
-                return None;
+            // A continuation can append the duplicate to the *same* planner
+            // step. In that case the transcript ends in the first tool's
+            // result, not in a new planner step. Count completed siblings.
+            let mut completed = 0;
+            let mut planner = loop {
+                let entry: Value = serde_json::from_slice(lines.next()?).ok()?;
+                if entry["status"] != "DONE" {
+                    return None;
+                }
+                match entry["type"].as_str()? {
+                    "GENERIC" => completed += 1,
+                    "PLANNER_RESPONSE" => break entry,
+                    _ => return None,
+                }
+            };
+            if completed == 0 {
+                let prior: Value = serde_json::from_slice(lines.next()?).ok()?;
+                if prior["type"] != "GENERIC" || prior["status"] != "DONE" {
+                    return None;
+                }
             }
-            let call = &mut last["tool_calls"][0];
+            let step = planner["step_index"].as_u64()?;
+            let call = planner["tool_calls"].as_array_mut()?.get_mut(completed)?;
             call["args"].as_object_mut()?.remove("toolSummary");
             let name = call["name"].as_str()?.strip_prefix("mcp_omp_")?;
-            prompt::digest(&(name, &call["args"])).ok()
+            Some((step, prompt::digest(&(name, &call["args"])).ok()?))
         })
-        .await;
-        matches!(found,Ok(Some(k)) if self.state.answered.values().any(|(old,_)|*old==k))
+        .await
+        .ok()?
     }
 
     fn announce(&mut self, update: &Value) -> Result<()> {
@@ -330,8 +338,11 @@ impl Worker {
         accept_empty: bool,
     ) -> Result<()> {
         let mut output = Output::default();
+        let interval = Duration::from_millis(1500);
+        let mut probe = Instant::now() + interval;
+        let mut suspect = None;
+        let mut recovered = false;
         let mut idle = Instant::now() + Duration::from_secs(300);
-        let mut probe = Instant::now() + Duration::from_secs(3);
         loop {
             let line = tokio::select! {
                 // Read ready ACP announcements before an already-queued MCP call.
@@ -346,15 +357,25 @@ impl Worker {
                     continue;
                 }
                 _=sleep_until(probe), if !self.state.answered.is_empty() && self.state.announced.is_empty()=>{
-                    probe=Instant::now()+Duration::from_secs(5);
-                    if self.unannounced_repeat().await {
+                    // The transcript can land before the corresponding ACP
+                    // frame. Require the same stalled step on two probes.
+                    let observed = self.unannounced_call().await;
+                    let previous = std::mem::replace(&mut suspect, observed);
+                    probe = Instant::now() + interval;
+                    if let Some((_, key)) = observed.filter(|_| previous == observed) {
+                        ensure!(
+                            self.state.answered.values().any(|(old,_)| *old == key),
+                            "agy stalled on an unannounced tool with conflicting arguments"
+                        );
+                        ensure!(!recovered, "agy repeated an already completed tool after recovery");
                         timeout(Duration::from_secs(10), self.interrupt(None,turn))
                             .await.context("agy could not drain a repeated tool call")??;
                         let prompt=json!({"type":"text","text":"Continue using the completed tool result. Do not repeat the completed action."});
                         let answers=std::mem::take(&mut self.state.answered);
                         self.begin_prompt(vec![prompt]).await?;
                         self.state.answered=answers;
-                        probe=idle;
+                        recovered = true;
+                        suspect = None;
                     }
                     continue;
                 }
