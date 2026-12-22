@@ -43,15 +43,19 @@ The model sees `mcp_ide-tools_` names. omp receives its own tool names and argum
 
 `edit_file` uses `TargetFile`, `Target` and `Replacement` for a string-replacement editor. Patch editors keep their own input format. Other tools such as `task` and `wait` retain their names and schemas. Each agent sees only its enabled tools.
 
-The gateway keeps separate conversations for the parent and each subagent. Reuse requires the same session, model, effort, instructions, effective tools and matching history. For direct pi-native calls, send `options.sessionId` or `options.promptCacheKey` consistently. Restarting the gateway, changing the history or exceeding the pool limits can require replay.
+The parent and each subagent have separate conversations. For direct pi-native calls, keep `options.sessionId` stable (`options.promptCacheKey` is the fallback). Reuse also requires the same model, effort, instructions, effective tools and matching history. Restarting the gateway loses its workers. To resume across omp restarts, keep the TCP gateway running.
 
-The pool retains up to 12 completed conversations for 10 minutes and up to 12 waiting for tool results for 30 minutes. Anonymous calls awaiting results expire after 155 seconds and lose their slots first. Results over 46 KiB go through chunked ACP input before the MCP reply is released, so a later call in the same batch can still run.
+The gateway keeps up to **24 idle workers**. Completed conversations expire after 10 minutes, and conversations waiting for tool results after 30 minutes. Each group can borrow unused slots from the other's 12-slot share. Anonymous tool waits are limited to 12, expire after 155 seconds and are evicted first. Under pressure, an active parent takes priority over children parked on terminal `yield` calls.
+
+Reordering tools or schema keys does not start a new conversation. After a forced tool call, switching back to automatic selection preserves its siblings. agy applies the restored menu on the next prompt. Marked pruning or compaction keeps the original tool result in agy; an unmarked correction replays the amended history. Results over 46 KiB go through chunked ACP input before the MCP reply is released.
 
 ## Configuration
 
 The gateway advertises the models in its compiled [catalog](models.json) that the current agy login offers. The plugin uses those prices, limits and effort levels even if its own omp package is older.
 
 agy ACP exposes model and effort selection, but not per-request sampling or output limits. `/v1/pi/stream` returns HTTP 400 before starting a generation for explicit `maxTokens`, `temperature`, `topP`, `topK`, `minP`, `presencePenalty`, `frequencyPenalty`, `repetitionPenalty` or nonempty `stopSequences`. Omit these options to use the CLI defaults.
+
+This also affects omp helpers that set their own limits, including automatic titles, local summaries and handoffs. Select a model that supports output limits for those jobs.
 
 By default the plugin starts a private gateway on a Unix socket. No port or gateway token is needed. The child exits when omp closes its input.
 

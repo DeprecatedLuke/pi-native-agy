@@ -712,6 +712,8 @@ fn resumed_after_wave(requests: &[Value]) -> &Value {
 
 #[tokio::test]
 async fn mcp_capacity_terminal_child_yields_do_not_displace_a_parked_parent() -> Result<()> {
+    const TASK: &str = "Submit the result.";
+    const FOLLOW_UP: &str = "Explain the first child's result.";
     let g = Gateway::start(|n| match n {
         1 => lookup("call-a", "STOP"),
         2..=13 => finished(
@@ -726,11 +728,13 @@ async fn mcp_capacity_terminal_child_yields_do_not_displace_a_parked_parent() ->
     .await?;
     let parent = with_lookup_result(&g, "parent record").await?;
     let submit = client_tool("yield", json!({"data":{"type":"string"}}), &["data"]);
-    let child =
-        json!({"tools":[submit],"messages":[{"role":"user","content":"Submit the result."}]});
+    let mut child = json!({"tools":[submit],"messages":[{"role":"user","content":TASK}]});
+    let mut first = None;
     for i in 0..12 {
         let options = json!({"sessionId":format!("agent/child-{i}")});
-        let message = g.turn_with_options(&child, "toolUse", options).await?;
+        let message = g
+            .turn_with_options(&child, "toolUse", options.clone())
+            .await?;
         let id = message["content"][0]["id"]
             .as_str()
             .context("missing yield id")?;
@@ -740,12 +744,33 @@ async fn mcp_capacity_terminal_child_yields_do_not_displace_a_parked_parent() ->
                 "type":"toolCall","id":id,"name":"yield","arguments":{"data":"finished"}
             }])
         );
-        // A terminal yield ends the child without another provider request.
+        // A terminal yield ends the child without an immediate provider request.
+        if i == 0 {
+            let receipt = tool_result(id, "yield", "first result accepted");
+            first = Some((options, message, receipt));
+        }
     }
     let answer = g.turn(&parent, "stop").await?;
     assert_eq!(answer["content"][0]["text"], "Parent complete.");
+    let (options, message, receipt) = first.unwrap();
+    child["messages"].as_array_mut().unwrap().extend([
+        message,
+        receipt,
+        json!({"role":"user","content":FOLLOW_UP}),
+    ]);
+    g.turn_with_options(&child, "stop", options).await?;
     let requests = g.finish().await?;
     check_lookup_response(resumed_after_wave(&requests), "parent record");
+    let resumed = resumed_after_wave(&requests[1..]);
+    let receipt = batch_response(resumed, "yield-2", "mcp_ide-tools_yield");
+    assert_eq!(receipt, &json!({"output":"first result accepted"}));
+    let text: String = parts(resumed).filter_map(|p| p["text"].as_str()).collect();
+    assert_eq!(text.matches(TASK).count(), 1, "replayed child history");
+    assert_eq!(
+        text.matches(FOLLOW_UP).count(),
+        1,
+        "lost or repeated follow-up"
+    );
     Ok(())
 }
 
@@ -754,8 +779,8 @@ async fn mcp_capacity_identical_retry_does_not_evict_an_unrelated_completion() -
     let g = Gateway::start(|_| text_response("Counted.")).await?;
     let mut context = json!({"messages":[{"role":"user","content":"Count the files."}]});
     let first = g.turn(&context, "stop").await?;
-    // Twelve distinct sessions including the first; retry the newest, not the oldest.
-    for key in (1..12).chain([11]) {
+    // Twenty-four distinct sessions including the first; retry the newest, not the oldest.
+    for key in (1..24).chain([23]) {
         let options = json!({"sessionId":format!("completed-{key}")});
         let answer = g.turn_with_options(&context, "stop", options).await?;
         assert_eq!(answer["content"][0]["text"], "Counted.");

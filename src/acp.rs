@@ -354,6 +354,7 @@ fn select_model(models: &Value, model: &str, effort: &str) -> Option<String> {
 
 pub const PARKED_TTL: Duration = Duration::from_secs(30 * 60);
 const CAPACITY: usize = 12;
+const IDLE_LIMIT: usize = 2 * CAPACITY;
 
 struct Idle {
     key: [u8; 32],
@@ -369,10 +370,14 @@ impl Idle {
             && matches!(self.worker.process.try_wait(), Ok(None))
     }
 
-    // A structured child can finish on yield without another provider turn.
-    // Keep it revivable when possible, but not at the expense of its parent.
-    fn priority(&self) -> (bool, bool) {
-        (self.scoped, !self.worker.state.yielded())
+    // Reclaim borrowed slots before cutting into the other class's share.
+    // A terminal yield needs its parked MCP call only if the child wakes.
+    fn priority(&self, crowded_parked: bool) -> (bool, bool, bool) {
+        (
+            self.scoped,
+            self.worker.state.parked() != crowded_parked,
+            !self.worker.state.yielded(),
+        )
     }
 }
 
@@ -459,13 +464,21 @@ impl Pool {
         if !entry.worker.state.connected() {
             return;
         }
-        let class = q
-            .iter()
-            .enumerate()
-            .filter(|(_, w)| w.worker.state.parked() == parked);
-        if class.clone().count() >= CAPACITY {
-            let (i, victim) = class.min_by_key(|(_, w)| w.priority()).unwrap();
-            if victim.priority() > entry.priority() {
+        // Waiting and completed sessions can each use the other's spare
+        // slots. A waiting parent plus twelve yields fits in the same budget.
+        // Anonymous calls never borrow, or displace a scoped conversation.
+        if !scoped && q.iter().filter(|w| !w.scoped).count() >= CAPACITY {
+            let i = q.iter().position(|w| !w.scoped).unwrap();
+            q.remove(i);
+        } else if q.len() >= IDLE_LIMIT {
+            let waiting = q.iter().filter(|w| w.worker.state.parked()).count();
+            let crowded_parked = waiting + usize::from(parked) > CAPACITY;
+            let (i, victim) = q
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, w)| w.priority(crowded_parked))
+                .unwrap();
+            if victim.priority(crowded_parked) > entry.priority(crowded_parked) {
                 return;
             }
             q.remove(i);
