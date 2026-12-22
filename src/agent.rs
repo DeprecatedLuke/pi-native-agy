@@ -22,11 +22,30 @@ struct Announcement {
     args: Value,
 }
 
+impl Announcement {
+    fn args(update: &Value) -> Value {
+        let mut args = update
+            .get("rawInput")
+            .or_else(|| update.get("args"))
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        if let Some(o) = args.as_object_mut() {
+            o.remove("toolSummary");
+        }
+        args
+    }
+}
+
+enum Hold {
+    Permission(Value),
+    Mcp(Call),
+}
+
 struct Pending {
     client_id: String,
     client_name: String,
-    agy_id: String,
-    call: Call,
+    tool: Announcement,
+    hold: Hold,
 }
 
 #[derive(Default)]
@@ -52,7 +71,13 @@ impl State {
     pub fn connected(&self) -> bool {
         self.pending
             .as_ref()
-            .is_none_or(|p| !p.call.reply.is_closed())
+            .is_none_or(|p| !matches!(&p.hold, Hold::Mcp(c) if c.reply.is_closed()))
+    }
+
+    pub fn mcp_in_flight(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|p| matches!(p.hold, Hold::Mcp(_)))
     }
 
     pub fn yielded(&self) -> bool {
@@ -110,9 +135,7 @@ impl State {
         let reply = &tail[0]["parts"][0]["functionResponse"];
         match &self.pending {
             Some(p) => {
-                reply["id"] == p.client_id
-                    && reply["name"] == p.client_name
-                    && !p.call.reply.is_closed()
+                reply["id"] == p.client_id && reply["name"] == p.client_name && self.connected()
             }
             None => reply.is_null(),
         }
@@ -214,36 +237,59 @@ impl Output {
 }
 
 impl Worker {
-    async fn client_request(&mut self, msg: &Value, allow_tools: bool) -> Result<()> {
+    // Session-supplied servers have a fixed 180 s MCP deadline. Defer the
+    // one-shot permission response until omp has finished, before that clock
+    // starts. The permission and the later MCP request must match the same
+    // announced tool; the actual operation is still validated and run by omp.
+    fn permission(&mut self, msg: &Value) -> Option<(Announcement, Hold)> {
         let params = &msg["params"];
+        if msg["method"] != "session/request_permission" || params["sessionId"] != self.session {
+            return None;
+        }
+        let request = &params["toolCall"];
+        let name = mcp::client_tool(request["name"].as_str()?)?;
+        self.bridge.as_ref()?.routes.get(name)?;
+        let option = params["options"]
+            .as_array()?
+            .iter()
+            .find(|o| o["kind"] == "allow_once")?["optionId"]
+            .as_str()?;
+        let args = Announcement::args(request);
+        let index = self
+            .state
+            .announced
+            .iter()
+            .position(|a| a.id == request["toolCallId"] && a.name == name && a.args == args)?;
+        let grant = json!({"jsonrpc":"2.0","id":msg["id"],"result":{
+            "outcome":{"outcome":"selected","optionId":option}
+        }});
+        Some((self.state.announced.remove(index)?, Hold::Permission(grant)))
+    }
+
+    async fn obtain_call(&mut self, tool: &Announcement, hold: Hold) -> Result<Call> {
+        let call = match hold {
+            Hold::Mcp(call) => call,
+            Hold::Permission(grant) => {
+                self.send(grant).await?;
+                let bridge = self.bridge.as_mut().context("Missing MCP bridge")?;
+                timeout(Duration::from_secs(10), bridge.next())
+                    .await
+                    .context("agy did not start the approved MCP call")??
+            }
+        };
+        ensure!(
+            call.session.as_deref().is_none_or(|id| id == self.session)
+                && call.name == tool.name
+                && call.args == tool.args,
+            "MCP call did not match the approved tool and session"
+        );
+        Ok(call)
+    }
+
+    async fn reject_request(&mut self, msg: &Value) -> Result<()> {
         let id = &msg["id"];
         let reply = if msg["method"] == "session/request_permission" {
-            // Only relay a registered client tool. Omp still validates the
-            // arguments and applies its permission policy before execution.
-            let registered = params["toolCall"]["name"]
-                .as_str()
-                .and_then(mcp::client_tool)
-                .is_some_and(|n| {
-                    self.bridge
-                        .as_ref()
-                        .is_some_and(|b| b.routes.contains_key(n))
-                });
-            let option = params["options"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .find(|o| o["kind"] == "allow_once")
-                .and_then(|o| o["optionId"].as_str());
-            let outcome = if allow_tools
-                && registered
-                && params["sessionId"] == self.session
-                && let Some(opt) = option
-            {
-                json!({"outcome":"selected","optionId":opt})
-            } else {
-                json!({"outcome":"cancelled"})
-            };
-            json!({"jsonrpc":"2.0","id":id,"result":{"outcome":outcome}})
+            json!({"jsonrpc":"2.0","id":id,"result":{"outcome":{"outcome":"cancelled"}}})
         } else {
             json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Client operation unavailable"}})
         };
@@ -259,6 +305,11 @@ impl Worker {
     }
 
     async fn send_prompt(&mut self, blocks: Vec<Value>) -> Result<()> {
+        self.bridge
+            .as_mut()
+            .context("Missing MCP bridge")?
+            .ready()
+            .await?;
         let mut msg = json!({"jsonrpc":"2.0","id":self.serial,"method":"session/prompt","params":{"sessionId":self.session}});
         msg["params"]["prompt"] = Value::Array(blocks);
         self.send(msg).await
@@ -274,17 +325,11 @@ impl Worker {
         self.drain(previous, turn).await
     }
 
-    async fn interrupt(&mut self, pending: Option<Pending>, turn: &mut Turn<'_>) -> Result<()> {
+    async fn interrupt(&mut self, turn: &mut Turn<'_>) -> Result<()> {
         self.send(
             json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":self.session}}),
         )
         .await?;
-        if let Some(pending) = pending {
-            let _=pending.call.reply.send(json!({
-                "content":[{"type":"text","text":"The client will supply this result in the next input."}],
-                "isError":true
-            }));
-        }
         self.drain(self.serial, turn).await
     }
 
@@ -298,7 +343,7 @@ impl Worker {
             let msg: Value = serde_json::from_str(&line)?;
             if msg.get("method").is_some() {
                 if !msg["id"].is_null() {
-                    self.client_request(&msg, false).await?;
+                    self.reject_request(&msg).await?;
                 }
             } else if msg["id"] == id {
                 ensure!(
@@ -368,14 +413,15 @@ impl Worker {
             let id = update["toolCallId"]
                 .as_str()
                 .context("Missing ACP tool ID")?;
-            let mut args = update
-                .get("rawInput")
-                .or_else(|| update.get("args"))
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-            if let Some(o) = args.as_object_mut() {
-                o.remove("toolSummary");
-            }
+            ensure!(
+                update["status"] != "failed"
+                    || !self
+                        .bridge
+                        .as_ref()
+                        .is_some_and(|b| b.routes.contains_key(name)),
+                "agy could not load MCP tool {name}: {}",
+                update["rawOutput"]
+            );
             ensure!(
                 self.state.announced.len() < 256,
                 "Too many outstanding agy calls"
@@ -383,13 +429,13 @@ impl Worker {
             self.state.announced.push_back(Announcement {
                 id: id.to_owned(),
                 name: name.to_owned(),
-                args,
+                args: Announcement::args(update),
             });
         }
         Ok(())
     }
 
-    async fn park(&mut self, call: Call, output: &mut Output, turn: &mut Turn<'_>) -> Result<bool> {
+    fn announced_call(&mut self, call: &Call) -> Result<Announcement> {
         ensure!(
             call.session.as_deref().is_none_or(|id| id == self.session),
             "MCP call belongs to a different agy session"
@@ -399,14 +445,25 @@ impl Worker {
             .iter()
             .position(|a| a.name == call.name && a.args == call.args)
             .context("MCP call did not match any ACP tool announcement")?;
-        let announcement = list.remove(index).unwrap();
+        Ok(list.remove(index).unwrap())
+    }
+
+    async fn park(
+        &mut self,
+        announcement: Announcement,
+        hold: Hold,
+        output: &mut Output,
+        turn: &mut Turn<'_>,
+    ) -> Result<bool> {
         if let Some((key, answer)) = self.state.answered.get(&announcement.id) {
             ensure!(
-                *key == prompt::digest(&(&call.name, &call.args))?,
+                *key == prompt::digest(&(&announcement.name, &announcement.args))?,
                 "Conflicting calls with the same agy ID"
             );
+            let answer = answer.clone();
+            let call = self.obtain_call(&announcement, hold).await?;
             call.reply
-                .send(answer.clone())
+                .send(answer)
                 .map_err(|_| anyhow::anyhow!("Expired duplicate MCP request"))?;
             return Ok(false);
         }
@@ -415,9 +472,9 @@ impl Worker {
         let route = self
             .bridge
             .as_ref()
-            .and_then(|b| b.routes.get(&call.name))
+            .and_then(|b| b.routes.get(&announcement.name))
             .context("Unregistered MCP tool")?;
-        let (name, arguments) = match route.translate(&call.name, &call.args) {
+        let (name, arguments) = match route.translate(&announcement.name, &announcement.args) {
             Ok(translated) => translated,
             Err(error) => {
                 // A bad argument belongs to this call, not to its siblings.
@@ -425,6 +482,7 @@ impl Worker {
                     "content":[{"type":"text","text":error.to_string()}],
                     "isError":true
                 });
+                let call = self.obtain_call(&announcement, hold).await?;
                 self.state.answer(announcement.id, call, failure)?;
                 return Ok(false);
             }
@@ -439,8 +497,8 @@ impl Worker {
         self.state.pending = Some(Pending {
             client_id: id,
             client_name: name.to_owned(),
-            agy_id: announcement.id,
-            call,
+            tool: announcement,
+            hold,
         });
         turn.message["stopReason"] = json!("toolUse");
         Ok(true)
@@ -469,7 +527,8 @@ impl Worker {
                 call=self.bridge.as_mut().context("Missing MCP bridge")?.next()=>{
                     let call=call?;
                     ensure!(!seed,"agy requested a tool before receiving the complete prompt");
-                    if self.park(call,&mut output,turn).await?{return Ok(());}
+                    let tool = self.announced_call(&call)?;
+                    if self.park(tool,Hold::Mcp(call),&mut output,turn).await?{return Ok(());}
                     continue;
                 }
                 _=sleep_until(probe), if !self.state.answered.is_empty() && self.state.announced.is_empty()=>{
@@ -484,7 +543,7 @@ impl Worker {
                             "agy stalled on an unannounced tool with conflicting arguments"
                         );
                         ensure!(!recovered, "agy repeated an already completed tool after recovery");
-                        timeout(Duration::from_secs(10), self.interrupt(None,turn))
+                        timeout(Duration::from_secs(10), self.interrupt(turn))
                             .await.context("agy could not drain a repeated tool call")??;
                         let prompt=json!({"type":"text","text":"Continue using the completed tool result. Do not repeat the completed action."});
                         let answers=std::mem::take(&mut self.state.answered);
@@ -519,13 +578,15 @@ impl Worker {
                     );
                     return Ok(());
                 }
-                output.finish(turn).await?;
+                // Do not let the session preload alone certify agent tool access.
                 if r["stopReason"] == "end_turn" {
                     self.bridge
-                        .as_ref()
+                        .as_mut()
                         .context("Missing MCP bridge")?
-                        .check_ready()?;
+                        .check_agent()
+                        .await?;
                 }
+                output.finish(turn).await?;
                 turn.message["stopReason"] = match r["stopReason"].as_str() {
                     Some("end_turn") => {
                         ensure!(!require, "agy did not invoke the required client tool");
@@ -542,7 +603,13 @@ impl Worker {
                 return Ok(());
             }
             if !msg["id"].is_null() {
-                self.client_request(&msg, !seed).await?;
+                if !seed && let Some((tool, hold)) = self.permission(&msg) {
+                    if self.park(tool, hold, &mut output, turn).await? {
+                        return Ok(());
+                    }
+                } else {
+                    self.reject_request(&msg).await?;
+                }
                 continue;
             }
             if msg["method"] != "session/update" || msg["params"]["sessionId"] != self.session {
@@ -558,6 +625,13 @@ impl Worker {
                 }
                 Some("tool_call") => self.announce(update)?,
                 Some("agent_message_chunk" | "agent_thought_chunk") => {
+                    if !seed {
+                        self.bridge
+                            .as_mut()
+                            .context("Missing MCP bridge")?
+                            .check_agent()
+                            .await?;
+                    }
                     let thinking = update["sessionUpdate"] == "agent_thought_chunk";
                     if thinking && (seed || turn.hide_thinking) {
                         continue;
@@ -660,9 +734,7 @@ pub async fn run(
     };
     if worker.state.can_expand(key) {
         let bridge = worker.bridge.as_mut().context("Missing MCP bridge")?;
-        timeout(Duration::from_secs(5), bridge.expand(&tools))
-            .await
-            .context("agy did not refresh MCP tools after forced selection")??;
+        bridge.expand(&tools).await?;
     }
     worker.state.automatic = automatic;
     let tail = &entries[worker.state.prefix.len()..];
@@ -670,6 +742,7 @@ pub async fn run(
     if let Some(pending) = worker.state.pending.take() {
         let reply = &tail[0]["parts"][0]["functionResponse"];
         let output = prompt::mcp_reply(reply)?;
+        let call = worker.obtain_call(&pending.tool, pending.hold).await?;
         let steer = if output.is_some() { &tail[1..] } else { tail };
         if !steer.is_empty() {
             for blocks in prompt::prompts(steer, "")? {
@@ -682,7 +755,7 @@ pub async fn run(
                 "content":[{"type":"text","text":format!("Full tool result supplied separately in the client input, id={}.",pending.client_id)}],
                 "isError": reply["response"].get("error").is_some()
             }));
-        worker.state.answer(pending.agy_id, pending.call, output)?;
+        worker.state.answer(pending.tool.id, call, output)?;
         resumed = true;
     }
     worker.state.prefix = history;

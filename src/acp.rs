@@ -198,6 +198,9 @@ impl Worker {
             self.dir.path()
         };
         let mut params = json!({"cwd":cwd,"mcpServers":[]});
+        if let Some(bridge) = &self.bridge {
+            params["mcpServers"] = json!([bridge.session_server]);
+        }
         if !self.instructions.is_empty() {
             ensure!(
                 init["agentCapabilities"]["_meta"]["antigravity"]["systemPrompt"]["append"] == true,
@@ -206,6 +209,9 @@ impl Worker {
             params["_meta"] = json!({"antigravity":{"systemPrompt":{"append":std::mem::take(&mut self.instructions)}}});
         }
         let session = self.rpc("session/new", params).await?;
+        if let Some(bridge) = &mut self.bridge {
+            bridge.ready().await?;
+        }
         self.session = session["sessionId"]
             .as_str()
             .context("Missing ACP sessionId")?
@@ -448,7 +454,9 @@ impl Pool {
             w.live() && !(w.key == key && w.worker.state.same_completion(&worker.state))
         });
         let parked = worker.state.parked();
-        let ttl = if !scoped {
+        // Auto-approved calls skip ACP permission and are already on agy's
+        // three-minute MCP clock. Retire them before a timeout can run ahead.
+        let ttl = if !scoped || worker.state.mcp_in_flight() {
             Duration::from_secs(155)
         } else if parked {
             PARKED_TTL

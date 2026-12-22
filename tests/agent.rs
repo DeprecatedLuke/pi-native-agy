@@ -27,8 +27,12 @@ use uuid::Uuid;
 
 const CLOUD_MODEL: &str = "gemini-4-neon-high";
 const WARNING: &str = "\u{26a0}\u{fe0f} The cached reading may be stale.";
+const AGENT: &str = "enable-customization-kind-agent";
+const MCP: &str = "enable-customization-kind-mcp";
+const NON_BLOCKING: &str = "enable-mcp-non-blocking-turn-load";
 
 struct Cloud {
+    flags: &'static [&'static str],
     requests: Vec<Value>,
     reply: Box<dyn Fn(usize) -> Response + Send>,
 }
@@ -89,10 +93,12 @@ async fn cloud_code(State(cloud): State<Arc<Mutex<Cloud>>>, uri: Uri, body: Byte
                 "model":"MODEL_PLACEHOLDER_M532", "apiProvider":"API_PROVIDER_GOOGLE_GEMINI"
             }}
         })).into_response(),
-        "/v1internal:listExperiments" => Json(json!({"flags":[
-            {"name":"enable-customization-kind-agent","boolValue":true},
-            {"name":"enable-customization-kind-mcp","boolValue":true}
-        ]})).into_response(),
+        "/v1internal:listExperiments" => {
+            let flags: Vec<_> = cloud.lock().unwrap().flags.iter()
+                .map(|name| json!({"name":name,"boolValue":true}))
+                .collect();
+            Json(json!({"flags":flags})).into_response()
+        }
         "/v1internal:streamGenerateContent" => {
             let mut envelope: Value = serde_json::from_slice(&body).unwrap();
             if envelope["requestType"] != "custom_agent" {
@@ -131,6 +137,7 @@ impl Gateway {
         configure: impl FnOnce(&mut Command, u16),
     ) -> Result<Self> {
         let cloud = Arc::new(Mutex::new(Cloud {
+            flags: &[AGENT, MCP],
             requests: Vec::new(),
             reply: Box::new(reply),
         }));
@@ -226,38 +233,65 @@ impl Gateway {
         } else {
             ("done", "message")
         };
-        assert_eq!(done["type"], kind, "{done}");
-        assert_eq!(done["reason"], reason, "{done}");
+        anyhow::ensure!(
+            done["type"] == kind && done["reason"] == reason,
+            "expected {kind}/{reason}, got {done}"
+        );
         let message = done[field].take();
         assert_eq!(message["stopReason"], reason);
         let mut text = String::new();
+        let mut arguments = String::new();
         let mut blocks = Vec::new();
-        for mut event in events {
+        for event in events {
+            let partial = event["partial"]["content"]
+                .as_array()
+                .context("missing partial")?;
             if reason == "stop" {
                 assert!(
                     !event["type"].as_str().unwrap().starts_with("toolcall_"),
                     "{event}"
                 );
                 assert!(
-                    event["partial"]["content"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .all(|b| b["type"] != "toolCall"),
+                    partial.iter().all(|b| b["type"] != "toolCall"),
                     "executable call in snapshot: {event}"
                 );
             }
             match event["type"].as_str() {
                 Some("text_delta") => text.push_str(event["delta"].as_str().unwrap()),
                 Some("text_end") => {
+                    assert_eq!(event["content"], text, "text_end disagrees with deltas");
                     blocks.push(json!({"type":"text","text":std::mem::take(&mut text)}));
                 }
-                Some("toolcall_end") => blocks.push(event["toolCall"].take()),
+                Some("toolcall_delta") => arguments.push_str(event["delta"].as_str().unwrap()),
+                Some("toolcall_end") => {
+                    assert_eq!(
+                        serde_json::from_str::<Value>(&arguments)?,
+                        event["toolCall"]["arguments"],
+                        "toolcall_end disagrees with deltas"
+                    );
+                    arguments.clear();
+                    blocks.push(event["toolCall"].clone());
+                }
                 Some("done" | "error") => panic!("intermediate terminal event: {event}"),
                 _ => {}
             }
+            // Partial snapshots are consumed immediately, even if a later event
+            // replaces the text or drops the entire block from the final answer.
+            let open = partial
+                .strip_prefix(blocks.as_slice())
+                .with_context(|| format!("changed completed block: {event}"))?;
+            match event["type"].as_str() {
+                Some("text_start" | "text_delta") => {
+                    assert_eq!(open, [json!({"type":"text","text":text})], "{event}");
+                }
+                Some("toolcall_start" | "toolcall_delta") => {
+                    assert!(matches!(open, [b] if b["type"] == "toolCall"), "{event}");
+                }
+                _ => assert!(open.is_empty(), "uncommitted content: {event}"),
+            }
         }
         assert!(text.is_empty(), "missing text_end: {text}");
+        assert!(arguments.is_empty(), "missing toolcall_end: {arguments}");
         assert_eq!(message["content"], Value::Array(blocks));
         Ok(message)
     }
@@ -569,7 +603,7 @@ fn answer_tool(
 ) -> Result<String> {
     let id = message["content"][0]["id"]
         .as_str()
-        .context("missing call id")?
+        .with_context(|| format!("expected {name} call first: {}", message["content"]))?
         .to_owned();
     assert!(!id.is_empty());
     assert_eq!(
@@ -987,6 +1021,15 @@ async fn check_aliases(
     options: impl Fn(usize) -> Value,
     cases: &[ToolCase],
 ) -> Result<()> {
+    check_aliases_with_flags(tools, options, cases, &[AGENT, MCP]).await
+}
+
+async fn check_aliases_with_flags(
+    tools: Vec<Value>,
+    options: impl Fn(usize) -> Value,
+    cases: &[ToolCase],
+    flags: &'static [&'static str],
+) -> Result<()> {
     let mut context =
         json!({"tools":tools,"messages":[{"role":"user","content":"Update the project."}]});
     let calls: Vec<_> = cases
@@ -1003,11 +1046,21 @@ async fn check_aliases(
         None => text_response("Project updated."),
     })
     .await?;
+    g.cloud.lock().unwrap().flags = flags;
 
     let mut ids = std::collections::HashSet::new();
     for (i, (alias, _, name, args)) in cases.iter().enumerate() {
-        let message = g.turn_with_options(&context, "toolUse", options(i)).await?;
-        let id = answer_tool(&mut context, message, name, args, &format!("result {i}"))?;
+        let message = g.turn_with_options(&context, "toolUse", options(i)).await;
+        // A late MCP load can yield a clean stop after skipping every call.
+        // Check the menu that the model actually saw before accepting the turn.
+        {
+            let cloud = g.cloud.lock().unwrap();
+            if let Some(request) = cloud.requests.get(i) {
+                check_declarations(request, cases);
+            }
+            assert_eq!(cloud.requests.len(), i + 1, "{alias}: {message:?}");
+        }
+        let id = answer_tool(&mut context, message?, name, args, &format!("result {i}"))?;
         assert!(ids.insert(id), "reused omp id for {alias}");
     }
     let answer = g
@@ -1016,9 +1069,7 @@ async fn check_aliases(
     let requests = g.finish_session().await?;
     assert_eq!(answer["content"][0]["text"], "Project updated.");
     assert_eq!(requests.len(), cases.len() + 1);
-    for request in &requests {
-        check_declarations(request, cases);
-    }
+    check_declarations(&requests[cases.len()], cases);
     for (i, (alias, args, ..)) in cases.iter().enumerate() {
         let name = format!("mcp_ide-tools_{alias}");
         let next = &requests[i + 1];
@@ -1112,6 +1163,32 @@ fn read_cases() -> [ToolCase; 3] {
 
 fn force_read() -> Value {
     json!({"toolChoice":{"type":"function","name":"read"}})
+}
+
+#[tokio::test]
+async fn mcp_first_read_with_non_blocking_turn_load() -> Result<()> {
+    let read = client_tool("read", json!({"path":{"type":"string"}}), &["path"]);
+    check_aliases_with_flags(
+        vec![read],
+        |_| json!({}),
+        &read_cases(),
+        &[AGENT, MCP, NON_BLOCKING],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn mcp_first_read_without_mcp_customization_reports_an_error_instead_of_text() -> Result<()> {
+    let g = Gateway::start(|_| text_response("The file is empty.")).await?;
+    g.cloud.lock().unwrap().flags = &[AGENT];
+    let read = client_tool("read", json!({"path":{"type":"string"}}), &["path"]);
+    let context = json!({"tools":[read],"messages":[{"role":"user","content":"Read a.ts."}]});
+    let error = g.turn(&context, "error").await?;
+    g.finish().await?;
+    assert_eq!(error["content"], json!([]));
+    let message = error["errorMessage"].as_str().context("missing error")?;
+    assert!(message.contains("MCP"), "{error}");
+    Ok(())
 }
 
 #[tokio::test]

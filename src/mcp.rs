@@ -76,6 +76,8 @@ pub struct Bridge {
     server: JoinHandle<()>,
     tools: watch::Sender<Inventory>,
     listed: watch::Receiver<Option<Inventory>>,
+    agent_listed: watch::Receiver<Option<Inventory>>,
+    pub session_server: Value,
     pub routes: HashMap<String, Route>,
 }
 
@@ -110,28 +112,47 @@ impl Bridge {
             let program = std::env::current_exe()?;
             (program, path)
         };
+        // session/new preloads the server before the first model request, even
+        // when agy loads agent customizations in the background. 1.5 also
+        // requires the same name in the agent's own allowlist.
+        let args = json!(["--mcp", socket]);
+        let session_server = json!({"name":SERVER_NAME,"command":program,"args":args,"env":[]});
         let program = serde_json::to_string(&program)?;
-        let args = serde_json::to_string(&json!(["--mcp", socket]))?;
-        // The CLI defaults to a 180 s tool timeout. It must not start a new
-        // generation with a timeout error while omp still owns the call.
-        let timeout = crate::acp::PARKED_TTL.as_secs() + 60;
         agent.push_str(&format!(
-            "mcpServers:\n  - name: {SERVER_NAME}\n    command: {program}\n    args: {args}\n    timeoutSeconds: {timeout}\n\
-             ---\nUse the client's {TOOL_PREFIX} tools for workspace actions. The workspace is managed by the client.\n"
+            "mcpServers:\n  - name: {SERVER_NAME}\n    command: {program}\n    args: {args}\n"
         ));
         let agents = dir.join(".agents/agents");
         fs::create_dir_all(&agents)?;
+        // Even a disabled agent MCP feature completes the ACP preload, then
+        // strips the tools. Only the agent can start this empty inventory.
+        let probe = UnixListener::bind(agents.join("check.sock"))?;
+        if !definitions.is_empty() {
+            let path = socket.with_file_name(".agents").join("agents/check.sock");
+            let check_args = json!(["--mcp", path]);
+            agent.push_str(&format!(
+                "  - name: pi-check\n    command: {program}\n    args: {check_args}\n"
+            ));
+        }
+        agent.push_str(&format!(
+            "---\nUse the client's {TOOL_PREFIX} tools for workspace actions. The workspace is managed by the client.\n"
+        ));
+        let (agent_ready, agent_listed) = watch::channel(None);
         fs::write(agents.join("pi-native-agy.md"), agent)?;
         let (tx, calls) = mpsc::channel(16);
         let (tools, current) = watch::channel(inventory(definitions));
         let (ready, listed) = watch::channel(None);
         let server = tokio::spawn(async move {
             let mut tasks = JoinSet::new();
+            let (empty, _) = watch::channel(inventory(&[]));
             loop {
                 tokio::select! {
                     result = listener.accept() => {
                         let Ok((conn,_))=result else {break};
                         if tasks.len()<4 {tasks.spawn(serve(conn,current.clone(),tx.clone(),ready.clone()));}
+                    },
+                    result = probe.accept() => {
+                        let Ok((conn,_))=result else {break};
+                        if tasks.len()<4 {tasks.spawn(serve(conn,empty.subscribe(),tx.clone(),agent_ready.clone()));}
                     },
                     _=tasks.join_next(), if !tasks.is_empty()=>(),
                 }
@@ -142,29 +163,45 @@ impl Bridge {
             server,
             tools,
             listed,
+            agent_listed,
+            session_server,
             routes,
         })
     }
 
-    pub fn check_ready(&self) -> Result<()> {
-        ensure!(
-            self.listed.borrow().is_some(),
-            "agy did not load the pi-native-agy agent and its MCP tools; check custom agent and MCP availability"
-        );
+    pub async fn check_agent(&mut self) -> Result<()> {
+        if !self.routes.is_empty() {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                self.agent_listed.wait_for(Option::is_some),
+            )
+            .await
+            .context("agy did not enable MCP tools for the pi-native-agy agent; check MCP customization availability")?
+            .context("MCP bridge stopped")?;
+        }
+        Ok(())
+    }
+
+    pub async fn ready(&mut self) -> Result<()> {
+        let current = self.tools.borrow().clone();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            self.listed
+                .wait_for(|seen| seen.as_ref().is_some_and(|v| Arc::ptr_eq(v, &current))),
+        )
+        .await
+        .context("agy did not preload the requested MCP tool list")?
+        .context("MCP bridge stopped")?;
         Ok(())
     }
 
     // Keep the tool reply parked until agy has fetched the expanded menu.
     // Only one worker owns the connection and can change its inventory.
     pub async fn expand(&mut self, definitions: &[Tool]) -> Result<()> {
-        let next = inventory(definitions);
         self.tools
-            .send(next.clone())
+            .send(inventory(definitions))
             .context("MCP bridge stopped")?;
-        self.listed
-            .wait_for(|seen| seen.as_ref().is_some_and(|v| Arc::ptr_eq(v, &next)))
-            .await
-            .context("MCP disconnected during tool refresh")?;
+        self.ready().await?;
         self.routes
             .extend(definitions.iter().map(|d| (d.name.clone(), d.route)));
         Ok(())
