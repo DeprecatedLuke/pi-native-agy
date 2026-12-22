@@ -1,31 +1,27 @@
-use crate::{
-    Grant,
-    acp::Pool,
-    now_ms,
-    relay::Route,
-    request::{Input, signature},
-    upstream,
-    usage::Usage,
-};
-use anyhow::{Context, Result, bail, ensure};
-use axum::response::sse::Event;
-use futures_util::TryStreamExt;
-use reqwest::{Client, StatusCode};
+use crate::{acp::Pool, now_ms, request::Input, usage::Usage};
+use anyhow::{Context, Result, bail};
+use axum::{http::StatusCode, response::sse::Event};
 use serde_json::{Value, json};
-use std::{
-    collections::{HashMap, HashSet},
-    convert::Infallible,
-    time::Duration,
+use std::{convert::Infallible, time::Duration};
+use tokio::{sync::mpsc, time::Instant};
+
+#[cfg(debug_assertions)]
+use {
+    crate::{
+        request::signature,
+        upstream::{self, Route},
+    },
+    anyhow::ensure,
+    futures_util::TryStreamExt,
+    reqwest::Client,
+    std::collections::{HashMap, HashSet},
+    tokio::io::{AsyncBufReadExt, BufReader},
+    tokio_util::io::StreamReader,
+    uuid::Uuid,
 };
-use tokio::{
-    io::{AsyncBufReadExt, BufReader},
-    sync::mpsc,
-    time::Instant,
-};
-use tokio_util::io::StreamReader;
-use uuid::Uuid;
 
 type Sender = mpsc::Sender<Result<Event, Infallible>>;
+#[cfg(debug_assertions)]
 const MAX_SEGMENTS: usize = 32;
 const FLUSH_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -37,6 +33,7 @@ struct WireEvent<'a> {
     partial: Option<&'a Value>,
 }
 
+#[cfg(debug_assertions)]
 enum Finish {
     Stop,
     Length,
@@ -44,20 +41,23 @@ enum Finish {
     Malformed(String),
 }
 
-struct Turn<'a> {
+pub struct Turn<'a> {
     tx: Option<&'a Sender>,
-    message: Value,
-    started: Instant,
+    pub message: Value,
+    pub started: Instant,
     open: Option<&'static str>,
     sent: usize,
-    flush_at: Option<Instant>,
-    usage: Usage,
-    price: &'a Value,
-    hide_thinking: bool,
+    pub flush_at: Option<Instant>,
+    pub usage: Usage,
+    pub price: &'a Value,
+    pub hide_thinking: bool,
     // Everything from the first call onwards is private until the upstream
     // commits the turn. Even a partial snapshot can trigger early dispatch.
+    #[cfg(debug_assertions)]
     staged: Vec<Value>,
+    #[cfg(debug_assertions)]
     calls: HashMap<String, usize>,
+    #[cfg(debug_assertions)]
     last_call: Option<usize>,
 }
 
@@ -76,7 +76,7 @@ impl Turn<'_> {
         Ok(())
     }
 
-    async fn flush(&mut self) -> Result<()> {
+    pub async fn flush(&mut self) -> Result<()> {
         self.flush_at = None;
         let Some(kind) = self.open else { return Ok(()) };
         let i = self.message["content"].as_array().unwrap().len() - 1;
@@ -91,7 +91,7 @@ impl Turn<'_> {
         Ok(())
     }
 
-    async fn close_block(&mut self) -> Result<()> {
+    pub async fn close_block(&mut self) -> Result<()> {
         self.flush().await?;
         if let Some(kind) = self.open.take() {
             let i = self.message["content"].as_array().unwrap().len() - 1;
@@ -100,7 +100,7 @@ impl Turn<'_> {
         Ok(())
     }
 
-    async fn publish(&mut self, mut block: Value) -> Result<()> {
+    pub async fn publish(&mut self, mut block: Value) -> Result<()> {
         let kind = match block["type"].as_str() {
             Some("thinking") => "thinking",
             Some("text") => "text",
@@ -161,7 +161,10 @@ impl Turn<'_> {
         }
         Ok(())
     }
+}
 
+#[cfg(debug_assertions)]
+impl Turn<'_> {
     fn stage_call(&mut self, call: &Value, sig: Option<&str>) -> Result<()> {
         ensure!(
             call["willContinue"] != true && call.get("partialArgs").is_none(),
@@ -449,7 +452,6 @@ impl Turn<'_> {
 
 pub async fn run(
     pool: &Pool,
-    grant: Option<Grant>,
     model: Value,
     input: Input,
     session: String,
@@ -464,8 +466,11 @@ pub async fn run(
         flush_at: None,
         price: &model["cost"],
         hide_thinking: input.hide_thinking,
+        #[cfg(debug_assertions)]
         staged: Vec::new(),
+        #[cfg(debug_assertions)]
         calls: HashMap::new(),
+        #[cfg(debug_assertions)]
         last_call: None,
         message: json!({"role":"assistant","content":[],"api":model["api"],"provider":model["provider"],
             "model":model["id"],"usage":usage.snapshot(&model["cost"]),"stopReason":"stop","timestamp":now_ms()}),
@@ -473,23 +478,19 @@ pub async fn run(
     };
     let generated: Result<()> = async {
         turn.emit(json!({"type":"start"})).await?;
-        let route = pool
-            .route(
-                grant.as_ref(),
-                &session,
-                model["id"].as_str().unwrap(),
-                &input.effort,
-            )
-            .await?;
-        let mut route = route.apply(input.body)?;
-        if input.hide_thinking
-            && let Some(cfg) = route
-                .envelope
-                .pointer_mut("/request/generationConfig/thinkingConfig")
-        {
-            cfg["includeThoughts"] = json!(false);
+        let _permit = pool
+            .slots
+            .try_acquire()
+            .context("All agy dispatchers are busy")
+            .context(StatusCode::SERVICE_UNAVAILABLE)?;
+        let id = model["id"].as_str().context("Missing catalog ID")?;
+        #[cfg(debug_assertions)]
+        if let Some(port) = pool.wire_port {
+            let (client, route) =
+                upstream::fixture(pool, port, &session, id, input.body, &input.effort).await?;
+            return turn.generate(&client, route, input.accept_empty).await;
         }
-        turn.generate(&pool.client, route, input.accept_empty).await
+        crate::agent::run(pool, &session, id, input, &mut turn).await
     }
     .await;
     turn.message["duration"] = json!(turn.started.elapsed().as_millis());

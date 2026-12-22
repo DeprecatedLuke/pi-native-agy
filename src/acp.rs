@@ -1,16 +1,14 @@
-use crate::{
-    Grant, now_ms,
-    relay::{Relay, Route},
-};
+use crate::{agent, mcp::Bridge};
 use anyhow::{Context, Result, bail, ensure};
-use reqwest::{Client, StatusCode};
+use axum::http::StatusCode;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+#[cfg(debug_assertions)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::{
     collections::VecDeque,
     fs,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
-    path::{Path, PathBuf},
+    os::unix::fs::PermissionsExt,
+    path::PathBuf,
     process::Stdio,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -23,32 +21,29 @@ use tokio::{
     time::timeout,
 };
 
-struct Worker {
+pub struct Worker {
     process: Child,
     stdin: ChildStdin,
-    lines: Lines<BufReader<ChildStdout>>,
-    relay: Relay,
+    pub lines: Lines<BufReader<ChildStdout>>,
+    pub bridge: Option<Bridge>,
+    pub state: agent::State,
+    instructions: String,
     dir: TempDir,
-    session: String,
-    notice: String,
-    serial: u32,
+    pub profile: Option<PathBuf>,
+    pub session: String,
+    pub serial: u32,
 }
 
 impl Worker {
-    async fn launch(pool: &Pool, grant: Option<&Grant>) -> Result<Self> {
+    pub fn launch(pool: &Pool, tools: Option<&[Value]>, instructions: String) -> Result<Self> {
         let dir = tempfile::Builder::new()
             .prefix("pi-native-agy-")
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir()?;
-        let relay = Relay::start(pool.client.clone(), pool.origin.clone()).await?;
+        let bridge = tools.map(|t| Bridge::install(dir.path(), t)).transpose()?;
         let mut cmd = Command::new(&pool.binary);
         cmd.arg("acp")
-            .arg("--cloud_code_endpoint")
-            .arg(&relay.endpoint)
-            .args([
-                "--disable-telemetry",
-                "--include-default-customizations=false",
-            ])
+            .arg("--include-default-customizations=false")
             .env_remove("PI_NATIVE_AGY_TOKEN")
             .env("AGY_CLI_DISABLE_AUTO_UPDATE", "1")
             .current_dir(dir.path())
@@ -56,13 +51,17 @@ impl Worker {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        if let Some(grant) = grant {
-            let file = token_file(dir.path());
+        if bridge.is_some() {
+            cmd.args(["--agent", "pi-native-agy"]);
+        }
+        // The release binary never reads, stages or forwards a CLI credential.
+        // Only loopback tests construct a synthetic profile.
+        #[cfg(debug_assertions)]
+        if let Some(port) = pool.wire_port.or(pool.acp_fixture_port) {
+            let file = dir.path().join("antigravity-cli/antigravity-oauth-token");
             fs::create_dir(file.parent().unwrap())?;
-            let expiry = time::OffsetDateTime::from_unix_timestamp_nanos(
-                i128::from(grant.expires_at) * 1_000_000,
-            )?
-            .format(&time::format_description::well_known::Rfc3339)?;
+            let expiry = (time::OffsetDateTime::now_utc() + time::Duration::hours(1))
+                .format(&time::format_description::well_known::Rfc3339)?;
             let sink = fs::OpenOptions::new()
                 .create_new(true)
                 .write(true)
@@ -72,17 +71,30 @@ impl Worker {
                 sink,
                 &json!({
                     "auth_method": "consumer",
-                    "token": {"access_token": grant.token, "token_type": "Bearer", "expiry": expiry}
+                    "token": {"access_token": uuid::Uuid::new_v4().to_string(), "token_type": "Bearer", "expiry": expiry}
                 }),
             )?;
-            cmd.arg("--gemini-dir")
+            cmd.arg("--cloud_code_endpoint")
+                .arg(format!("http://127.0.0.1:{port}"))
+                .arg("--disable-telemetry")
+                .arg("--gemini-dir")
                 .arg(dir.path())
                 .env_clear()
                 .env("HOME", dir.path())
+                .env("HTTPS_PROXY", "http://127.0.0.1:1")
+                .env("HTTP_PROXY", "http://127.0.0.1:1")
+                .env("NO_PROXY", "127.0.0.1,localhost")
                 .env("SSH_TTY", "pi-native-agy")
                 .env("PATH", std::env::var_os("PATH").unwrap_or_default())
                 .env("AGY_CLI_DISABLE_AUTO_UPDATE", "1");
         }
+        let profile = std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".gemini"));
+        #[cfg(debug_assertions)]
+        let profile = if pool.wire_port.is_some() || pool.acp_fixture_port.is_some() {
+            Some(dir.path().to_owned())
+        } else {
+            profile
+        };
         let mut process = cmd
             .spawn()
             .context("Cannot start agy acp; install agy or set PI_NATIVE_AGY_BIN")?;
@@ -93,14 +105,16 @@ impl Worker {
             stdin,
             lines,
             dir,
-            relay,
+            profile,
+            bridge,
+            instructions,
+            state: agent::State::default(),
             session: String::new(),
             serial: 0,
-            notice: String::new(),
         })
     }
 
-    async fn send(&mut self, msg: Value) -> Result<()> {
+    pub async fn send(&mut self, msg: Value) -> Result<()> {
         let mut bytes = serde_json::to_vec(&msg)?;
         bytes.push(b'\n');
         self.stdin.write_all(&bytes).await?;
@@ -123,15 +137,6 @@ impl Worker {
                     reply["jsonrpc"] = json!("2.0");
                     reply["id"] = msg["id"].take();
                     self.send(reply).await?;
-                } else if method == "session/update"
-                    && msg["params"]["update"]["sessionUpdate"] == "agent_message_chunk"
-                    && let Some(text) = msg["params"]["update"]["content"]["text"].as_str()
-                {
-                    self.notice.push_str(text);
-                    ensure!(
-                        self.notice.len() <= 1024 * 1024,
-                        "ACP diagnostic exceeded 1 MiB"
-                    );
                 }
                 continue;
             }
@@ -151,27 +156,27 @@ impl Worker {
     }
 
     async fn initialize(&mut self) -> Result<Value> {
-        self.rpc(
-            "initialize",
-            json!({
-                "protocolVersion": 1,
-                "clientCapabilities": {
-                    "terminal": false,
-                    "fs": {"readTextFile": false, "writeTextFile": false}
-                }
-            }),
-        )
-        .await?;
-        let session = self
+        let init = self
             .rpc(
-                "session/new",
-                json!({"cwd":self.dir.path(),"mcpServers":[]}),
+                "initialize",
+                json!({
+                    "protocolVersion": 1,
+                    "clientCapabilities": {
+                        "terminal": false,
+                        "fs": {"readTextFile": false, "writeTextFile": false}
+                    }
+                }),
             )
             .await?;
-        let file = token_file(self.dir.path());
-        if file.exists() {
-            fs::remove_file(file)?;
+        let mut params = json!({"cwd":self.dir.path(),"mcpServers":[]});
+        if !self.instructions.is_empty() {
+            ensure!(
+                init["agentCapabilities"]["_meta"]["antigravity"]["systemPrompt"]["append"] == true,
+                "This agy build does not support ACP prompt extensions"
+            );
+            params["_meta"] = json!({"antigravity":{"systemPrompt":{"append":std::mem::take(&mut self.instructions)}}});
         }
+        let session = self.rpc("session/new", params).await?;
         self.session = session["sessionId"]
             .as_str()
             .context("Missing ACP sessionId")?
@@ -198,7 +203,7 @@ impl Worker {
         Ok(session)
     }
 
-    async fn configure(&mut self, model: &str, effort: &str) -> Result<()> {
+    pub async fn configure(&mut self, model: &str, effort: &str) -> Result<()> {
         let session = self.initialize().await?;
         let models = option(&session, "model").unwrap();
         let value = select_model(models, model, effort)
@@ -275,25 +280,8 @@ impl Worker {
         }
         Ok(roster)
     }
-
-    async fn dispatch(&mut self, model: &str, effort: &str) -> Result<Route> {
-        if self.session.is_empty() {
-            self.configure(model, effort).await?;
-        }
-        self.notice.clear();
-        let marker = self.relay.begin();
-        self.rpc(
-            "session/prompt",
-            json!({"sessionId":self.session,"prompt":[{"type":"text","text":marker}]}),
-        )
-        .await?;
-        self.relay.take(&self.notice)
-    }
 }
 
-fn token_file(dir: &Path) -> PathBuf {
-    dir.join("antigravity-cli/antigravity-oauth-token")
-}
 fn option<'a>(result: &'a Value, name: &str) -> Option<&'a Value> {
     result["configOptions"]
         .as_array()?
@@ -341,25 +329,26 @@ struct Idle {
     worker: Worker,
 }
 pub struct Pool {
-    pub client: Client,
-    origin: String,
+    #[cfg(debug_assertions)]
+    pub wire_port: Option<u16>,
+    #[cfg(debug_assertions)]
+    acp_fixture_port: Option<u16>,
     binary: PathBuf,
-    slots: Semaphore,
+    pub slots: Semaphore,
     idle: Arc<Mutex<VecDeque<Idle>>>,
 }
 
 impl Pool {
-    pub fn new(binary: PathBuf, origin: String) -> Result<Self> {
+    pub fn new(
+        binary: PathBuf,
+        #[cfg(debug_assertions)] wire_port: Option<u16>,
+        #[cfg(debug_assertions)] acp_fixture_port: Option<u16>,
+    ) -> Result<Self> {
         let binary = if binary.is_relative() && binary.components().count() > 1 {
             binary.canonicalize()?
         } else {
             binary
         };
-        let client = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(15))
-            .read_timeout(Duration::from_secs(300))
-            .build()?;
         let idle = Arc::new(Mutex::new(VecDeque::<Idle>::new()));
         let weak = Arc::downgrade(&idle);
         tokio::spawn(async move {
@@ -372,93 +361,49 @@ impl Pool {
             }
         });
         Ok(Self {
-            client,
-            origin,
+            #[cfg(debug_assertions)]
+            wire_port,
+            #[cfg(debug_assertions)]
+            acp_fixture_port,
             binary,
             slots: Semaphore::new(12),
             idle,
         })
     }
 
-    pub async fn catalog(&self, grant: Option<&Grant>, manifest: &[Value]) -> Result<Vec<Value>> {
+    pub async fn catalog(&self, manifest: &[Value]) -> Result<Vec<Value>> {
         let _slot = self
             .slots
             .try_acquire()
             .context(StatusCode::SERVICE_UNAVAILABLE)?;
-        let mut worker = Worker::launch(self, grant).await?;
-        let result = timeout(Duration::from_secs(60), worker.catalog(manifest))
+        let mut worker = Worker::launch(self, None, String::new())?;
+        timeout(Duration::from_secs(60), worker.catalog(manifest))
             .await
-            .context(StatusCode::GATEWAY_TIMEOUT)?;
-        if let Some(status) = worker.relay.status() {
-            return Err(anyhow::anyhow!("agy account discovery failed").context(status));
-        }
-        result
+            .context(StatusCode::GATEWAY_TIMEOUT)?
     }
 
-    pub async fn route(
-        &self,
-        grant: Option<&Grant>,
-        session: &str,
-        model: &str,
-        effort: &str,
-    ) -> Result<Route> {
-        let _slot = self
-            .slots
-            .try_acquire()
-            .context("All agy dispatchers are busy")
-            .context(StatusCode::SERVICE_UNAVAILABLE)?;
-        let key: [u8; 32] = Sha256::digest(serde_json::to_vec(&(
-            grant.map(|g| &g.token),
-            session,
-            model,
-            effort,
-        ))?)
-        .into();
-        // No mutex crosses an await. Overlapping requests cannot steal each
-        // other's marker, even when they share an omp session id.
-        let cached = {
-            let mut q = self.idle.lock().unwrap();
-            q.iter()
-                .position(|w| w.key == key)
-                .and_then(|i| q.remove(i))
-        };
-        let mut worker = if let Some(mut w) = cached
-            && w.until > Instant::now()
-            && w.worker.process.try_wait()?.is_none()
-        {
-            w.worker
-        } else {
-            Worker::launch(self, grant).await?
-        };
-        let result = timeout(Duration::from_secs(60), worker.dispatch(model, effort)).await;
-        let route = match result {
-            Ok(Ok(r)) => r,
-            _ if worker.relay.status().is_some() => {
-                return Err(anyhow::anyhow!("agy account discovery failed")
-                    .context(worker.relay.status().unwrap()));
-            }
-            Ok(Err(e)) => return Err(e),
-            Err(_) => {
-                return Err(anyhow::anyhow!("agy negotiation timed out")
-                    .context(StatusCode::GATEWAY_TIMEOUT));
-            }
-        };
-        // The lease is over before inference starts. No ACP call ever waits for
-        // a user tool, and anonymous side requests don't pin a process.
-        if !session.is_empty() && worker.serial < 68 {
-            let mut q = self.idle.lock().unwrap();
-            if !q.iter().any(|w| w.key == key) {
-                if q.len() >= 6 {
-                    q.pop_front();
-                }
-                let ttl = grant.map_or(180_000, |g| (g.expires_at - now_ms()).clamp(0, 180_000));
-                q.push_back(Idle {
-                    key,
-                    worker,
-                    until: Instant::now() + Duration::from_millis(ttl as u64),
-                });
-            }
+    // Check out the whole conversation atomically. A parallel request never
+    // writes to a prompt or consumes a tool reply owned by another request.
+    pub fn take(&self, key: [u8; 32], matches: impl Fn(&Worker) -> bool) -> Option<Worker> {
+        let mut q = self.idle.lock().unwrap();
+        let i = q
+            .iter()
+            .rposition(|w| w.key == key && w.until > Instant::now() && matches(&w.worker))?;
+        let mut entry = q.remove(i)?;
+        matches!(entry.worker.process.try_wait(), Ok(None)).then_some(entry.worker)
+    }
+
+    pub fn put(&self, key: [u8; 32], worker: Worker) {
+        let mut q = self.idle.lock().unwrap();
+        if q.len() >= 12 {
+            let i = q.iter().position(|w| !w.worker.state.parked()).unwrap_or(0);
+            q.remove(i);
         }
-        Ok(route)
+        let ttl = if worker.state.parked() { 155 } else { 180 };
+        q.push_back(Idle {
+            key,
+            worker,
+            until: Instant::now() + Duration::from_secs(ttl),
+        });
     }
 }

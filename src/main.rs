@@ -1,7 +1,10 @@
 mod acp;
-mod relay;
+mod agent;
+mod mcp;
+mod prompt;
 mod request;
 mod stream;
+#[cfg(debug_assertions)]
 mod upstream;
 mod usage;
 
@@ -9,14 +12,12 @@ use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response, Sse, sse::KeepAlive},
     routing::{get, post},
 };
-use base64::{Engine, engine::general_purpose::STANDARD};
 use clap::Parser;
-use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     io::{self, Read, Write},
@@ -27,7 +28,6 @@ use std::{
 };
 use tokio::{
     net::{TcpListener, UnixListener},
-    process::Command,
     signal::unix::{SignalKind, signal},
     sync::mpsc,
 };
@@ -37,72 +37,34 @@ use tokio_stream::wrappers::ReceiverStream;
 #[command(version, about = "Serve the Antigravity CLI over pi-native HTTP")]
 struct Args {
     /// Private socket for the omp extension. Stop on stdin EOF.
-    #[arg(long,conflicts_with_all=["port","grant_helper"])]
+    #[arg(long, conflicts_with = "port")]
     child: bool,
     /// Listen on 127.0.0.1 (default 8791). Requires PI_NATIVE_AGY_TOKEN.
     #[arg(long)]
     port: Option<u16>,
-    /// Executable returning {token, expiresAt} on stdout. Otherwise use agy's own login.
-    #[arg(long)]
-    grant_helper: Option<PathBuf>,
+    /// Internal stdio transport for the CLI's per-session MCP server.
+    #[arg(long, hide = true)]
+    mcp: Option<PathBuf>,
     #[arg(long, env = "PI_NATIVE_AGY_BIN", default_value = "agy")]
     agy: PathBuf,
-    /// Offline development: use a loopback Cloud Code fixture with a synthetic grant.
+    /// Test the low-level SSE decoder against a loopback wire fixture.
     #[cfg(debug_assertions)]
-    #[arg(long,conflicts_with_all=["child","grant_helper"])]
+    #[arg(long, conflicts_with_all=["child","acp_fixture_port"])]
     fixture_port: Option<u16>,
+    /// Test the complete ACP agent with an isolated, synthetic CLI login.
+    #[cfg(debug_assertions)]
+    #[arg(long, conflicts_with = "child")]
+    acp_fixture_port: Option<u16>,
 }
 
 struct App {
     pool: acp::Pool,
     models: Vec<Value>,
     token: Option<String>,
-    helper: Option<PathBuf>,
-    offline: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Grant {
-    token: String,
-    expires_at: i64,
 }
 
 fn now_ms() -> i64 {
     (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
-}
-
-impl App {
-    async fn grant(&self, headers: &HeaderMap, session: &str) -> Result<Option<Grant>> {
-        let bytes = if self.offline {
-            return Ok(Some(Grant {
-                token: "loopback-fixture".into(),
-                expires_at: now_ms() + 3_600_000,
-            }));
-        } else if self.token.is_none() {
-            STANDARD.decode(headers.get("x-agy-grant").context("Missing access grant")?)?
-        } else if let Some(helper) = &self.helper {
-            let output = tokio::time::timeout(
-                Duration::from_secs(30),
-                Command::new(helper)
-                    .env_remove("PI_NATIVE_AGY_TOKEN")
-                    .env("PI_NATIVE_AGY_SESSION", session)
-                    .kill_on_drop(true)
-                    .output(),
-            )
-            .await??;
-            ensure!(output.status.success(), "Credential helper failed");
-            output.stdout
-        } else {
-            return Ok(None);
-        };
-        let grant: Grant = serde_json::from_slice(&bytes)?;
-        ensure!(
-            !grant.token.is_empty() && grant.expires_at > now_ms(),
-            "Expired access grant"
-        );
-        Ok(Some(grant))
-    }
 }
 
 fn error(status: StatusCode, msg: &str) -> Response {
@@ -137,11 +99,8 @@ async fn authorize(
     response
 }
 
-async fn models(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
-    let Ok(grant) = app.grant(&headers, "").await else {
-        return error(StatusCode::UNAUTHORIZED, "Missing or expired agy login");
-    };
-    match app.pool.catalog(grant.as_ref(), &app.models).await {
+async fn models(State(app): State<Arc<App>>) -> Response {
+    match app.pool.catalog(&app.models).await {
         Ok(rows) => Json(json!({"models":rows})).into_response(),
         Err(err) => error(
             err.downcast_ref::<StatusCode>()
@@ -152,11 +111,7 @@ async fn models(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     }
 }
 
-async fn turn(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-    body: axum::body::Bytes,
-) -> Response {
+async fn turn(State(app): State<Arc<App>>, body: axum::body::Bytes) -> Response {
     let Ok(mut req) = serde_json::from_slice::<Value>(&body) else {
         return error(StatusCode::BAD_REQUEST, "Expected a JSON object");
     };
@@ -190,14 +145,8 @@ async fn turn(
     };
     let streaming = req["stream"] != false;
     drop(req);
-    let Ok(grant) = app.grant(&headers, session).await else {
-        return error(
-            StatusCode::UNAUTHORIZED,
-            "Missing or expired agy login; use /login antigravity-cli",
-        );
-    };
     if !streaming {
-        let message = stream::run(&app.pool, grant, model, input, affinity, None).await;
+        let message = stream::run(&app.pool, model, input, affinity, None).await;
         return Json(json!({"message":message})).into_response();
     }
     let (tx, rx) = mpsc::channel(8);
@@ -206,7 +155,7 @@ async fn turn(
         // upstream socket or a checked-out worker still negotiating a turn.
         tokio::select! {
             _=tx.closed()=>(),
-            _=stream::run(&app.pool,grant,model,input,affinity,Some(&tx))=>(),
+            _=stream::run(&app.pool,model,input,affinity,Some(&tx))=>(),
         }
     });
     Sse::new(ReceiverStream::new(rx))
@@ -233,6 +182,9 @@ async fn shutdown(child: bool) {
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<()> {
     let args = Args::parse();
+    if let Some(path) = args.mcp {
+        return mcp::stdio(&path);
+    }
     let token = if args.child {
         None
     } else {
@@ -241,19 +193,16 @@ async fn main() -> Result<()> {
         ensure!(!token.trim().is_empty(), "Empty PI_NATIVE_AGY_TOKEN");
         Some(token.trim().to_owned())
     };
-    #[cfg(debug_assertions)]
-    let fixture = args.fixture_port;
-    #[cfg(not(debug_assertions))]
-    let fixture: Option<u16> = None;
-    let origin = fixture
-        .map(|port| format!("http://127.0.0.1:{port}"))
-        .unwrap_or_else(|| "https://daily-cloudcode-pa.googleapis.com".into());
     let state = Arc::new(App {
-        pool: acp::Pool::new(args.agy, origin)?,
+        pool: acp::Pool::new(
+            args.agy,
+            #[cfg(debug_assertions)]
+            args.fixture_port,
+            #[cfg(debug_assertions)]
+            args.acp_fixture_port,
+        )?,
         models: serde_json::from_str(include_str!("../models.json"))?,
         token,
-        helper: args.grant_helper,
-        offline: fixture.is_some(),
     });
     let app = Router::new()
         .route("/v1/pi/models", get(models))

@@ -1,9 +1,50 @@
-use crate::relay::Route;
+//! Low-level wire regression harness. This module is not compiled in release
+//! builds. It can only address a loopback fixture and has no credentials.
+use crate::acp::{Pool, Worker};
 use anyhow::{Context, Result, ensure};
 use axum::body::Bytes;
 use reqwest::{Client, StatusCode, header::HeaderMap};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::time::{Duration, SystemTime};
+
+pub struct Route {
+    url: String,
+    pub envelope: Value,
+}
+
+pub async fn fixture(
+    pool: &Pool,
+    port: u16,
+    session: &str,
+    model: &str,
+    mut body: Value,
+    effort: &str,
+) -> Result<(Client, Route)> {
+    let key = Sha256::digest(serde_json::to_vec(&(session, model, effort))?).into();
+    let worker = match pool.take(key, |_| true) {
+        Some(w) => w,
+        None => {
+            let mut w = Worker::launch(pool, None, String::new())?;
+            tokio::time::timeout(Duration::from_secs(60), w.configure(model, effort)).await??;
+            w
+        }
+    };
+    body["labels"] = serde_json::json!({"cascade_id":worker.session});
+    if !session.is_empty() {
+        pool.put(key, worker);
+    }
+    let client = Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .read_timeout(Duration::from_secs(300))
+        .build()?;
+    let route = Route {
+        url: format!("http://127.0.0.1:{port}/v1internal:streamGenerateContent?alt=sse"),
+        envelope: serde_json::json!({"model":model,"request":body}),
+    };
+    Ok((client, route))
+}
 
 fn millis(value: &str, scale: f64) -> Option<u64> {
     let n = value.trim().parse::<f64>().ok()? * scale;
@@ -60,12 +101,7 @@ pub async fn post(client: &Client, route: &Route, can_retry: bool) -> Result<req
     let body = Bytes::from(serde_json::to_vec(&route.envelope)?);
     let mut retry = can_retry;
     loop {
-        let res = client
-            .post(&route.url)
-            .headers(route.headers.clone())
-            .body(body.clone())
-            .send()
-            .await?;
+        let res = client.post(&route.url).body(body.clone()).send().await?;
         let status = res.status();
         if status.is_success() {
             ensure!(

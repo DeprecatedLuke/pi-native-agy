@@ -1,0 +1,187 @@
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
+use std::{
+    collections::HashSet,
+    fs, io,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::{UnixListener, UnixStream},
+    sync::{mpsc, oneshot},
+    task::{JoinHandle, JoinSet},
+};
+
+/// A child launched by agy as a stdio MCP server. Neither the session ID nor
+/// any login material needs to cross the command line.
+pub fn stdio(path: &Path) -> Result<()> {
+    // Do not use splice-backed io::copy: blocking on the next socket read
+    // while holding the pipe lock can stall the CLI after a partial read.
+    fn shuttle(mut from: impl io::Read, mut to: impl io::Write) -> io::Result<()> {
+        let mut buf = [0; 16 * 1024];
+        loop {
+            let n = from.read(&mut buf)?;
+            if n == 0 {
+                return Ok(());
+            }
+            to.write_all(&buf[..n])?;
+            to.flush()?;
+        }
+    }
+    let socket = std::os::unix::net::UnixStream::connect(path)?;
+    let mut write = socket.try_clone()?;
+    std::thread::spawn(move || {
+        let _ = shuttle(io::stdin().lock(), &mut write);
+        let _ = write.shutdown(std::net::Shutdown::Both);
+    });
+    shuttle(socket, io::stdout().lock())?;
+    Ok(())
+}
+
+pub struct Call {
+    pub name: String,
+    pub args: Value,
+    pub session: Option<String>,
+    pub reply: oneshot::Sender<Value>,
+}
+
+pub struct Bridge {
+    calls: mpsc::Receiver<Call>,
+    server: JoinHandle<()>,
+    listed: Arc<AtomicBool>,
+    pub names: HashSet<String>,
+}
+
+impl Drop for Bridge {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+impl Bridge {
+    pub fn install(dir: &Path, definitions: &[Value]) -> Result<Self> {
+        let path = dir.join("client.sock");
+        let listener = UnixListener::bind(&path).context("Cannot open private MCP socket")?;
+        let names = definitions
+            .iter()
+            .filter_map(|d| d["name"].as_str().map(str::to_owned))
+            .collect();
+        let tools: Vec<_> = definitions.iter().map(|d| json!({
+            "name":d["name"],"description":d["description"],"inputSchema":d["parametersJsonSchema"],
+            "_meta":{"antigravity/alwaysLoad":true}
+        })).collect();
+        let mut agent = String::from(
+            "---\nname: pi-native-agy\ndescription: Workspace agent for the pi-native client\nmainAgent: true\nsubagent: false\ntools: []\nexcludeDefaultComponents: true\ninheritCustomizations: false\n",
+        );
+        // Linux appends " (deleted)" to current_exe() after a rebuild.
+        // Address the running image so even a parked worker uses its own ABI.
+        #[cfg(target_os = "linux")]
+        let program = format!("/proc/{}/exe", std::process::id());
+        #[cfg(not(target_os = "linux"))]
+        let program = std::env::current_exe()?;
+        let program = serde_json::to_string(&program)?;
+        let args = serde_json::to_string(&json!(["--mcp", path]))?;
+        agent.push_str(&format!(
+            "mcpServers:\n  - name: omp\n    command: {program}\n    args: {args}\n"
+        ));
+        agent.push_str("---\nUse the client's mcp_omp_ tools for workspace actions. The workspace is managed by the client.\n");
+        let agents = dir.join(".agents/agents");
+        fs::create_dir_all(&agents)?;
+        fs::write(agents.join("pi-native-agy.md"), agent)?;
+        let (tx, calls) = mpsc::channel(16);
+        let tools = Arc::new(tools);
+        let listed = Arc::new(AtomicBool::new(false));
+        let ready = listed.clone();
+        let server = tokio::spawn(async move {
+            let mut tasks = JoinSet::new();
+            loop {
+                tokio::select! {
+                    result = listener.accept() => {
+                        let Ok((conn,_))=result else {break};
+                        if tasks.len()<4 {tasks.spawn(serve(conn,tools.clone(),tx.clone(),ready.clone()));}
+                    },
+                    _=tasks.join_next(), if !tasks.is_empty()=>(),
+                }
+            }
+        });
+        Ok(Self {
+            calls,
+            server,
+            listed,
+            names,
+        })
+    }
+
+    pub fn check_ready(&self) -> Result<()> {
+        ensure!(
+            self.listed.load(Ordering::Acquire),
+            "agy did not load the pi-native-agy agent and its MCP tools; check custom agent and MCP availability"
+        );
+        Ok(())
+    }
+
+    pub async fn next(&mut self) -> Result<Call> {
+        self.calls.recv().await.context("MCP bridge stopped")
+    }
+}
+
+async fn serve(
+    conn: UnixStream,
+    tools: Arc<Vec<Value>>,
+    tx: mpsc::Sender<Call>,
+    listed: Arc<AtomicBool>,
+) -> Result<()> {
+    let (read, mut write) = conn.into_split();
+    let mut lines = BufReader::new(read).lines();
+    let mut active = HashSet::new();
+    let mut replies = JoinSet::new();
+    loop {
+        let (id, body) = tokio::select! {
+            value=replies.join_next(), if !replies.is_empty()=>{
+                let Some(Ok((id,Ok(output))))=value else {bail!("MCP call abandoned")};
+                active.remove(&id);
+                (id,json!({"result":output}))
+            },
+            line=lines.next_line()=>{
+                let Some(line)=line? else {return Ok(())};
+                ensure!(line.len()<=32*1024*1024,"MCP frame too large");
+                let mut msg:Value=serde_json::from_str(&line)?;
+                let id=msg["id"].take();
+                if id.is_null(){continue;}
+                let p=&msg["params"];
+                let body=match msg["method"].as_str(){
+                    Some("initialize")=>json!({"result":{"protocolVersion":p["protocolVersion"],"capabilities":{"tools":{}},"serverInfo":{"name":"omp","version":env!("CARGO_PKG_VERSION")}}}),
+                    Some("ping")=>json!({"result":{}}),
+                    Some("tools/list")=>{
+                        listed.store(true,Ordering::Release);
+                        json!({"result":{"tools":*tools}})
+                    },
+                    Some("tools/call")=>{
+                        ensure!(active.len()<64 && active.insert(id.clone()),"Duplicate or excessive MCP request");
+                        let name=p["name"].as_str().context("Missing MCP tool name")?.to_owned();
+                        let args=p.get("arguments").cloned().unwrap_or_else(||json!({}));
+                        ensure!(args.is_object() && tools.iter().any(|d|d["name"]==name),"Invalid MCP tool call");
+                        let session=p["_meta"]["antigravity.google/conversation_id"].as_str().map(str::to_owned);
+                        let (reply,rx)=oneshot::channel();
+                        tx.send(Call{name,args,session,reply}).await.context("Expired MCP session")?;
+                        replies.spawn(async move {(id,rx.await)});
+                        continue;
+                    },
+                    _=>json!({"error":{"code":-32601,"message":"Method not available"}}),
+                };
+                (id,body)
+            }
+        };
+        let mut msg = json!({"jsonrpc":"2.0","id":id});
+        if let Value::Object(fields) = body {
+            msg.as_object_mut().unwrap().extend(fields);
+        }
+        let mut data = serde_json::to_vec(&msg)?;
+        data.push(b'\n');
+        write.write_all(&data).await?;
+    }
+}

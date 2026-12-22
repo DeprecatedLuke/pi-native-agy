@@ -1,8 +1,7 @@
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
-import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry/registry";
 import { streamPiNative } from "@oh-my-pi/pi-ai/providers/pi-native-client";
 import {
-  flattenTopLevelObjectUnion,
+  mergeRootObjectUnion,
   normalizeSchemaForGoogle,
   toolWireSchema,
 } from "@oh-my-pi/pi-ai/utils/schema";
@@ -16,9 +15,6 @@ export default function piNativeAgy(pi: ExtensionAPI) {
     throw new Error("Set PI_NATIVE_AGY_URL=http://127.0.0.1:PORT and PI_NATIVE_AGY_TOKEN together");
   }
   const baseUrl = url ?? "http://localhost";
-  const builtin = getProviderDefinition(provider);
-  if (!builtin?.login)
-    throw new Error("pi-native-agy requires omp's Antigravity CLI login provider");
   pi.registerProvider(provider, {
     api,
     baseUrl,
@@ -28,42 +24,16 @@ export default function piNativeAgy(pi: ExtensionAPI) {
       contextWindow: m.contextWindow!,
       maxTokens: m.maxTokens!,
     })),
-    apiKey: url ? "PI_NATIVE_AGY_TOKEN" : undefined,
-    oauth: url
-      ? undefined
-      : {
-          name: builtin.name,
-          login: builtin.login,
-          refreshToken: builtin.refreshToken,
-          // Keep long-lived credentials in omp's auth storage.
-          getApiKey: (c) => JSON.stringify({ token: c.access, expiresAt: c.expires }),
-        },
-    async discoverModels({ accounts }) {
-      // Fetch each signed-in account separately. A failed discovery must not
-      // replace a complete cached roster with a partial one.
-      const keys = url ? [token!] : [...new Set(accounts.map((account) => account.apiKey))];
-      if (!keys.length) return null;
-      const rows = new Map<string, (typeof models)[number]>();
-      for (const key of keys) {
-        for (const row of await roster(key, url)) {
-          const model = models.find((m) => m.id === row.id);
-          if (!model || row.api !== api || row.provider !== provider) continue;
-          const previous = rows.get(row.id);
-          const thinking = row.thinking ?? previous?.thinking;
-          rows.set(row.id, {
-            ...model,
-            baseUrl,
-            thinking:
-              thinking && previous?.thinking?.efforts && row.thinking?.efforts
-                ? {
-                    ...thinking,
-                    efforts: [...new Set([...previous.thinking.efforts, ...row.thinking.efforts])],
-                  }
-                : thinking,
-          });
-        }
-      }
-      return [...rows.values()];
+    // Satisfy omp's key requirement without borrowing an OAuth account.
+    // The private Unix socket uses file permissions, not an HTTP credential.
+    apiKey: url ? "PI_NATIVE_AGY_TOKEN" : api,
+    async discoverModels() {
+      const rows = await roster(url, token);
+      return rows.flatMap((row) => {
+        const model = models.find((m) => m.id === row.id);
+        if (!model || row.api !== api || row.provider !== provider) return [];
+        return [{ ...model, baseUrl, thinking: row.thinking }];
+      });
     },
     streamSimple(model, context, options) {
       // ArkType and Zod tools are executable objects, not JSON Schema. Convert
@@ -74,7 +44,7 @@ export default function piNativeAgy(pi: ExtensionAPI) {
           const schema = toolWireSchema(tool);
           // Claude and GPT reject root unions such as the issues tool. Keep
           // the precise branch validation on omp's execution side.
-          const root = model.id.startsWith("gemini-") ? schema : flattenTopLevelObjectUnion(schema);
+          const root = model.id.startsWith("gemini-") ? schema : mergeRootObjectUnion(schema);
           return {
             name: tool.name,
             description: tool.description,

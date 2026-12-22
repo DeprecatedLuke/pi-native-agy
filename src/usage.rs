@@ -12,6 +12,7 @@ struct Segment {
 
 impl Segment {
     // Frames in one segment are cumulative patches, not additive deltas.
+    #[cfg(debug_assertions)]
     fn merge(&mut self, m: &Value) {
         let n = |key: &str| m[key].as_u64();
         let prompt = n("promptTokenCount");
@@ -59,6 +60,28 @@ pub struct Usage {
 }
 
 impl Usage {
+    // ACP returns already separated input and cache counts at end_turn.
+    // usage_update.used is window occupancy, not a billable token delta.
+    pub fn acp(&mut self, m: &Value, occupied: Option<u64>) {
+        let n = |k: &str| m[k].as_u64().unwrap_or_default();
+        let input = n("inputTokens");
+        let output = n("outputTokens");
+        let read = n("cachedReadTokens");
+        let written = n("cachedWriteTokens");
+        self.input = self.input.saturating_add(input);
+        self.output = self.output.saturating_add(output);
+        self.read = self.read.saturating_add(read);
+        self.write = self.write.saturating_add(written);
+        self.thoughts = self.thoughts.saturating_add(n("thoughtTokens"));
+        let total = input
+            .saturating_add(output)
+            .saturating_add(read)
+            .saturating_add(written);
+        self.total = self.total.saturating_add(total);
+        self.context = occupied.unwrap_or(total);
+    }
+
+    #[cfg(debug_assertions)]
     pub fn merge(&mut self, m: &Value) {
         self.current.merge(m);
     }

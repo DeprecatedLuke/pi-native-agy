@@ -1,0 +1,556 @@
+use crate::{
+    acp::{Pool, Worker},
+    mcp::Call,
+    prompt::{self, Fingerprint},
+    request::Input,
+    stream::Turn,
+};
+use anyhow::{Context, Result, bail, ensure};
+use axum::http::StatusCode;
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, VecDeque},
+    time::Duration,
+};
+use tokio::time::{Instant, sleep_until, timeout};
+use uuid::Uuid;
+
+struct Announcement {
+    id: String,
+    name: String,
+    args: Value,
+}
+
+struct Pending {
+    client_id: String,
+    agy_id: String,
+    call: Call,
+}
+
+#[derive(Default)]
+pub struct State {
+    prefix: Vec<Fingerprint>,
+    pending: Option<Pending>,
+    announced: VecDeque<Announcement>,
+    answered: HashMap<String, (Fingerprint, Value)>,
+    occupied: Option<u64>,
+}
+
+impl State {
+    pub fn parked(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    fn accepts(&self, history: &[Fingerprint], entries: &[Value]) -> bool {
+        if history.len() <= self.prefix.len() || !history.starts_with(&self.prefix) {
+            return false;
+        }
+        let tail = &entries[self.prefix.len()..];
+        if !tail.iter().all(|e| e["role"] == "user") {
+            return false;
+        }
+        let reply = &tail[0]["parts"][0]["functionResponse"];
+        match &self.pending {
+            Some(p) => {
+                reply["id"] == p.client_id
+                    && reply["name"] == p.call.name
+                    && !p.call.reply.is_closed()
+            }
+            None => reply.is_null(),
+        }
+    }
+}
+
+fn failure(text: &str) -> anyhow::Error {
+    let lower = text.to_ascii_lowercase();
+    let code = if lower.contains("resource_exhausted")
+        || lower.contains("quota reached")
+        || lower.contains("code 429")
+    {
+        Some(StatusCode::TOO_MANY_REQUESTS)
+    } else if lower.contains("unauthenticated")
+        || lower.contains("not logged in")
+        || lower.contains("code 401")
+    {
+        Some(StatusCode::UNAUTHORIZED)
+    } else if lower.contains("not_found") || lower.contains("code 404") {
+        Some(StatusCode::NOT_FOUND)
+    } else if lower.contains("code 503") || lower.contains("unavailable (code") {
+        Some(StatusCode::SERVICE_UNAVAILABLE)
+    } else {
+        None
+    };
+    let error = anyhow::anyhow!("agy: {text}");
+    match code {
+        Some(c) => error.context(c),
+        None => error,
+    }
+}
+
+// Some agy versions report a final failure as a message chunk followed by
+// end_turn. Hold just a possible diagnostic, not every line of normal text.
+#[derive(Default)]
+struct Output {
+    held: String,
+    visible: bool,
+}
+
+impl Output {
+    async fn text(&mut self, turn: &mut Turn<'_>, s: &str) -> Result<()> {
+        let mut text = std::mem::take(&mut self.held);
+        text.push_str(s);
+        let end = text.trim_end();
+        let last = end.rfind('\n').map_or(0, |n| n + 1);
+        let line = end[last..].trim_start();
+        if line.starts_with('\u{26a0}')
+            || "API error (attempt ".starts_with(line)
+            || line.starts_with("API error (attempt ")
+        {
+            self.held = text.split_off(last);
+            let e = failure(self.held.trim());
+            if e.downcast_ref::<StatusCode>() == Some(&StatusCode::TOO_MANY_REQUESTS) {
+                return Err(e);
+            }
+        }
+        if !text.is_empty() {
+            self.visible |= !text.trim().is_empty();
+            turn.publish(json!({"type":"text","text":text})).await?;
+        }
+        Ok(())
+    }
+
+    async fn finish(&mut self, turn: &mut Turn<'_>) -> Result<()> {
+        let text = self.held.trim();
+        if text.starts_with("API error (attempt ")
+            || (text.starts_with('\u{26a0}')
+                && (!self.visible || failure(text).downcast_ref::<StatusCode>().is_some()))
+        {
+            return Err(failure(text));
+        }
+        if !self.held.is_empty() {
+            self.visible |= !text.is_empty();
+            turn.publish(json!({"type":"text","text":std::mem::take(&mut self.held)}))
+                .await?;
+        }
+        turn.close_block().await
+    }
+}
+
+impl Worker {
+    async fn client_request(&mut self, msg: &Value, allow_tools: bool) -> Result<()> {
+        let params = &msg["params"];
+        let id = &msg["id"];
+        let reply = if msg["method"] == "session/request_permission" {
+            // Only relay a registered client tool. Omp still validates the
+            // arguments and applies its permission policy before execution.
+            let registered = params["toolCall"]["name"]
+                .as_str()
+                .and_then(|s| s.strip_prefix("mcp_omp_"))
+                .is_some_and(|n| self.bridge.as_ref().is_some_and(|b| b.names.contains(n)));
+            let option = params["options"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|o| o["kind"] == "allow_once")
+                .and_then(|o| o["optionId"].as_str());
+            let outcome = if allow_tools
+                && registered
+                && params["sessionId"] == self.session
+                && let Some(opt) = option
+            {
+                json!({"outcome":"selected","optionId":opt})
+            } else {
+                json!({"outcome":"cancelled"})
+            };
+            json!({"jsonrpc":"2.0","id":id,"result":{"outcome":outcome}})
+        } else {
+            json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Client operation unavailable"}})
+        };
+        self.send(reply).await
+    }
+
+    async fn begin_prompt(&mut self, blocks: Vec<Value>) -> Result<()> {
+        self.serial += 1;
+        self.state.announced.clear();
+        self.state.answered.clear();
+        self.state.occupied = None;
+        let mut msg = json!({"jsonrpc":"2.0","id":self.serial,"method":"session/prompt","params":{"sessionId":self.session}});
+        msg["params"]["prompt"] = Value::Array(blocks);
+        self.send(msg).await
+    }
+
+    // Never let a short result race a new steering message or let agy cut a
+    // large result at its 48 KiB tool boundary. Cancel, drain the same prompt,
+    // then send the complete result and any steering as ordinary ACP input.
+    async fn interrupt(&mut self, pending: Option<Pending>, turn: &mut Turn<'_>) -> Result<()> {
+        self.send(
+            json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":self.session}}),
+        )
+        .await?;
+        if let Some(pending) = pending {
+            let _=pending.call.reply.send(json!({
+                "content":[{"type":"text","text":"The client will supply this result in the next input."}],
+                "isError":true
+            }));
+        }
+        loop {
+            let line = self
+                .lines
+                .next_line()
+                .await?
+                .context("agy closed during cancellation")?;
+            let msg: Value = serde_json::from_str(&line)?;
+            if msg.get("method").is_some() {
+                if !msg["id"].is_null() {
+                    self.client_request(&msg, false).await?;
+                }
+            } else if msg["id"] == self.serial {
+                ensure!(
+                    msg["result"]["stopReason"] == "cancelled",
+                    "agy did not cancel the parked prompt"
+                );
+                turn.usage.acp(&msg["result"]["usage"], self.state.occupied);
+                return Ok(());
+            }
+        }
+    }
+
+    // agy 1.5.25 can suppress *both* tool_call and request_permission for
+    // a repeated id. A quiet stream alone is not evidence of that deadlock:
+    // require a new, unannounced planner step after a completed tool.
+    async fn unannounced_repeat(&self) -> bool {
+        let Some(root) = &self.profile else {
+            return false;
+        };
+        let Ok(id) = Uuid::parse_str(&self.session) else {
+            return false;
+        };
+        let path = root
+            .join("antigravity-cli/brain")
+            .join(id.to_string())
+            .join(".system_generated/logs/transcript_full.jsonl");
+        let found = tokio::task::spawn_blocking(move || -> Option<Fingerprint> {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut file = std::fs::File::open(path).ok()?;
+            let start = file.metadata().ok()?.len().saturating_sub(128 * 1024);
+            file.seek(SeekFrom::Start(start)).ok()?;
+            let mut tail = Vec::new();
+            file.take(128 * 1024).read_to_end(&mut tail).ok()?;
+            let mut lines = tail.rsplit(|b| *b == b'\n').filter(|s| !s.is_empty());
+            let mut last: Value = serde_json::from_slice(lines.next()?).ok()?;
+            let prior: Value = serde_json::from_slice(lines.next()?).ok()?;
+            if prior["type"] != "GENERIC"
+                || prior["status"] != "DONE"
+                || last["type"] != "PLANNER_RESPONSE"
+                || last["status"] != "DONE"
+                || last["tool_calls"].as_array()?.len() != 1
+            {
+                return None;
+            }
+            let call = &mut last["tool_calls"][0];
+            call["args"].as_object_mut()?.remove("toolSummary");
+            let name = call["name"].as_str()?.strip_prefix("mcp_omp_")?;
+            prompt::digest(&(name, &call["args"])).ok()
+        })
+        .await;
+        matches!(found,Ok(Some(k)) if self.state.answered.values().any(|(old,_)|*old==k))
+    }
+
+    fn announce(&mut self, update: &Value) -> Result<()> {
+        if let Some(name) = update["name"]
+            .as_str()
+            .and_then(|n| n.strip_prefix("mcp_omp_"))
+        {
+            let id = update["toolCallId"]
+                .as_str()
+                .context("Missing ACP tool ID")?;
+            let mut args = update
+                .get("rawInput")
+                .or_else(|| update.get("args"))
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            if let Some(o) = args.as_object_mut() {
+                o.remove("toolSummary");
+            }
+            ensure!(
+                self.state.announced.len() < 256,
+                "Too many outstanding agy calls"
+            );
+            self.state.announced.push_back(Announcement {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                args,
+            });
+        }
+        Ok(())
+    }
+
+    async fn park(&mut self, call: Call, output: &mut Output, turn: &mut Turn<'_>) -> Result<bool> {
+        ensure!(
+            call.session.as_deref().is_none_or(|id| id == self.session),
+            "MCP call belongs to a different agy session"
+        );
+        let list = &mut self.state.announced;
+        let index = list
+            .iter()
+            .position(|a| a.name == call.name && a.args == call.args)
+            .context("MCP call did not match any ACP tool announcement")?;
+        let announcement = list.remove(index).unwrap();
+        if let Some((key, answer)) = self.state.answered.get(&announcement.id) {
+            ensure!(
+                *key == prompt::digest(&(&call.name, &call.args))?,
+                "Conflicting calls with the same agy ID"
+            );
+            call.reply
+                .send(answer.clone())
+                .map_err(|_| anyhow::anyhow!("Expired duplicate MCP request"))?;
+            return Ok(false);
+        }
+        output.finish(turn).await?;
+        let id = Uuid::new_v4().to_string();
+        if let Some(n) = self.state.occupied {
+            turn.message["usage"]["contextTokens"] = json!(n);
+        }
+        turn.publish(json!({"type":"toolCall","id":id,"name":call.name,"arguments":call.args}))
+            .await?;
+        self.state.pending = Some(Pending {
+            client_id: id,
+            agy_id: announcement.id,
+            call,
+        });
+        turn.message["stopReason"] = json!("toolUse");
+        Ok(true)
+    }
+
+    async fn drive(
+        &mut self,
+        turn: &mut Turn<'_>,
+        seed: bool,
+        require: bool,
+        accept_empty: bool,
+    ) -> Result<()> {
+        let mut output = Output::default();
+        let mut idle = Instant::now() + Duration::from_secs(300);
+        let mut probe = Instant::now() + Duration::from_secs(3);
+        loop {
+            let line = tokio::select! {
+                // Read ready ACP announcements before an already-queued MCP call.
+                biased;
+                _=sleep_until(idle)=>return Err(anyhow::anyhow!("Timed out waiting for agy").context(StatusCode::GATEWAY_TIMEOUT)),
+                _=sleep_until(turn.flush_at.unwrap_or(idle)),if turn.flush_at.is_some()=>{turn.flush().await?;continue;},
+                line=self.lines.next_line()=>line?.context("agy closed before completing the prompt")?,
+                call=self.bridge.as_mut().context("Missing MCP bridge")?.next()=>{
+                    let call=call?;
+                    ensure!(!seed,"agy requested a tool before receiving the complete prompt");
+                    if self.park(call,&mut output,turn).await?{return Ok(());}
+                    continue;
+                }
+                _=sleep_until(probe), if !self.state.answered.is_empty() && self.state.announced.is_empty()=>{
+                    probe=Instant::now()+Duration::from_secs(5);
+                    if self.unannounced_repeat().await {
+                        timeout(Duration::from_secs(10), self.interrupt(None,turn))
+                            .await.context("agy could not drain a repeated tool call")??;
+                        let prompt=json!({"type":"text","text":"Continue using the completed tool result. Do not repeat the completed action."});
+                        let answers=std::mem::take(&mut self.state.answered);
+                        self.begin_prompt(vec![prompt]).await?;
+                        self.state.answered=answers;
+                        probe=idle;
+                    }
+                    continue;
+                }
+            };
+            idle = Instant::now() + Duration::from_secs(300);
+            let mut msg: Value = serde_json::from_str(&line).context("Invalid ACP frame")?;
+            if msg.get("method").is_none() {
+                if msg["id"] != self.serial {
+                    continue;
+                }
+                if let Some(message) = msg["error"]["message"].as_str() {
+                    return Err(failure(message));
+                }
+                let r = &msg["result"];
+                turn.usage.acp(&r["usage"], self.state.occupied);
+                turn.message["usage"] = turn.usage.snapshot(turn.price);
+                if seed {
+                    ensure!(
+                        r["stopReason"] == "end_turn",
+                        "agy stopped during input delivery: {}",
+                        r["stopReason"]
+                    );
+                    if !output.held.is_empty() {
+                        return Err(failure(&output.held));
+                    }
+                    return Ok(());
+                }
+                output.finish(turn).await?;
+                if r["stopReason"] == "end_turn" {
+                    self.bridge
+                        .as_ref()
+                        .context("Missing MCP bridge")?
+                        .check_ready()?;
+                }
+                turn.message["stopReason"] = match r["stopReason"].as_str() {
+                    Some("end_turn") => {
+                        ensure!(!require, "agy did not invoke the required client tool");
+                        ensure!(
+                            output.visible || accept_empty,
+                            "agy returned no text or tool calls"
+                        );
+                        json!("stop")
+                    }
+                    Some("max_tokens" | "max_turn_requests") => json!("length"),
+                    Some("cancelled") => bail!("agy cancelled the request"),
+                    reason => bail!("Unexpected agy stop reason: {reason:?}"),
+                };
+                return Ok(());
+            }
+            if !msg["id"].is_null() {
+                self.client_request(&msg, !seed).await?;
+                continue;
+            }
+            if msg["method"] != "session/update" || msg["params"]["sessionId"] != self.session {
+                continue;
+            }
+            let update = &mut msg["params"]["update"];
+            match update["sessionUpdate"].as_str() {
+                Some("usage_update") => {
+                    if let Some(n) = update["used"].as_u64() {
+                        self.state.occupied = Some(n);
+                    }
+                }
+                Some("tool_call") => self.announce(update)?,
+                Some("agent_message_chunk" | "agent_thought_chunk") => {
+                    let thinking = update["sessionUpdate"] == "agent_thought_chunk";
+                    if thinking && (seed || turn.hide_thinking) {
+                        continue;
+                    }
+                    let content = update["content"].take();
+                    match content["type"].as_str() {
+                        Some("text") => {
+                            let text =
+                                content["text"].as_str().context("Invalid ACP text block")?;
+                            if seed {
+                                if text.trim_start().starts_with('\u{26a0}')
+                                    || text.starts_with("API error (attempt ")
+                                {
+                                    output.held.push_str(text);
+                                }
+                            } else if thinking {
+                                turn.publish(json!({"type":"thinking","thinking":text}))
+                                    .await?;
+                            } else {
+                                output.text(turn, text).await?;
+                            }
+                        }
+                        Some("image") if !seed => {
+                            output.finish(turn).await?;
+                            output.visible = true;
+                            turn.publish(content).await?;
+                        }
+                        _ if seed => (),
+                        other => bail!("Unsupported agy output: {other:?}"),
+                    }
+                }
+                _ => (),
+            }
+        }
+    }
+}
+
+pub async fn run(
+    pool: &Pool,
+    session: &str,
+    model: &str,
+    mut input: Input,
+    turn: &mut Turn<'_>,
+) -> Result<()> {
+    let body = &mut input.body;
+    let entries = body["contents"].as_array().context("Missing transcript")?;
+    let history = entries
+        .iter()
+        .map(prompt::fingerprint)
+        .collect::<Result<Vec<_>>>()?;
+    let mut instructions = body["systemInstruction"]["parts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let policy = &body["toolConfig"]["functionCallingConfig"];
+    let required = policy["mode"] == "ANY";
+    let allowed = policy["allowedFunctionNames"].as_array();
+    let tools = body["tools"][0]["functionDeclarations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|t| policy["mode"] != "NONE" && allowed.is_none_or(|a| a.contains(&t["name"])))
+        .cloned()
+        .collect::<Vec<_>>();
+    if required {
+        instructions.push_str("\nInvoke a client tool before answering. Available client tools: ");
+        for t in &tools {
+            instructions.push_str(&format!("mcp_omp_{} ", t["name"].as_str().unwrap()));
+        }
+    }
+    let key = prompt::digest(&(session, model, &input.effort, &instructions, &tools))?;
+    let mut worker = match pool.take(key, |w| w.state.accepts(&history, entries)) {
+        Some(worker) => worker,
+        None => {
+            let mut w = Worker::launch(pool, Some(&tools), instructions)?;
+            timeout(Duration::from_secs(60), w.configure(model, &input.effort))
+                .await
+                .context(StatusCode::GATEWAY_TIMEOUT)??;
+            w
+        }
+    };
+    let tail = &entries[worker.state.prefix.len()..];
+    let mut resumed = false;
+    if let Some(pending) = worker.state.pending.take() {
+        let reply = &tail[0]["parts"][0]["functionResponse"];
+        if tail.len() == 1
+            && tail[0]["parts"]
+                .as_array()
+                .is_some_and(|parts| parts.len() == 1)
+            && let Some(output) = prompt::mcp_reply(reply)?
+        {
+            let identity = prompt::digest(&(&pending.call.name, &pending.call.args))?;
+            worker
+                .state
+                .answered
+                .insert(pending.agy_id, (identity, output.clone()));
+            pending
+                .call
+                .reply
+                .send(output)
+                .map_err(|_| anyhow::anyhow!("agy abandoned the MCP request"))?;
+            resumed = true;
+        } else {
+            timeout(
+                Duration::from_secs(10),
+                worker.interrupt(Some(pending), turn),
+            )
+            .await
+            .context("agy cancellation timed out")??;
+        }
+    }
+    worker.state.prefix = history;
+    if resumed {
+        worker.drive(turn, false, false, input.accept_empty).await?;
+    } else {
+        let mut prompts = prompt::prompts(tail)?.into_iter().peekable();
+        while let Some(blocks) = prompts.next() {
+            worker.begin_prompt(blocks).await?;
+            worker
+                .drive(turn, prompts.peek().is_some(), required, input.accept_empty)
+                .await?;
+        }
+    }
+    if (!session.is_empty() || worker.state.parked())
+        && let Some(id) = prompt::assistant(&turn.message)?
+    {
+        worker.state.prefix.push(id);
+        pool.put(key, worker);
+    }
+    Ok(())
+}

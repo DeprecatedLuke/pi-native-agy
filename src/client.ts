@@ -2,7 +2,6 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { streamPiNative } from "@oh-my-pi/pi-ai/providers/pi-native-client";
-import { accessGrant } from "./grant";
 
 let ready: Promise<string> | undefined;
 
@@ -22,6 +21,14 @@ function start() {
       PATH: process.env.PATH,
       HOME: process.env.HOME,
       TMPDIR: process.env.TMPDIR,
+      XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
+      XDG_DATA_HOME: process.env.XDG_DATA_HOME,
+      XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR,
+      DBUS_SESSION_BUS_ADDRESS: process.env.DBUS_SESSION_BUS_ADDRESS,
+      SSH_TTY: process.env.SSH_TTY,
+      HTTPS_PROXY: process.env.HTTPS_PROXY,
+      HTTP_PROXY: process.env.HTTP_PROXY,
+      NO_PROXY: process.env.NO_PROXY,
       PI_NATIVE_AGY_BIN: process.env.PI_NATIVE_AGY_BIN,
     },
   });
@@ -47,26 +54,24 @@ function start() {
   return handshake;
 }
 
-async function localRequest(path: string, key: unknown, init?: RequestInit) {
-  const grant = accessGrant(key);
+async function localRequest(path: string, init?: RequestInit) {
   init?.signal?.throwIfAborted();
   const unix = await (ready ??= start());
   init?.signal?.throwIfAborted();
   const headers = new Headers(init?.headers);
   headers.delete("authorization");
-  headers.set("x-agy-grant", Buffer.from(JSON.stringify(grant)).toString("base64"));
   return fetch(`http://localhost/v1/pi/${path}`, { ...init, unix, headers, redirect: "error" });
 }
 
-export async function roster(key: string, url?: string) {
+export async function roster(url?: string, token?: string) {
   const signal = AbortSignal.timeout(65_000);
   const response = url
     ? await fetch(new URL("/v1/pi/models", url), {
-        headers: { authorization: `Bearer ${key}` },
+        headers: { authorization: `Bearer ${token}` },
         signal,
         redirect: "error",
       })
-    : await localRequest("models", key, { signal });
+    : await localRequest("models", { signal });
   if (!response.ok) throw new Error(`agy discovery returned HTTP ${response.status}`);
   const payload = (await response.json()) as { models: Model[] };
   if (!Array.isArray(payload.models)) throw new Error("Invalid agy model catalog");
@@ -77,6 +82,6 @@ export function stream(model: Model, context: Context, options: SimpleStreamOpti
   return streamPiNative({ ...model, baseUrl: "http://localhost", headers: undefined }, context, {
     ...options,
     apiKey: undefined,
-    fetch: (_url, init) => localRequest("stream", options.apiKey, init),
+    fetch: (_url, init) => localRequest("stream", init),
   });
 }
