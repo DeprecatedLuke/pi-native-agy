@@ -1,7 +1,8 @@
+use crate::tools::{Route, Tool};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs, io,
     path::Path,
     sync::{
@@ -61,7 +62,7 @@ pub struct Bridge {
     calls: mpsc::Receiver<Call>,
     server: JoinHandle<()>,
     listed: Arc<AtomicBool>,
-    pub names: HashSet<String>,
+    pub routes: HashMap<String, Route>,
 }
 
 impl Drop for Bridge {
@@ -71,17 +72,22 @@ impl Drop for Bridge {
 }
 
 impl Bridge {
-    pub fn install(dir: &Path, definitions: &[Value], sandboxed: bool) -> Result<Self> {
+    pub fn install(dir: &Path, definitions: &[Tool], sandboxed: bool) -> Result<Self> {
         let path = dir.join("client.sock");
         let listener = UnixListener::bind(&path).context("Cannot open private MCP socket")?;
-        let names = definitions
+        let routes = definitions
             .iter()
-            .filter_map(|d| d["name"].as_str().map(str::to_owned))
+            .map(|d| (d.name.clone(), d.route))
             .collect();
-        let tools: Vec<_> = definitions.iter().map(|d| json!({
-            "name":d["name"],"description":d["description"],"inputSchema":d["parametersJsonSchema"],
-            "_meta":{"antigravity/alwaysLoad":true}
-        })).collect();
+        let tools: Vec<_> = definitions
+            .iter()
+            .map(|d| {
+                json!({
+                    "name":d.name,"description":d.description,"inputSchema":d.schema,
+                    "_meta":{"antigravity/alwaysLoad":true}
+                })
+            })
+            .collect();
         let mut agent = String::from(
             "---\nname: pi-native-agy\ndescription: Workspace agent for the pi-native client\nmainAgent: true\nsubagent: false\ntools: []\nexcludeDefaultComponents: true\ninheritCustomizations: false\n",
         );
@@ -101,8 +107,11 @@ impl Bridge {
         };
         let program = serde_json::to_string(&program)?;
         let args = serde_json::to_string(&json!(["--mcp", socket]))?;
+        // The CLI defaults to a 180 s tool timeout. It must not start a new
+        // generation with a timeout error while omp still owns the call.
+        let timeout = crate::acp::PARKED_TTL.as_secs() + 60;
         agent.push_str(&format!(
-            "mcpServers:\n  - name: {SERVER_NAME}\n    command: {program}\n    args: {args}\n\
+            "mcpServers:\n  - name: {SERVER_NAME}\n    command: {program}\n    args: {args}\n    timeoutSeconds: {timeout}\n\
              ---\nUse the client's {TOOL_PREFIX} tools for workspace actions. The workspace is managed by the client.\n"
         ));
         let agents = dir.join(".agents/agents");
@@ -128,7 +137,7 @@ impl Bridge {
             calls,
             server,
             listed,
-            names,
+            routes,
         })
     }
 

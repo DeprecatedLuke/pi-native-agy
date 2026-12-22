@@ -5,6 +5,7 @@ mod prompt;
 mod request;
 mod sandbox;
 mod stream;
+mod tools;
 #[cfg(all(debug_assertions, feature = "fixtures"))]
 mod upstream;
 mod usage;

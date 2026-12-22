@@ -1,4 +1,4 @@
-use crate::{agent, mcp::Bridge, sandbox};
+use crate::{agent, mcp::Bridge, sandbox, tools::Tool};
 use anyhow::{Context, Result, bail, ensure};
 use axum::http::StatusCode;
 use serde_json::{Value, json};
@@ -36,7 +36,7 @@ pub struct Worker {
 }
 
 impl Worker {
-    pub fn launch(pool: &Pool, tools: Option<&[Value]>, instructions: String) -> Result<Self> {
+    pub fn launch(pool: &Pool, tools: Option<&[Tool]>, instructions: String) -> Result<Self> {
         let dir = tempfile::Builder::new()
             .prefix("pi-native-agy-")
             .permissions(fs::Permissions::from_mode(0o700))
@@ -352,8 +352,12 @@ fn select_model(models: &Value, model: &str, effort: &str) -> Option<String> {
     Some(chosen.to_owned())
 }
 
+pub const PARKED_TTL: Duration = Duration::from_secs(30 * 60);
+const CAPACITY: usize = 12;
+
 struct Idle {
     key: [u8; 32],
+    scoped: bool,
     until: Instant,
     worker: Worker,
 }
@@ -392,7 +396,7 @@ impl Pool {
             #[cfg(all(debug_assertions, feature = "fixtures"))]
             acp_fixture_port,
             launcher,
-            slots: Semaphore::new(12),
+            slots: Semaphore::new(CAPACITY),
             idle,
         })
     }
@@ -419,17 +423,34 @@ impl Pool {
         matches!(entry.worker.process.try_wait(), Ok(None)).then_some(entry.worker)
     }
 
-    pub fn put(&self, key: [u8; 32], worker: Worker) {
+    pub fn put(&self, key: [u8; 32], worker: Worker, scoped: bool) {
         let mut q = self.idle.lock().unwrap();
-        if q.len() >= 12 {
-            let i = q.iter().position(|w| !w.worker.state.parked()).unwrap_or(0);
-            q.remove(i);
+        let now = Instant::now();
+        q.retain_mut(|w| w.until > now && matches!(w.worker.process.try_wait(), Ok(None)));
+        // Waiting for an MCP result must not displace the parent or a
+        // completed child. Bound each class, evicting anonymous calls first.
+        let parked = worker.state.parked();
+        let same_class = |w: &Idle| w.worker.state.parked() == parked;
+        if q.iter().filter(|w| same_class(w)).count() >= CAPACITY {
+            let anonymous = q.iter().position(|w| !w.scoped && same_class(w));
+            if let Some(i) = anonymous.or_else(|| q.iter().position(|w| scoped && same_class(w))) {
+                q.remove(i);
+            } else {
+                return;
+            }
         }
-        let ttl = if worker.state.parked() { 155 } else { 180 };
+        let ttl = if !scoped {
+            Duration::from_secs(155)
+        } else if parked {
+            PARKED_TTL
+        } else {
+            Duration::from_secs(600)
+        };
         q.push_back(Idle {
             key,
+            scoped,
             worker,
-            until: Instant::now() + Duration::from_secs(ttl),
+            until: now + ttl,
         });
     }
 }

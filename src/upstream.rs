@@ -32,7 +32,7 @@ pub async fn fixture(
     };
     body["labels"] = serde_json::json!({"cascade_id":worker.session});
     if !session.is_empty() {
-        pool.put(key, worker);
+        pool.put(key, worker, true);
     }
     let client = Client::builder()
         .no_proxy()

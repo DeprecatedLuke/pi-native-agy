@@ -30,6 +30,23 @@ task run -- --model antigravity-cli/gemini-4-neon --thinking high -p 'Read the p
 
 These commands load [plugin/index.ts](plugin/index.ts) explicitly with other extensions disabled and use a debug build. `task run` reads your Antigravity prompt template from `~/.omp/agent/prompts/antigravity.md`. Set `PI_NATIVE_AGY_PROMPT` to an absolute path if yours lives elsewhere. The template is not bundled. The linked plugin leaves normal omp prompt settings alone.
 
+## Tools and conversation reuse
+
+The model sees `mcp_ide-tools_` names. omp receives its own tool names and arguments, validates the call and returns the result to the original MCP request.
+
+| Model suffix | omp tool |
+| --- | --- |
+| `read_file`, `list_dir`, `read_url_content` | `read` |
+| `grep_search`, `find_by_name` | `grep`, `glob` |
+| `edit_file`, `write_file` | `edit`, `write` |
+| `run_command`, `search_web` | `bash`, `web_search` |
+
+`edit_file` uses `TargetFile`, `Target` and `Replacement` for a string-replacement editor. Patch editors keep their own input format. Other tools such as `task` and `wait` retain their names and schemas. Each agent sees only its enabled tools.
+
+The gateway keeps separate conversations for the parent and each subagent. Reuse requires the same session, model, effort, instructions, effective tools and matching history. For direct pi-native calls, send `options.sessionId` or `options.promptCacheKey` consistently. Restarting the gateway, changing the history or exceeding the pool limits can require replay.
+
+The pool retains up to 12 completed conversations for 10 minutes and up to 12 waiting for tool results for 30 minutes. Anonymous calls awaiting results expire after 155 seconds and lose their slots first. Results over 46 KiB go through chunked ACP input before the MCP reply is released, so a later call in the same batch can still run.
+
 ## Configuration
 
 The gateway advertises the models in its compiled [catalog](models.json) that the current agy login offers. The plugin uses those prices, limits and effort levels even if its own omp package is older.

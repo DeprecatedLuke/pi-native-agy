@@ -30,7 +30,7 @@ const WARNING: &str = "\u{26a0}\u{fe0f} The cached reading may be stale.";
 
 struct Cloud {
     requests: Vec<Value>,
-    reply: fn(usize) -> Response,
+    reply: Box<dyn Fn(usize) -> Response + Send>,
 }
 
 fn finished(reason: &str, parts: &[Value]) -> Response {
@@ -116,7 +116,7 @@ struct Gateway {
 }
 
 impl Gateway {
-    async fn start(reply: fn(usize) -> Response) -> Result<Self> {
+    async fn start(reply: impl Fn(usize) -> Response + Send + 'static) -> Result<Self> {
         Self::start_with(reply, |cmd, port| {
             cmd.args(["--acp-fixture-port", &port.to_string()]);
             if let Some(value) = std::env::var_os("PI_NATIVE_AGY_SANDBOX") {
@@ -127,12 +127,12 @@ impl Gateway {
     }
 
     async fn start_with(
-        reply: fn(usize) -> Response,
+        reply: impl Fn(usize) -> Response + Send + 'static,
         configure: impl FnOnce(&mut Command, u16),
     ) -> Result<Self> {
         let cloud = Arc::new(Mutex::new(Cloud {
             requests: Vec::new(),
-            reply,
+            reply: Box::new(reply),
         }));
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
         let port = listener.local_addr()?.port();
@@ -525,6 +525,16 @@ async fn answer_lookup(
         generations,
         "ran ahead of omp"
     );
+    answer_tool(context, message, "lookup", &json!({"key":"xyz"}), result)
+}
+
+fn answer_tool(
+    context: &mut Value,
+    message: Value,
+    name: &str,
+    args: &Value,
+    result: &str,
+) -> Result<String> {
     let id = message["content"][0]["id"]
         .as_str()
         .context("missing call id")?
@@ -533,11 +543,10 @@ async fn answer_lookup(
     assert_eq!(
         message["content"],
         json!([{
-            "type":"toolCall","id":id,"name":"lookup","arguments":{"key":"xyz"}
+            "type":"toolCall","id":id,"name":name,"arguments":args
         }])
     );
-    let reply = json!({"role":"toolResult","toolCallId":id,"toolName":"lookup","isError":false,
-        "content":[{"type":"text","text":result}]});
+    let reply = tool_result(&id, name, result);
     context["messages"]
         .as_array_mut()
         .unwrap()
@@ -545,13 +554,21 @@ async fn answer_lookup(
     Ok(id)
 }
 
-fn responses(request: &Value) -> impl DoubleEndedIterator<Item = &Value> {
+fn tool_result(id: &str, name: &str, result: &str) -> Value {
+    json!({"role":"toolResult","toolCallId":id,"toolName":name,"isError":false,
+        "content":[{"type":"text","text":result}]})
+}
+
+fn parts(request: &Value) -> impl DoubleEndedIterator<Item = &Value> {
     request["contents"]
         .as_array()
         .unwrap()
         .iter()
         .flat_map(|entry| entry["parts"].as_array().unwrap())
-        .filter_map(|part| part.get("functionResponse"))
+}
+
+fn responses(request: &Value) -> impl DoubleEndedIterator<Item = &Value> {
+    parts(request).filter_map(|part| part.get("functionResponse"))
 }
 
 fn check_lookup_response(request: &Value, expected: &str) {
@@ -583,15 +600,257 @@ async fn mcp_lookup_waits_for_omp_and_resumes_the_same_generation_history() -> R
 
     let requests = g.finish_pair().await?;
     assert_eq!(prompt(&requests[0]), Some("Look up xyz."));
-    let tools = requests[0]["tools"].as_array().unwrap();
-    assert!(
-        tools
-            .iter()
-            .flat_map(|t| t["functionDeclarations"].as_array().unwrap())
-            .any(|t| t["name"] == "mcp_ide-tools_lookup")
-    );
+    assert!(client_declarations(&requests[0]).any(|d| d["name"] == "mcp_ide-tools_lookup"));
     check_lookup_response(&requests[1], result);
     Ok(())
+}
+
+#[tokio::test]
+async fn mcp_reordered_schema_keys_resume_the_parked_lookup_without_replay() -> Result<()> {
+    let g = Gateway::start(|n| match n {
+        1 => lookup("call-a", "STOP"),
+        _ => text_response("Lookup complete."),
+    })
+    .await?;
+    let mut context = lookup_context();
+    context["tools"][0]["parameters"]["properties"]["scope"] = json!({"type":"string"});
+    answer_lookup(&g, &mut context, "record 17", 1).await?;
+    context["tools"][0]["parameters"] = json!({
+        "required":["key"],"properties":{"scope":{"type":"string"},"key":{"type":"string"}},
+        "type":"object"
+    });
+    g.turn(&context, "stop").await?;
+    let requests = g.finish_pair().await?;
+    check_lookup_response(&requests[1], "record 17");
+    Ok(())
+}
+
+fn client_declarations(request: &Value) -> impl Iterator<Item = &Value> {
+    request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|t| t["functionDeclarations"].as_array().into_iter().flatten())
+        .filter(|d| d["name"].as_str().unwrap().starts_with("mcp_ide-tools_"))
+}
+
+fn client_tool(name: &str, properties: Value, required: &[&str]) -> Value {
+    json!({"name":name,"description":format!("omp {name}"),"parameters":{
+        "type":"object","properties":properties,"required":required
+    }})
+}
+
+fn alias_tools() -> Vec<Value> {
+    let s = json!({"type":"string"});
+    let b = json!({"type":"boolean"});
+    let n = json!({"type":"number"});
+    vec![
+        client_tool("read", json!({"path":s}), &["path"]),
+        client_tool(
+            "grep",
+            json!({"pattern":s,"path":s,"case":b,"skip":n}),
+            &["pattern"],
+        ),
+        client_tool("glob", json!({"path":s,"limit":n}), &[]),
+        client_tool("write", json!({"path":s,"content":s}), &["path", "content"]),
+        client_tool(
+            "edit",
+            json!({"path":s,"old_string":s,"new_string":s,"replace_all":b}),
+            &["path", "old_string", "new_string"],
+        ),
+        client_tool("bash", json!({"command":s,"timeout":n}), &["command"]),
+        client_tool("web_search", json!({"query":s}), &["query"]),
+        client_tool(
+            "todo",
+            json!({"items":{"type":"array","items":s}}),
+            &["items"],
+        ),
+    ]
+}
+
+// Each row is one model generation, followed by its expected native omp call.
+type ToolCase = (&'static str, Value, &'static str, Value);
+
+fn check_declarations(request: &Value, cases: &[ToolCase]) {
+    let declarations: Vec<_> = client_declarations(request).collect();
+    assert_eq!(
+        declarations.len(),
+        cases.len(),
+        "extra or missing client tools"
+    );
+    for (alias, args, ..) in cases {
+        let name = format!("mcp_ide-tools_{alias}");
+        let declaration = declarations
+            .iter()
+            .find(|d| d["name"] == name)
+            .unwrap_or_else(|| panic!("missing declaration for {name}"));
+        let schema = &declaration["parameters"];
+        for (key, value) in args.as_object().unwrap() {
+            let ty = match value {
+                Value::String(_) => "STRING",
+                Value::Number(_) => "INTEGER",
+                Value::Bool(_) => "BOOLEAN",
+                Value::Array(_) => "ARRAY",
+                _ => panic!("unexpected fixture argument {value}"),
+            };
+            assert_eq!(schema["properties"][key]["type"], ty, "{name}.{key}");
+        }
+        for key in schema["required"].as_array().unwrap() {
+            assert!(
+                key == "toolSummary" || args.get(key.as_str().unwrap()).is_some(),
+                "{name} requires {key}"
+            );
+        }
+    }
+}
+
+async fn check_aliases(
+    tools: Vec<Value>,
+    options: impl Fn(usize) -> Value,
+    cases: &[ToolCase],
+) -> Result<()> {
+    let mut context =
+        json!({"tools":tools,"messages":[{"role":"user","content":"Update the project."}]});
+    let calls: Vec<_> = cases
+        .iter()
+        .enumerate()
+        .map(|(i, (alias, args, _, _))| {
+            let mut args = args.clone();
+            args["toolSummary"] = json!("Inspect the project");
+            json!({"functionCall":{"id":format!("raw-{i}"),"name":format!("mcp_ide-tools_{alias}"),"args":args}})
+        })
+        .collect();
+    let g = Gateway::start(move |n| match calls.get(n - 1) {
+        Some(call) => finished("STOP", std::slice::from_ref(call)),
+        None => text_response("Project updated."),
+    })
+    .await?;
+
+    let mut ids = std::collections::HashSet::new();
+    for (i, (alias, _, name, args)) in cases.iter().enumerate() {
+        let message = g.turn_with_options(&context, "toolUse", options(i)).await?;
+        let id = answer_tool(&mut context, message, name, args, &format!("result {i}"))?;
+        assert!(ids.insert(id), "reused omp id for {alias}");
+    }
+    let answer = g
+        .turn_with_options(&context, "stop", options(cases.len()))
+        .await?;
+    let requests = g.finish_session().await?;
+    assert_eq!(answer["content"][0]["text"], "Project updated.");
+    assert_eq!(requests.len(), cases.len() + 1);
+    for request in &requests {
+        check_declarations(request, cases);
+    }
+    for (i, (alias, args, ..)) in cases.iter().enumerate() {
+        let name = format!("mcp_ide-tools_{alias}");
+        let next = &requests[i + 1];
+        let call = parts(next)
+            .filter_map(|p| p.get("functionCall"))
+            .next_back()
+            .context("missing model call")?;
+        assert_eq!(call["id"], format!("raw-{i}"), "{alias}");
+        assert_eq!(call["name"], name);
+        let mut original = call["args"].clone();
+        original.as_object_mut().unwrap().remove("toolSummary");
+        assert_eq!(&original, args, "{alias}");
+        let response = responses(next).next_back().context("missing MCP reply")?;
+        assert_eq!(response["id"], call["id"]);
+        assert_eq!(response["name"], call["name"]);
+        assert_eq!(
+            response["response"],
+            json!({"output":format!("result {i}")})
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_aliases_translate_to_omp_and_resume_as_the_original_model_calls() -> Result<()> {
+    let todo = json!({"items":["fix","verify"]});
+    check_aliases(alias_tools(), |_| json!({}), &[
+        ("todo", todo.clone(), "todo", todo),
+        ("read_file", json!({"AbsolutePath":"/repo/a.ts","StartLine":3,"EndLine":7}), "read", json!({"path":"/repo/a.ts:3-7"})),
+        ("list_dir", json!({"DirectoryPath":"/repo"}), "read", json!({"path":"/repo"})),
+        ("read_url_content", json!({"Url":"https://example.org/a"}), "read", json!({"path":"https://example.org/a"})),
+        ("grep_search", json!({"SearchPath":"/repo","Query":"f(x).+","IsRegex":false,"CaseInsensitive":true,
+            "Includes":["!**/vendor/*","*.ts","src/*.js"]}),
+            "grep", json!({"pattern":r"f\(x\)\.\+","path":"/repo/**/*.ts;/repo/src/*.js;!**/vendor/*","case":false})),
+        ("find_by_name", json!({"SearchDirectory":"/repo","Pattern":"*.toml"}), "glob", json!({"path":"/repo/**/*.toml"})),
+        ("write_file", json!({"TargetFile":"/repo/a.ts","CodeContent":"x\n"}), "write", json!({"path":"/repo/a.ts","content":"x\n"})),
+        ("edit_file", json!({"TargetFile":"/repo/a.ts","Target":"x\n","Replacement":"y\n","AllowMultiple":true}),
+            "edit", json!({"path":"/repo/a.ts","old_string":"x\n","new_string":"y\n","replace_all":true})),
+        ("run_command", json!({"CommandLine":"test -f a || ls","Cwd":"/repo/it's here"}),
+            "bash", json!({"command":"cd '/repo/it'\\''s here' && {\ntest -f a || ls\n}"})),
+        ("search_web", json!({"query":"bun test","domain":"bun.sh"}), "web_search", json!({"query":"bun test site:bun.sh"})),
+    ]).await
+}
+
+#[tokio::test]
+async fn mcp_aliases_keep_native_patch_input_and_incompatible_grep() -> Result<()> {
+    let tools = vec![
+        client_tool("edit", json!({"input":{"type":"string"}}), &["input"]),
+        client_tool(
+            "grep",
+            json!({"pattern":{"type":"string"},"path":{"type":"string"}}),
+            &["pattern"],
+        ),
+    ];
+    let patch = json!({"input":"*** Begin Patch\n[a.ts#A1B2]\nPUT >1:\n+two\n*** End Patch\n"});
+    let grep = json!({"pattern":"a.*b","path":"/repo"});
+    check_aliases(
+        tools,
+        |_| json!({}),
+        &[
+            ("grep", grep.clone(), "grep", grep),
+            ("edit_file", patch.clone(), "edit", patch),
+        ],
+    )
+    .await
+}
+
+fn read_cases() -> [ToolCase; 3] {
+    [
+        (
+            "read_file",
+            json!({"AbsolutePath":"/repo/a.ts","EndLine":9}),
+            "read",
+            json!({"path":"/repo/a.ts:1-9"}),
+        ),
+        (
+            "list_dir",
+            json!({"DirectoryPath":"/repo/src"}),
+            "read",
+            json!({"path":"/repo/src"}),
+        ),
+        (
+            "read_url_content",
+            json!({"Url":"https://example.org/"}),
+            "read",
+            json!({"path":"https://example.org/"}),
+        ),
+    ]
+}
+
+fn force_read() -> Value {
+    json!({"toolChoice":{"type":"function","name":"read"}})
+}
+
+#[tokio::test]
+async fn mcp_aliases_forced_read_offers_only_its_three_aliases() -> Result<()> {
+    check_aliases(alias_tools(), |_| force_read(), &read_cases()).await
+}
+
+#[tokio::test]
+async fn mcp_forced_read_resumes_under_auto_with_the_same_read_only_inventory() -> Result<()> {
+    let options = |i| {
+        if i == 0 {
+            force_read()
+        } else {
+            json!({"toolChoice":"auto"})
+        }
+    };
+    let read = client_tool("read", json!({"path":{"type":"string"}}), &["path"]);
+    check_aliases(vec![read], options, &read_cases()).await
 }
 
 #[tokio::test]
@@ -751,6 +1010,65 @@ async fn oversized_lookup_result_continues_in_full_on_the_same_cascade() -> Resu
     let text = large_input();
     let context = with_lookup_result(&g, &text).await?;
     check_chunks(g, context, &text).await
+}
+
+#[tokio::test]
+async fn mcp_oversized_first_result_preserves_its_batch_sibling_and_tail() -> Result<()> {
+    const TAIL: &str = "end of oversized record";
+    const SIBLING: &str = "sibling record: 2031";
+    let large = format!("{}{TAIL}", "x".repeat(55 * 1024 - TAIL.len()));
+    let g = Gateway::start(|n| match n {
+        1 => {
+            let mut sibling = lookup_part("call-b");
+            sibling["functionCall"]["args"]["key"] = json!("abc");
+            finished("STOP", &[lookup_part("call-a"), sibling])
+        }
+        _ => text_response("Both records received."),
+    })
+    .await?;
+    let completed = timeout(Duration::from_secs(15), async {
+        let mut context = lookup_context();
+        let mut pending = std::collections::HashSet::from(["xyz", "abc"]);
+        let mut ids = std::collections::HashSet::new();
+        // The client may receive the two calls in one message or on successive turns.
+        while !pending.is_empty() {
+            let message = g.turn(&context, "toolUse").await?;
+            let mut replies = Vec::new();
+            for call in message["content"].as_array().unwrap() {
+                assert_eq!(call["type"], "toolCall");
+                assert_eq!(call["name"], "lookup");
+                let id = call["id"].as_str().context("missing lookup id")?;
+                assert!(ids.insert(id.to_owned()), "duplicate client id {id}");
+                let key = call["arguments"]["key"].as_str().context("missing key")?;
+                assert!(pending.remove(key), "unexpected or repeated lookup {key}");
+                let output = if pending.is_empty() { SIBLING } else { &large };
+                replies.push(tool_result(id, "lookup", output));
+            }
+            assert!(!replies.is_empty(), "missing batch sibling");
+            let messages = context["messages"].as_array_mut().unwrap();
+            messages.push(message);
+            messages.extend(replies);
+        }
+        g.turn(&context, "stop").await
+    })
+    .await;
+    let requests = g.finish_session().await?;
+    let answer = completed.context("stalled on oversized result in a batch")??;
+    assert_eq!(answer["content"][0]["text"], "Both records received.");
+    // Either MCP output or an ACP text continuation can carry the oversized result.
+    let received: String = parts(requests.last().unwrap())
+        .filter_map(|p| {
+            p["text"]
+                .as_str()
+                .or_else(|| p["functionResponse"]["response"]["output"].as_str())
+        })
+        .collect();
+    assert!(
+        received.contains(&large),
+        "missing or truncated 55 KiB result"
+    );
+    assert!(received.contains(SIBLING), "missing sibling result");
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]

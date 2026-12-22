@@ -4,6 +4,7 @@ use crate::{
     prompt::{self, Fingerprint},
     request::Input,
     stream::Turn,
+    tools,
 };
 use anyhow::{Context, Result, bail, ensure};
 use axum::http::StatusCode;
@@ -23,6 +24,7 @@ struct Announcement {
 
 struct Pending {
     client_id: String,
+    client_name: String,
     agy_id: String,
     call: Call,
 }
@@ -53,7 +55,7 @@ impl State {
         match &self.pending {
             Some(p) => {
                 reply["id"] == p.client_id
-                    && reply["name"] == p.call.name
+                    && reply["name"] == p.client_name
                     && !p.call.reply.is_closed()
             }
             None => reply.is_null(),
@@ -165,7 +167,11 @@ impl Worker {
             let registered = params["toolCall"]["name"]
                 .as_str()
                 .and_then(mcp::client_tool)
-                .is_some_and(|n| self.bridge.as_ref().is_some_and(|b| b.names.contains(n)));
+                .is_some_and(|n| {
+                    self.bridge
+                        .as_ref()
+                        .is_some_and(|b| b.routes.contains_key(n))
+                });
             let option = params["options"]
                 .as_array()
                 .into_iter()
@@ -193,14 +199,25 @@ impl Worker {
         self.state.announced.clear();
         self.state.answered.clear();
         self.state.occupied = None;
+        self.send_prompt(blocks).await
+    }
+
+    async fn send_prompt(&mut self, blocks: Vec<Value>) -> Result<()> {
         let mut msg = json!({"jsonrpc":"2.0","id":self.serial,"method":"session/prompt","params":{"sessionId":self.session}});
         msg["params"]["prompt"] = Value::Array(blocks);
         self.send(msg).await
     }
 
-    // Never let a short result race a new steering message or let agy cut a
-    // large result at its 48 KiB tool boundary. Cancel, drain the same prompt,
-    // then send the complete result and any steering as ordinary ACP input.
+    // agy accepts steering by settling the previous prompt. Keep MCP held
+    // until that acknowledgement so neither the tool result nor a sibling
+    // can trigger another generation before the new input arrives.
+    async fn steer(&mut self, blocks: Vec<Value>, turn: &mut Turn<'_>) -> Result<()> {
+        let previous = self.serial;
+        self.serial += 1;
+        self.send_prompt(blocks).await?;
+        self.drain(previous, turn).await
+    }
+
     async fn interrupt(&mut self, pending: Option<Pending>, turn: &mut Turn<'_>) -> Result<()> {
         self.send(
             json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":self.session}}),
@@ -212,23 +229,30 @@ impl Worker {
                 "isError":true
             }));
         }
+        self.drain(self.serial, turn).await
+    }
+
+    async fn drain(&mut self, id: u32, turn: &mut Turn<'_>) -> Result<()> {
         loop {
             let line = self
                 .lines
                 .next_line()
                 .await?
-                .context("agy closed during cancellation")?;
+                .context("agy closed before settling the previous prompt")?;
             let msg: Value = serde_json::from_str(&line)?;
             if msg.get("method").is_some() {
                 if !msg["id"].is_null() {
                     self.client_request(&msg, false).await?;
                 }
-            } else if msg["id"] == self.serial {
+            } else if msg["id"] == id {
                 ensure!(
-                    msg["result"]["stopReason"] == "cancelled",
-                    "agy did not cancel the parked prompt"
+                    msg["result"]["stopReason"] == "cancelled"
+                        || (id != self.serial && msg["result"]["stopReason"] == "end_turn"),
+                    "agy did not settle the parked prompt: {}",
+                    msg["result"]["stopReason"]
                 );
                 turn.usage.acp(&msg["result"]["usage"], self.state.occupied);
+                turn.message["usage"] = turn.usage.snapshot(turn.price);
                 return Ok(());
             }
         }
@@ -330,15 +354,24 @@ impl Worker {
                 .map_err(|_| anyhow::anyhow!("Expired duplicate MCP request"))?;
             return Ok(false);
         }
+        // Correlate on agy's original arguments and ID. Only the call sent
+        // to omp (and its matching result) uses the client's tool identity.
+        let route = self
+            .bridge
+            .as_ref()
+            .and_then(|b| b.routes.get(&call.name))
+            .context("Unregistered MCP tool")?;
+        let (name, arguments) = route.translate(&call.name, &call.args)?;
         output.finish(turn).await?;
         let id = Uuid::new_v4().to_string();
         if let Some(n) = self.state.occupied {
             turn.message["usage"]["contextTokens"] = json!(n);
         }
-        turn.publish(json!({"type":"toolCall","id":id,"name":call.name,"arguments":call.args}))
+        turn.publish(json!({"type":"toolCall","id":id,"name":name,"arguments":arguments}))
             .await?;
         self.state.pending = Some(Pending {
             client_id: id,
+            client_name: name.to_owned(),
             agy_id: announcement.id,
             call,
         });
@@ -503,7 +536,7 @@ pub async fn run(
         .iter()
         .map(prompt::fingerprint)
         .collect::<Result<Vec<_>>>()?;
-    let mut instructions = body["systemInstruction"]["parts"]
+    let instructions = body["systemInstruction"]["parts"]
         .as_array()
         .into_iter()
         .flatten()
@@ -513,19 +546,21 @@ pub async fn run(
     let policy = &body["toolConfig"]["functionCallingConfig"];
     let required = policy["mode"] == "ANY";
     let allowed = policy["allowedFunctionNames"].as_array();
-    let tools = body["tools"][0]["functionDeclarations"]
+    let selected = body["tools"][0]["functionDeclarations"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|t| policy["mode"] != "NONE" && allowed.is_none_or(|a| a.contains(&t["name"])))
-        .cloned()
-        .collect::<Vec<_>>();
+        .filter(|t| policy["mode"] != "NONE" && allowed.is_none_or(|a| a.contains(&t["name"])));
+    let tools = tools::bridge(selected);
+    // A forced choice applies to one generation, not the lifetime of the
+    // worker. The exposed inventory, not the one-shot hint, determines reuse.
+    let mut hint = String::new();
     if required {
-        instructions.push_str("\nInvoke a client tool before answering. Available client tools: ");
+        hint.push_str("\nInvoke a client tool before answering. Available client tools: ");
         for t in &tools {
-            instructions.push_str(mcp::TOOL_PREFIX);
-            instructions.push_str(t["name"].as_str().unwrap());
-            instructions.push(' ');
+            hint.push_str(mcp::TOOL_PREFIX);
+            hint.push_str(&t.name);
+            hint.push(' ');
         }
     }
     let key = prompt::digest(&(session, model, &input.effort, &instructions, &tools))?;
@@ -543,37 +578,36 @@ pub async fn run(
     let mut resumed = false;
     if let Some(pending) = worker.state.pending.take() {
         let reply = &tail[0]["parts"][0]["functionResponse"];
-        if tail.len() == 1
-            && tail[0]["parts"]
-                .as_array()
-                .is_some_and(|parts| parts.len() == 1)
-            && let Some(output) = prompt::mcp_reply(reply)?
-        {
-            let identity = prompt::digest(&(&pending.call.name, &pending.call.args))?;
-            worker
-                .state
-                .answered
-                .insert(pending.agy_id, (identity, output.clone()));
-            pending
-                .call
-                .reply
-                .send(output)
-                .map_err(|_| anyhow::anyhow!("agy abandoned the MCP request"))?;
-            resumed = true;
-        } else {
-            timeout(
-                Duration::from_secs(10),
-                worker.interrupt(Some(pending), turn),
-            )
-            .await
-            .context("agy cancellation timed out")??;
+        let output = prompt::mcp_reply(reply)?;
+        let steer = if output.is_some() { &tail[1..] } else { tail };
+        if !steer.is_empty() {
+            for blocks in prompt::prompts(steer, "")? {
+                timeout(Duration::from_secs(15), worker.steer(blocks, turn))
+                    .await
+                    .context("agy steering timed out")??;
+            }
         }
+        let output = output.unwrap_or_else(|| json!({
+                "content":[{"type":"text","text":format!("Full tool result supplied separately in the client input, id={}.",pending.client_id)}],
+                "isError": reply["response"].get("error").is_some()
+            }));
+        let identity = prompt::digest(&(&pending.call.name, &pending.call.args))?;
+        worker
+            .state
+            .answered
+            .insert(pending.agy_id, (identity, output.clone()));
+        pending
+            .call
+            .reply
+            .send(output)
+            .map_err(|_| anyhow::anyhow!("agy abandoned the MCP request"))?;
+        resumed = true;
     }
     worker.state.prefix = history;
     if resumed {
         worker.drive(turn, false, false, input.accept_empty).await?;
     } else {
-        let mut prompts = prompt::prompts(tail)?.into_iter().peekable();
+        let mut prompts = prompt::prompts(tail, &hint)?.into_iter().peekable();
         while let Some(blocks) = prompts.next() {
             worker.begin_prompt(blocks).await?;
             worker
@@ -585,7 +619,7 @@ pub async fn run(
         && let Some(id) = prompt::assistant(&turn.message)?
     {
         worker.state.prefix.push(id);
-        pool.put(key, worker);
+        pool.put(key, worker, !session.is_empty());
     }
     Ok(())
 }

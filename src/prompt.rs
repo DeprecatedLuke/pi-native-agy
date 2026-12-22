@@ -184,7 +184,7 @@ impl Builder {
     }
 }
 
-pub fn prompts(entries: &[Value]) -> Result<Vec<Vec<Value>>> {
+pub fn prompts(entries: &[Value], hint: &str) -> Result<Vec<Vec<Value>>> {
     let mut b = Builder::default();
     let history = entries.iter().rposition(|e| e["role"] == "model");
     if history.is_some() {
@@ -216,6 +216,7 @@ pub fn prompts(entries: &[Value]) -> Result<Vec<Vec<Value>>> {
     if entries.last().is_some_and(|e| e["role"] == "model") {
         b.append("\nContinue from the last step.");
     }
+    b.append(hint);
     b.finish();
     let count = b.chunks.len();
     ensure!(count > 0, "No new input for agy");
