@@ -1,7 +1,8 @@
 import { once } from "node:events";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { createServer } from "node:net";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import type { Model } from "@oh-my-pi/pi-ai";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 
@@ -13,6 +14,7 @@ import { createInterface } from "node:readline";
 const home = process.env.HOME;
 const sessionId = "5eaf8123-084e-4332-b613-cda8c86708bf";
 const value = "gemini-4-neon-high";
+let stepIndex = 0;
 const send = frame => console.log(JSON.stringify({ jsonrpc: "2.0", ...frame }));
 for await (const line of createInterface({ input: process.stdin })) {
   const { id, method, params } = JSON.parse(line);
@@ -31,8 +33,8 @@ for await (const line of createInterface({ input: process.stdin })) {
     const text = "received: " + prompt;
     const logs = home + "/.gemini/antigravity-cli/brain/" + sessionId + "/.system_generated/logs";
     mkdirSync(logs, { recursive: true });
-    const step = { type: "PLANNER_RESPONSE", step_index: 1, status: "DONE", content: text };
-    writeFileSync(logs + "/transcript_full.jsonl", JSON.stringify(step) + "\n");
+    const step = { type: "PLANNER_RESPONSE", step_index: ++stepIndex, status: "DONE", content: text };
+    appendFileSync(logs + "/transcript_full.jsonl", JSON.stringify(step) + "\n");
     const update = { sessionUpdate: "agent_message_chunk", content: { type: "text", text } };
     send({ method: "session/update", params: { sessionId, update } });
     send({ id, result: { stopReason: "end_turn" } });
@@ -42,7 +44,93 @@ for await (const line of createInterface({ input: process.stdin })) {
 }
 `;
 
-if (process.argv[1] === import.meta.path && process.argv[2] === "probe") {
+interface NativeRequest {
+  status(): Promise<number>;
+  read(): Promise<Uint8Array | null>;
+  cancel(): void;
+}
+interface NativeEngine {
+  request(operation: "models" | "stream", body: string): NativeRequest;
+  close(): void;
+}
+interface NativeAddon {
+  createEngine(helper: string, args: string[], env: Record<string, string>): Promise<NativeEngine>;
+}
+interface AssistantReply {
+  role: "assistant";
+  content: Array<{ type: string; text?: string }>;
+  stopReason: string;
+  errorMessage?: string;
+}
+interface WorkerJob {
+  addonPath: string;
+  helper: string;
+  args: string[];
+  env: Record<string, string>;
+  sessionId: string;
+  messages: unknown[];
+}
+
+async function runNativeTurn(
+  engine: NativeEngine,
+  messages: unknown[],
+  sessionId: string,
+): Promise<AssistantReply> {
+  const req = engine.request(
+    "stream",
+    JSON.stringify({
+      modelId: "gemini-4-neon",
+      context: { messages },
+      options: { sessionId },
+    }),
+  );
+  const status = await req.status();
+  const chunks: Uint8Array[] = [];
+  for (;;) {
+    const chunk = await req.read();
+    if (chunk === null) break;
+    chunks.push(chunk);
+  }
+  const text = Buffer.concat(chunks).toString("utf8");
+  if (status !== 200) throw new Error(`Unexpected status ${status}: ${text}`);
+  let reply: AssistantReply | undefined;
+  for (const line of text.split("\n")) {
+    if (!line.startsWith("data:")) continue;
+    const payload = line.slice(5).trim();
+    if (!payload || payload === "[DONE]") continue;
+    const event = JSON.parse(payload) as {
+      type: string;
+      message?: AssistantReply;
+      error?: AssistantReply;
+    };
+    if (event.type === "done" && event.message) reply = event.message;
+    else if (event.type === "error" && event.error) reply = event.error;
+  }
+  if (!reply) throw new Error(`Missing terminal SSE event: ${text}`);
+  if (reply.stopReason === "error") throw new Error(reply.errorMessage);
+  return reply;
+}
+
+if (!Bun.isMainThread) {
+  const port = globalThis as unknown as {
+    addEventListener(type: "message", listener: (event: MessageEvent<WorkerJob>) => void): void;
+    postMessage(message: unknown): void;
+  };
+  port.addEventListener("message", async ({ data }) => {
+    try {
+      const addon: NativeAddon = createRequire(import.meta.url)(data.addonPath);
+      const engine = await addon.createEngine(data.helper, data.args, data.env);
+      const reply = await runNativeTurn(engine, data.messages, data.sessionId);
+      engine.close();
+      port.postMessage({ ok: true, reply });
+    } catch (error) {
+      port.postMessage({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+} else if (process.argv[1] === import.meta.path && process.argv[2] === "probe") {
   // Only load the native provider inside the isolated host, never with the caller's profile.
   if (process.env.PI_NATIVE_AGY_BIN !== join(process.env.HOME!, "fake-acp.js")) {
     throw new Error("Missing isolated ACP fixture");
@@ -100,6 +188,63 @@ if (process.argv[1] === import.meta.path && process.argv[2] === "probe") {
   await closed;
   server.close();
   console.log(JSON.stringify({ ids: models.map((m) => m.id), text, message, cancelled }));
+} else if (process.argv[1] === import.meta.path && process.argv[2] === "shared") {
+  if (process.env.PI_NATIVE_AGY_BIN !== join(process.env.HOME!, "fake-acp.js")) {
+    throw new Error("Missing isolated ACP fixture");
+  }
+  const root = join(import.meta.dir, "../target");
+  const release = join(root, "release/pi-native-agy.node");
+  const addonPath = process.env.PI_NATIVE_AGY_ADDON
+    ? resolve(process.env.PI_NATIVE_AGY_ADDON)
+    : existsSync(release)
+      ? release
+      : join(root, "debug/pi-native-agy.node");
+  const helper = join(dirname(addonPath), "pi-native-agy-mcp");
+  const args = [`--agy=${process.env.PI_NATIVE_AGY_BIN}`];
+  const env = {
+    HOME: process.env.HOME!,
+    PATH: process.env.PATH!,
+    TMPDIR: process.env.TMPDIR!,
+  };
+  const addon: NativeAddon = createRequire(import.meta.url)(addonPath);
+  const mainEngine = await addon.createEngine(helper, args, env);
+
+  const sessionId = "cross-thread-subagent";
+  const user1 = { role: "user", content: "first turn", timestamp: 0 };
+  const turn1 = await runNativeTurn(mainEngine, [user1], sessionId);
+
+  const user2 = { role: "user", content: "second turn", timestamp: 1 };
+  const worker = new Worker(import.meta.path);
+  const {
+    promise: workerReply,
+    resolve: resolveReply,
+    reject: rejectReply,
+  } = Promise.withResolvers<AssistantReply>();
+  worker.addEventListener("error", (event) => rejectReply(new Error(event.message)));
+  worker.addEventListener(
+    "message",
+    (event: MessageEvent<{ ok: boolean; reply?: AssistantReply; error?: string }>) => {
+      if (event.data.ok && event.data.reply) resolveReply(event.data.reply);
+      else rejectReply(new Error(event.data.error ?? "Worker turn failed"));
+    },
+  );
+  const job: WorkerJob = {
+    addonPath,
+    helper,
+    args,
+    // Reverse key insertion order to confirm canonical EngineKey sorting.
+    env: { TMPDIR: env.TMPDIR, PATH: env.PATH, HOME: env.HOME },
+    sessionId,
+    messages: [user1, turn1, user2],
+  };
+  worker.postMessage(job);
+  const turn2 = await workerReply;
+  worker.terminate();
+
+  const user3 = { role: "user", content: "third turn", timestamp: 2 };
+  const turn3 = await runNativeTurn(mainEngine, [user1, turn1, user2, turn2, user3], sessionId);
+  mainEngine.close();
+  console.log(JSON.stringify({ turn1, turn2, turn3 }));
 } else {
   // This file also runs as the standalone plugin host, where bun:test is unavailable.
   const { expect, test } = await import("bun:test");
@@ -152,4 +297,42 @@ if (process.argv[1] === import.meta.path && process.argv[2] === "probe") {
       checkNative(settings);
     }, 15_000);
   }
+
+  test("main thread and Bun Worker share one process-wide NativeEngine and warm ACP worker", () => {
+    const home = mkdtempSync("/tmp/agy-addon-shared-");
+    try {
+      const binary = join(home, "fake-acp.js");
+      writeFileSync(binary, acp, { mode: 0o700 });
+      const child = Bun.spawnSync([process.execPath, "--no-env-file", import.meta.path, "shared"], {
+        cwd: import.meta.dir,
+        env: {
+          HOME: home,
+          TMPDIR: home,
+          PATH: home,
+          PI_NATIVE_AGY_BIN: binary,
+          PI_NATIVE_AGY_ADDON: process.env.PI_NATIVE_AGY_ADDON,
+        },
+        timeout: 15_000,
+        killSignal: "SIGKILL",
+      });
+      expect(child.exitedDueToTimeout, "Cross-thread native host timed out").not.toBe(true);
+      expect(child.exitCode, child.stderr.toString()).toBe(0);
+      const parents = readFileSync(join(home, "parents"), "utf8").trim().split("\n");
+      expect(parents).toEqual([String(child.pid)]);
+      const output = JSON.parse(child.stdout.toString()) as {
+        turn1: AssistantReply;
+        turn2: AssistantReply;
+        turn3: AssistantReply;
+      };
+      const textOf = (reply: AssistantReply) =>
+        reply.content.map((block) => block.text ?? "").join("");
+      expect(textOf(output.turn1)).toBe("received: first turn");
+      expect(textOf(output.turn2)).toBe("received: second turn");
+      expect(textOf(output.turn2)).not.toContain("Conversation history supplied by the client");
+      expect(textOf(output.turn3)).toBe("received: third turn");
+      expect(textOf(output.turn3)).not.toContain("Conversation history supplied by the client");
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, 20_000);
 }

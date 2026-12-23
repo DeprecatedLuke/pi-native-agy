@@ -3,7 +3,10 @@ use clap::Parser;
 use napi::{Error, Result, bindgen_prelude::Buffer};
 use napi_derive::napi;
 use pi_native_agy::{Config, Engine};
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{Arc, LazyLock, Once, PoisonError, Weak},
+};
 use tokio::{
     runtime::{Builder, Handle},
     sync::{Mutex, mpsc, oneshot},
@@ -13,15 +16,22 @@ use tokio_stream::StreamExt;
 
 #[napi_derive::module_init]
 fn init() {
-    // Avoid allocating one extra omp thread per logical CPU.
-    let runtime = Builder::new_multi_thread()
-        .worker_threads(2)
-        .thread_name("pi-native-agy")
-        .enable_all()
-        .build()
-        .expect("Cannot start the agy runtime");
-    napi::bindgen_prelude::create_custom_tokio_runtime(runtime);
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        // Avoid allocating one extra omp thread per logical CPU.
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("pi-native-agy")
+            .enable_all()
+            .build()
+            .expect("Cannot start the agy runtime");
+        napi::bindgen_prelude::create_custom_tokio_runtime(runtime);
+    });
 }
+
+type EngineKey = (String, Vec<String>, Vec<(String, String)>);
+static ENGINES: LazyLock<std::sync::Mutex<HashMap<EngineKey, Weak<Engine>>>> =
+    LazyLock::new(Default::default);
 
 #[napi]
 pub struct NativeEngine {
@@ -35,10 +45,37 @@ pub async fn create_engine(
     args: Vec<String>,
     env: HashMap<String, String>,
 ) -> Result<NativeEngine> {
+    let mut sorted_env: Vec<(String, String)> =
+        env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    sorted_env.sort_unstable();
+    let key: EngineKey = (helper.clone(), args.clone(), sorted_env);
+
+    {
+        let mut guard = ENGINES.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.retain(|_, v| v.strong_count() > 0);
+        if let Some(engine) = guard.get(&key).and_then(Weak::upgrade) {
+            return Ok(NativeEngine {
+                engine: Some(engine),
+                runtime: Handle::current(),
+            });
+        }
+    }
+
     let config = Config::try_parse_from(std::iter::once("pi-native-agy".to_owned()).chain(args))
         .map_err(|e| Error::from_reason(e.to_string()))?;
-    let engine = Engine::new(config, helper.into(), env)
+    let created = Engine::new(config, helper.into(), env)
         .map_err(|e| Error::from_reason(format!("{e:#}")))?;
+
+    let engine = {
+        let mut guard = ENGINES.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.retain(|_, v| v.strong_count() > 0);
+        if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
+            existing
+        } else {
+            guard.insert(key, Arc::downgrade(&created));
+            created
+        }
+    };
     Ok(NativeEngine {
         engine: Some(engine),
         runtime: Handle::current(),
