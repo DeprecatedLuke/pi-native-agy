@@ -42,11 +42,16 @@ impl Launcher {
         !matches!(self, Self::Direct(_))
     }
 
-    pub fn command(&self, dir: &Path, profile: Option<&Path>, tools: bool) -> Result<Command> {
+    pub fn command(
+        &self,
+        dir: &Path,
+        profile: Option<&Path>,
+        helper: Option<&Path>,
+    ) -> Result<Command> {
         match self {
             Self::Direct(agy) => Ok(Command::new(agy)),
             #[cfg(target_os = "linux")]
-            Self::Bubblewrap { bwrap, agy } => linux::command(bwrap, agy, dir, profile, tools)
+            Self::Bubblewrap { bwrap, agy } => linux::command(bwrap, agy, dir, profile, helper)
                 .context("Cannot prepare the agy bwrap sandbox"),
         }
     }
@@ -104,7 +109,7 @@ mod linux {
         agy: &Path,
         dir: &Path,
         profile: Option<&Path>,
-        tools: bool,
+        helper: Option<&Path>,
     ) -> Result<Command> {
         let mut cmd = Command::new(bwrap);
         cmd.env_clear()
@@ -197,10 +202,9 @@ mod linux {
                 Err(e) => return Err(e).context("Cannot open the agy file login for the sandbox"),
             }
         }
-        if tools {
-            // /proc/<host pid>/exe isn't visible here. Copy the running image
-            // from its FD so a concurrent gateway rebuild cannot change it.
-            copy(&mut cmd, File::open("/proc/self/exe")?, "0555", BRIDGE);
+        if let Some(helper) = helper {
+            // Copy only the stdio helper into the worker, never Bun or the addon.
+            copy(&mut cmd, File::open(helper)?, "0555", BRIDGE);
             cmd.arg("--ro-bind")
                 .arg(dir.join(".agents"))
                 .arg(Path::new(CWD).join(".agents"));

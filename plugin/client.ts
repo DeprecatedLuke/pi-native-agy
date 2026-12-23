@@ -4,13 +4,12 @@ import type { Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { streamPiNative } from "@oh-my-pi/pi-ai/providers/pi-native-client";
 import { fetchPiNativeModels } from "@oh-my-pi/pi-catalog";
 import { isChatModel, provider, sessionPolicy } from "./catalog";
+import { nativeRequest } from "./native";
 
 let ready: Promise<string> | undefined;
 
 function start() {
-  const release = join(import.meta.dir, "../target/release/pi-native-agy");
-  const debug = join(import.meta.dir, "../target/debug/pi-native-agy");
-  const binary = process.env.PI_NATIVE_AGY_PROXY || (existsSync(release) ? release : debug);
+  const binary = process.env.PI_NATIVE_AGY_PROXY!;
   if (!existsSync(binary)) {
     throw new Error("Missing pi-native-agy binary. Run task release from the repository root.");
   }
@@ -65,7 +64,8 @@ function start() {
   return handshake;
 }
 
-async function localRequest(path: string, init?: RequestInit) {
+async function localRequest(path: "models" | "stream", init?: RequestInit, caller?: AbortSignal) {
+  if (!process.env.PI_NATIVE_AGY_PROXY) return nativeRequest(path, init, caller);
   init?.signal?.throwIfAborted();
   const unix = await (ready ??= start());
   init?.signal?.throwIfAborted();
@@ -82,10 +82,18 @@ export async function roster(url?: string, token?: string) {
     providerId: provider,
     baseUrl: url ?? "http://localhost",
     apiKey: url ? token : undefined,
-    fetch: (input, init) =>
-      url
-        ? fetch(input, { ...init, signal, redirect: "error" })
-        : localRequest("models", { ...init, signal }),
+    fetch: async (input, init) => {
+      if (url) return fetch(input, { ...init, signal, redirect: "error" });
+      const response = await localRequest("models", { ...init, signal });
+      // Otherwise the catalog reports an auth-gateway failure at a synthetic URL.
+      if (!response.ok) {
+        const body = (await response.json().catch(() => null)) as {
+          error?: { message?: string };
+        } | null;
+        throw new Error(body?.error?.message || `agy model discovery failed (${response.status})`);
+      }
+      return response;
+    },
   });
   if (!rows) throw new Error("agy gateway does not support model discovery");
   // Older pi-native decoders omit session capabilities from discovery.
@@ -96,6 +104,6 @@ export function stream(model: Model, context: Context, options: SimpleStreamOpti
   return streamPiNative({ ...model, baseUrl: "http://localhost", headers: undefined }, context, {
     ...options,
     apiKey: undefined,
-    fetch: (_url, init) => localRequest("stream", init),
+    fetch: (_url, init) => localRequest("stream", init, options.signal),
   });
 }

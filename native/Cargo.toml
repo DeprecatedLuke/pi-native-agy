@@ -1,0 +1,19 @@
+[package]
+name = "pi-native-agy-addon"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+clap = "4"
+napi = { version = "3", default-features = false, features = ["napi8", "tokio_rt"] }
+napi-derive = "3"
+pi-native-agy = { path = ".." }
+tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
+tokio-stream = "0.1"
+
+[build-dependencies]
+napi-build = "2"

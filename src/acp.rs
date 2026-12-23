@@ -5,12 +5,12 @@ use serde_json::{Value, json};
 #[cfg(all(debug_assertions, feature = "fixtures"))]
 use std::os::unix::fs::OpenOptionsExt;
 use std::{
-    collections::VecDeque,
-    fs,
-    os::unix::fs::PermissionsExt,
-    path::PathBuf,
+    collections::{HashMap, VecDeque},
+    fs::{self, File},
+    os::unix::fs::{MetadataExt, PermissionsExt},
+    path::{Path, PathBuf},
     process::Stdio,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Once},
     time::{Duration, Instant},
 };
 use tempfile::TempDir;
@@ -21,6 +21,55 @@ use tokio::{
     time::timeout,
 };
 
+pub struct Scratch {
+    dir: TempDir,
+    _lease: File,
+}
+
+impl Scratch {
+    pub fn new() -> Result<Self> {
+        let uid = rustix::process::geteuid().as_raw();
+        let root = std::env::temp_dir().join(format!("pna-{uid}"));
+        crate::conversation::private_dir(&root)?;
+        let meta = root.symlink_metadata()?;
+        ensure!(
+            meta.uid() == uid && meta.mode() & 0o077 == 0,
+            "Expected a private worker directory at {}",
+            root.display()
+        );
+        // RPC clients can terminate Bun without running exit handlers. Only
+        // recover marked workers whose owner no longer holds the directory lock.
+        static SWEEP: Once = Once::new();
+        SWEEP.call_once(|| {
+            if let Ok(entries) = fs::read_dir(&root) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if entry.file_name().as_encoded_bytes().starts_with(b"w-")
+                        && entry.file_type().is_ok_and(|ty| ty.is_dir())
+                        && path.join(".pi-native-agy").is_file()
+                        && let Ok(lease) = File::open(&path)
+                        && lease.try_lock().is_ok()
+                    {
+                        let _ = fs::remove_dir_all(path);
+                    }
+                }
+            }
+        });
+        let dir = tempfile::Builder::new()
+            .prefix("w-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(root)?;
+        let lease = File::open(dir.path())?;
+        lease.try_lock()?;
+        File::create_new(dir.path().join(".pi-native-agy"))?;
+        Ok(Self { dir, _lease: lease })
+    }
+
+    pub fn path(&self) -> &Path {
+        self.dir.path()
+    }
+}
+
 pub struct Worker {
     process: Child,
     stdin: ChildStdin,
@@ -30,7 +79,7 @@ pub struct Worker {
     pub meter: crate::generation::Meter,
     pub lease: Option<Arc<crate::checkpoint::Lease>>,
     instructions: String,
-    pub dir: TempDir,
+    pub dir: Scratch,
     pub sandboxed: bool,
     pub profile: Option<PathBuf>,
     pub session: String,
@@ -45,27 +94,20 @@ impl Drop for Worker {
 
 impl Worker {
     pub fn launch(pool: &Pool, tools: Option<&[Tool]>, instructions: String) -> Result<Self> {
-        Self::spawn(pool, tools, instructions, Self::scratch()?)
-    }
-
-    pub fn scratch() -> Result<TempDir> {
-        Ok(tempfile::Builder::new()
-            .prefix("pi-native-agy-")
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir()?)
+        Self::spawn(pool, tools, instructions, Scratch::new()?)
     }
 
     pub fn spawn(
         pool: &Pool,
         tools: Option<&[Tool]>,
         instructions: String,
-        dir: TempDir,
+        dir: Scratch,
     ) -> Result<Self> {
         let sandboxed = pool.launcher.sandboxed();
         let bridge = tools
-            .map(|t| Bridge::install(dir.path(), t, sandboxed))
+            .map(|t| Bridge::install(dir.path(), t, sandboxed, &pool.helper))
             .transpose()?;
-        let profile = std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".gemini"));
+        let profile = pool.profile.clone();
         #[cfg(all(debug_assertions, feature = "fixtures"))]
         let fixture = pool.wire_port.or(pool.acp_fixture_port);
         #[cfg(all(debug_assertions, feature = "fixtures"))]
@@ -90,9 +132,15 @@ impl Worker {
         } else {
             profile
         };
-        let mut cmd = pool
-            .launcher
-            .command(dir.path(), profile.as_deref(), bridge.is_some())?;
+        let mut cmd = pool.launcher.command(
+            dir.path(),
+            profile.as_deref(),
+            bridge.as_ref().map(|_| pool.helper.as_path()),
+        )?;
+        if !sandboxed && let Host::Plugin { env, .. } = &pool.host {
+            // Do not leak the rest of omp's environment to the CLI.
+            cmd.env_clear().envs(env);
+        }
         cmd.arg("acp")
             .arg("--include-default-customizations=false")
             .env_remove("PI_NATIVE_AGY_TOKEN")
@@ -421,11 +469,22 @@ impl Idle {
     }
 }
 
+pub enum Host {
+    Standalone,
+    Plugin {
+        helper: PathBuf,
+        env: HashMap<String, String>,
+    },
+}
+
 pub struct Pool {
     #[cfg(all(debug_assertions, feature = "fixtures"))]
     pub wire_port: Option<u16>,
     #[cfg(all(debug_assertions, feature = "fixtures"))]
     acp_fixture_port: Option<u16>,
+    host: Host,
+    profile: Option<PathBuf>,
+    helper: PathBuf,
     launcher: sandbox::Launcher,
     diag_dir: Option<PathBuf>,
     pub store: Option<crate::checkpoint::Store>,
@@ -434,15 +493,34 @@ pub struct Pool {
 }
 
 impl Pool {
-    pub fn new(
-        binary: PathBuf,
-        sandboxed: bool,
-        diag_dir: Option<PathBuf>,
-        state: crate::checkpoint::Options,
-        #[cfg(all(debug_assertions, feature = "fixtures"))] wire_port: Option<u16>,
-        #[cfg(all(debug_assertions, feature = "fixtures"))] acp_fixture_port: Option<u16>,
-    ) -> Result<Self> {
-        let launcher = sandbox::Launcher::new(binary, sandboxed)?;
+    pub fn new(config: crate::Config, host: Host) -> Result<Self> {
+        let crate::Config {
+            agy,
+            sandbox: sandboxed,
+            diag_dir,
+            state,
+            #[cfg(all(debug_assertions, feature = "fixtures"))]
+                fixture_port: wire_port,
+            #[cfg(all(debug_assertions, feature = "fixtures"))]
+            acp_fixture_port,
+        } = config;
+        let (helper, home) = match &host {
+            Host::Standalone => {
+                #[cfg(target_os = "linux")]
+                let program = PathBuf::from(format!("/proc/{}/exe", std::process::id()));
+                #[cfg(not(target_os = "linux"))]
+                let program = std::env::current_exe()?;
+                (program, std::env::var_os("HOME").map(PathBuf::from))
+            }
+            Host::Plugin { helper, env } => (
+                helper
+                    .canonicalize()
+                    .context("Cannot locate pi-native-agy-mcp; run task release")?,
+                env.get("HOME").map(PathBuf::from),
+            ),
+        };
+        let profile = home.map(|path| path.join(".gemini"));
+        let launcher = sandbox::Launcher::new(agy, sandboxed)?;
         if let Some(path) = &diag_dir {
             crate::conversation::private_dir(path)?;
         }
@@ -450,7 +528,7 @@ impl Pool {
         let fixture = acp_fixture_port.is_some() || wire_port.is_some();
         #[cfg(not(all(debug_assertions, feature = "fixtures")))]
         let fixture = false;
-        let store = crate::checkpoint::Store::new(state, sandboxed, fixture)?;
+        let store = crate::checkpoint::Store::new(state, sandboxed, fixture, profile.clone())?;
         let idle = Arc::new(Mutex::new(VecDeque::<Idle>::new()));
         let weak = Arc::downgrade(&idle);
         tokio::spawn(async move {
@@ -465,6 +543,9 @@ impl Pool {
             wire_port,
             #[cfg(all(debug_assertions, feature = "fixtures"))]
             acp_fixture_port,
+            host,
+            profile,
+            helper,
             launcher,
             diag_dir,
             store,

@@ -1,5 +1,5 @@
 use crate::{
-    acp::Worker,
+    acp::Scratch,
     attempts,
     conversation::{Source, private_dir},
     prompt::{Fingerprint, digest},
@@ -15,7 +15,6 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tempfile::TempDir;
 use uuid::Uuid;
 
 #[derive(clap::Args)]
@@ -40,6 +39,7 @@ pub struct Store {
     limit: u64,
     sandboxed: bool,
     fixture: bool,
+    profile: Option<PathBuf>,
 }
 
 pub struct Lease {
@@ -94,7 +94,12 @@ fn native_tip(db: &rusqlite::Connection, expected: u64) -> Result<Fingerprint> {
 }
 
 impl Store {
-    pub fn new(opts: Options, sandboxed: bool, fixture: bool) -> Result<Option<Self>> {
+    pub fn new(
+        opts: Options,
+        sandboxed: bool,
+        fixture: bool,
+        profile: Option<PathBuf>,
+    ) -> Result<Option<Self>> {
         let Some(root) = opts.state_dir else {
             return Ok(None);
         };
@@ -111,6 +116,7 @@ impl Store {
             limit: opts.state_max_bytes,
             sandboxed,
             fixture,
+            profile,
         };
         store.prune(None)?;
         Ok(Some(store))
@@ -211,7 +217,7 @@ impl Lease {
         self.dir.file_name().unwrap().to_string_lossy().into_owned()
     }
 
-    pub async fn load(self: &Arc<Self>) -> Option<(TempDir, Tip)> {
+    pub async fn load(self: &Arc<Self>) -> Option<(Scratch, Tip)> {
         let lease = self.clone();
         tokio::task::spawn_blocking(move || lease.restore())
             .await
@@ -219,7 +225,7 @@ impl Lease {
             .ok()
     }
 
-    fn restore(&self) -> Result<(TempDir, Tip)> {
+    fn restore(&self) -> Result<(Scratch, Tip)> {
         let saved = self.dir.join("tip");
         let record = saved.join("manifest.json");
         ensure!(
@@ -234,12 +240,12 @@ impl Lease {
             session.to_string() == manifest.tip.session && !manifest.tip.prefix.is_empty(),
             "Invalid checkpoint"
         );
-        let dir = Worker::scratch()?;
+        let dir = Scratch::new()?;
         let private = self.store.sandboxed || self.store.fixture;
         let root = if private {
             dir.path().to_owned()
         } else {
-            PathBuf::from(std::env::var_os("HOME").context("Missing agy home")?).join(".gemini")
+            self.store.profile.clone().context("Missing agy home")?
         };
         let source = Source {
             root,

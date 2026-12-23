@@ -69,19 +69,35 @@ tasks:
         }
         await Bun.write(manifest,JSON.stringify(models,null,2)+"\n")'
   lock:
-    desc: Regenerate Cargo.lock using the local Cargo cache.
+    desc: Resolve new dependencies without updating unrelated locked versions.
     cmds:
-      - cargo generate-lockfile --offline
+      - cargo fetch
+  compile:
+    internal: true
+    cmds:
+      - cargo build --workspace --locked {{if eq .PROFILE "release"}}--release{{end}}
+      - |
+        cd target/{{.PROFILE}}
+        # Never overwrite a shared object mapped by a running omp.
+        tmp=$(mktemp ./pi-native-agy.XXXXXXXX)
+        trap 'rm -f "$tmp"' EXIT
+        cp libpi_native_agy_addon.so "$tmp"
+        mv -f "$tmp" pi-native-agy.node
   build:
-    desc: Build the debug gateway.
+    desc: Build the debug addon, stdio helper and optional gateway.
     cmds:
-      - cargo build --locked
+      - task: compile
+        vars: {PROFILE: debug}
   release:
-    desc: Build the release gateway used by the linked plugin.
+    desc: Build the release addon, stdio helper and optional gateway.
     cmds:
-      - cargo build --release --locked
+      - task: compile
+        vars: {PROFILE: release}
   test:
     desc: Run the Rust integration suites and the omp plugin tests.
+    deps: [build]
+    env:
+      PI_NATIVE_AGY_ADDON: '{{.TASKFILE_DIR}}/target/debug/pi-native-agy.node'
     cmds:
       - cargo test --locked --features fixtures {{.CLI_ARGS}}
       - cd plugin && bun --no-env-file test
@@ -92,15 +108,15 @@ tasks:
   check:
     desc: Check Rust, plugin types and formatting.
     cmds:
-      - cargo fmt --check
-      - cargo clippy --locked --all-targets -- -D warnings
+      - cargo fmt --all --check
+      - cargo clippy --workspace --locked --all-targets -- -D warnings
       - cargo clippy --locked --all-targets --features fixtures -- -D warnings
       - cd plugin && bun run tsgo --noEmit
       - cd plugin && bun run oxfmt --check *.ts
   fmt:
     desc: Format Rust and plugin TypeScript.
     cmds:
-      - cargo fmt
+      - cargo fmt --all
       - cd plugin && bun run oxfmt --write *.ts
   serve:
     desc: Interactive loopback server. For PID-based supervision run ./serve.
@@ -112,7 +128,7 @@ tasks:
     desc: List available models through the local plugin without installing it.
     deps: [setup, build]
     env:
-      PI_NATIVE_AGY_PROXY: '{{.TASKFILE_DIR}}/target/debug/pi-native-agy'
+      PI_NATIVE_AGY_ADDON: '{{.TASKFILE_DIR}}/target/debug/pi-native-agy.node'
     dotenv: ['.env']
     cmds:
       - omp models antigravity-cli --no-extensions -e ./plugin/index.ts --json
@@ -120,12 +136,12 @@ tasks:
     desc: Run omp with the local plugin and the Antigravity prompt.
     deps: [setup, build]
     env:
-      PI_NATIVE_AGY_PROXY: '{{.TASKFILE_DIR}}/target/debug/pi-native-agy'
+      PI_NATIVE_AGY_ADDON: '{{.TASKFILE_DIR}}/target/debug/pi-native-agy.node'
     dotenv: ['.env']
     cmds:
       - omp --no-extensions -e ./plugin/index.ts --system-prompt-template "${PI_NATIVE_AGY_PROMPT:-$HOME/.omp/agent/prompts/antigravity.md}" {{.CLI_ARGS}}
   link:
-    desc: Build the release gateway and link plugin/ into omp.
+    desc: Build the native addon and link plugin/ into omp.
     deps: [setup, release]
     cmds:
       - omp plugin link ./plugin
