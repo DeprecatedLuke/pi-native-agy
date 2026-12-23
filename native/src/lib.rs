@@ -1,9 +1,8 @@
-//! The addon shares the pi-native response encoder with the standalone CLI.
-//! No HTTP server, global request registry, or callback into JS from Rust threads.
+//! Stream pi-native responses into Bun without callbacks from Rust threads.
 use clap::Parser;
 use napi::{Error, Result, bindgen_prelude::Buffer};
 use napi_derive::napi;
-use pi_native_agy::{Config, Engine, Host};
+use pi_native_agy::{Config, Engine};
 use std::{collections::HashMap, sync::Arc};
 use tokio::{
     runtime::{Builder, Handle},
@@ -14,7 +13,7 @@ use tokio_stream::StreamExt;
 
 #[napi_derive::module_init]
 fn init() {
-    // Match the CLI instead of allocating one extra omp thread per logical CPU.
+    // Avoid allocating one extra omp thread per logical CPU.
     let runtime = Builder::new_multi_thread()
         .worker_threads(2)
         .thread_name("pi-native-agy")
@@ -38,11 +37,8 @@ pub async fn create_engine(
 ) -> Result<NativeEngine> {
     let config = Config::try_parse_from(std::iter::once("pi-native-agy".to_owned()).chain(args))
         .map_err(|e| Error::from_reason(e.to_string()))?;
-    let host = Host::Plugin {
-        helper: helper.into(),
-        env,
-    };
-    let engine = Engine::new(config, host).map_err(|e| Error::from_reason(format!("{e:#}")))?;
+    let engine = Engine::new(config, helper.into(), env)
+        .map_err(|e| Error::from_reason(format!("{e:#}")))?;
     Ok(NativeEngine {
         engine: Some(engine),
         runtime: Handle::current(),

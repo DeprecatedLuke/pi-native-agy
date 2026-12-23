@@ -1,5 +1,7 @@
 #![cfg(debug_assertions)] // --fixture-port is deliberately unavailable in release builds.
 
+mod common;
+
 use anyhow::{Context, Result};
 use axum::{
     Json, Router,
@@ -9,25 +11,16 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
+use common::{MODEL, Native};
 use futures_util::{StreamExt, stream};
-use reqwest::Client;
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
-    process::Stdio,
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tempfile::TempDir;
-use tokio::{
-    io::{AsyncBufReadExt, BufReader},
-    net::TcpListener,
-    process::{Child, Command},
-    time::timeout,
-};
-use uuid::Uuid;
+use tokio::time::timeout;
 
-const MODEL: &str = "gemini-4-neon";
 const CLOUD_MODEL: &str = "gemini-4-neon-high";
 
 struct Cloud {
@@ -100,66 +93,16 @@ fn failure(code: StatusCode, status: &str, message: &str) -> Response {
         .into_response()
 }
 
-struct Gateway {
-    _child: Child,
-    _home: TempDir,
-    client: Client,
-    url: String,
-    token: String,
-    cloud: Arc<Mutex<Cloud>>,
-}
+type Fixture = Native<Cloud>;
 
-impl Gateway {
+impl Fixture {
     async fn start(replies: impl IntoIterator<Item = Response>) -> Result<Self> {
-        let cloud = Arc::new(Mutex::new(Cloud {
+        let cloud = Cloud {
             replies: replies.into_iter().collect(),
             requests: Vec::new(),
-        }));
-        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
-        let port = listener.local_addr()?.port();
-        let app = Router::new()
-            .fallback(post(cloud_code))
-            .with_state(cloud.clone());
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-
-        let home = tempfile::tempdir()?;
-        let token = Uuid::new_v4().to_string();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_pi-native-agy"))
-            .env_clear()
-            .env(
-                "PATH",
-                std::env::var_os("PATH").context("agy requires PATH")?,
-            )
-            .env("HOME", home.path())
-            .env("TMPDIR", home.path())
-            .env("PI_NATIVE_AGY_TOKEN", &token)
-            .current_dir(home.path())
-            .args(["--port", "0", "--fixture-port", &port.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
-        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-        let line = timeout(Duration::from_secs(10), lines.next_line())
-            .await??
-            .context("gateway exited before binding")?;
-        let port: u16 = line
-            .strip_prefix("pi-native-agy listening on http://127.0.0.1:")
-            .context("expected a loopback listener")?
-            .parse()?;
-        let client = Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(75))
-            .build()?;
-        Ok(Self {
-            _child: child,
-            _home: home,
-            client,
-            token,
-            cloud,
-            url: format!("http://127.0.0.1:{port}/v1/pi"),
-        })
+        };
+        let app = Router::new().fallback(post(cloud_code));
+        Self::with_cloud(cloud, app, "--fixture-port", vec![]).await
     }
 
     async fn stream(&self, context: &Value, expected: &[&str]) -> Result<Vec<Value>> {
@@ -172,30 +115,7 @@ impl Gateway {
     }
 
     async fn events(&self, context: &Value, options: Value) -> Result<Vec<Value>> {
-        let response = self
-            .client
-            .post(format!("{}/stream", self.url))
-            .bearer_auth(&self.token)
-            .json(&json!({"modelId":MODEL,"options":options,"context":context}))
-            .send()
-            .await?
-            .error_for_status()?;
-        assert_eq!(response.headers()[CONTENT_TYPE], "text/event-stream");
-        let body = response.text().await?;
-        let mut frames: Vec<_> = body
-            .split_terminator("\n\n")
-            .filter(|f| !f.starts_with(':'))
-            .map(|f| {
-                f.strip_prefix("data:")
-                    .map(str::trim_start)
-                    .context("expected SSE data")
-            })
-            .collect::<Result<_>>()?;
-        assert_eq!(frames.pop(), Some("[DONE]"), "{body}");
-        let mut events = Vec::new();
-        for frame in frames {
-            events.push(serde_json::from_str::<Value>(frame)?);
-        }
+        let events = common::events(self.send(context, options).await?).await?;
         // A consumer can also dispatch from a rolling snapshot or terminal block.
         for event in events.iter().take_while(|e| e["type"] != "toolcall_start") {
             for field in ["partial", "message", "error"] {
@@ -224,32 +144,11 @@ impl Gateway {
 }
 
 #[tokio::test]
-async fn both_routes_require_bearer_and_discovery_advertises_native_api() -> Result<()> {
-    let g = Gateway::start([]).await?;
-    let models = format!("{}/models", g.url);
-    for request in [
-        g.client.get(&models),
-        g.client
-            .post(format!("{}/stream", g.url))
-            .bearer_auth("wrong")
-            .json(&json!({})),
-    ] {
-        let res = request.send().await?;
-        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(
-            res.json::<Value>().await?["error"]["type"],
-            "authentication_error"
-        );
-    }
-    let catalog = g
-        .client
-        .get(models)
-        .bearer_auth(&g.token)
-        .send()
-        .await?
-        .error_for_status()?
-        .json::<Value>()
-        .await?;
+async fn discovery_advertises_native_api_and_unavailable_effort_fails_before_generation()
+-> Result<()> {
+    let g = Fixture::start([]).await?;
+    let (status, catalog) = g.models().await?;
+    assert_eq!(status, StatusCode::OK, "{catalog}");
     let models = catalog["models"].as_array().unwrap();
     assert_eq!(models.len(), 1, "fixture account only offers {CLOUD_MODEL}");
     let model = &models[0];
@@ -270,7 +169,7 @@ const TEXT: &[&str] = &["start", "text_start", "text_delta", "text_end", "done"]
 #[tokio::test]
 async fn cache_key_alone_reuses_the_session_and_cascade_only_for_that_key() -> Result<()> {
     let keys = ["alpha", "alpha", "beta"];
-    let g = Gateway::start(keys.map(|_| finished("STOP", json!([{"text":"ok"}])))).await?;
+    let g = Fixture::start(keys.map(|_| finished("STOP", json!([{"text":"ok"}])))).await?;
     for key in keys {
         let options = json!({"promptCacheKey":key,"reasoning":"high"});
         let events = g.events(&prompt(), options).await?;
@@ -290,7 +189,7 @@ async fn cache_key_alone_reuses_the_session_and_cascade_only_for_that_key() -> R
 
 #[tokio::test]
 async fn retry_preserves_large_utf8_input_and_replaces_cli_context() -> Result<()> {
-    let g = Gateway::start([
+    let g = Fixture::start([
         failure(StatusCode::NOT_FOUND, "NOT_FOUND", "warming up"),
         sse(&[json!({"candidates":[{"content":{"parts":[{"text":"received"}]},"finishReason":"STOP"}]})]),
     ]).await?;
@@ -326,7 +225,7 @@ async fn signed_parallel_calls_replay_with_turn_local_results_in_call_order() ->
         {"functionCall":{"name":"lookup","id":"a","args":{"key":"x"}},"thoughtSignature":"c2lnQQ=="},
         {"functionCall":{"name":"lookup","id":"b","args":{"key":"y"}},"thoughtSignature":"c2lnQg=="}
     ]);
-    let g = Gateway::start([
+    let g = Fixture::start([
         sse(&[
             json!({"candidates":[{"content":{"parts":[{"thought":true,"text":"check both"}]}}],
                 "usageMetadata":{"promptTokenCount":100,"thoughtsTokenCount":1,"totalTokenCount":101}}),
@@ -430,7 +329,7 @@ async fn signed_parallel_calls_replay_with_turn_local_results_in_call_order() ->
 
 #[tokio::test]
 async fn interrupted_calls_keep_their_own_results_even_after_another_assistant() -> Result<()> {
-    let g = Gateway::start([finished("STOP", json!([{"text":"resumed"}]))]).await?;
+    let g = Fixture::start([finished("STOP", json!([{"text":"resumed"}]))]).await?;
     let context = json!({"messages":[
         {"role":"user","content":"first"},
         {"role":"assistant","stopReason":"aborted","content":[
@@ -463,7 +362,7 @@ async fn interrupted_calls_keep_their_own_results_even_after_another_assistant()
 
 #[tokio::test]
 async fn replay_keeps_visible_summaries_and_media_without_unusable_signatures() -> Result<()> {
-    let g = Gateway::start([finished("STOP", json!([{"text":"ok"}]))]).await?;
+    let g = Fixture::start([finished("STOP", json!([{"text":"ok"}]))]).await?;
     let audio = json!({"type":"audio","mimeType":"audio/wav","data":"YXVkaW8="});
     let context = json!({"messages":[
         {"role":"user","content":[audio,
@@ -514,7 +413,7 @@ fn prompt() -> Value {
 #[tokio::test]
 async fn upstream_errors_preserve_quota_tail_and_retry_after_without_retry() -> Result<()> {
     let quota = format!("daily limit: {} Please retry in 31s.", "東京".repeat(4096));
-    let g = Gateway::start([
+    let g = Fixture::start([
         failure(StatusCode::TOO_MANY_REQUESTS, "RESOURCE_EXHAUSTED", &quota),
         (
             [("retry-after", "12")],
@@ -547,7 +446,7 @@ async fn upstream_errors_preserve_quota_tail_and_retry_after_without_retry() -> 
 
 #[tokio::test]
 async fn persistent_not_found_stops_after_one_retry() -> Result<()> {
-    let g = Gateway::start([
+    let g = Fixture::start([
         failure(StatusCode::NOT_FOUND, "NOT_FOUND", "first miss"),
         failure(StatusCode::NOT_FOUND, "NOT_FOUND", "second miss"),
     ])
@@ -567,7 +466,7 @@ async fn persistent_not_found_stops_after_one_retry() -> Result<()> {
 
 #[tokio::test]
 async fn eof_without_finish_preserves_partial_text_but_fails_the_turn() -> Result<()> {
-    let g = Gateway::start([sse(&[
+    let g = Fixture::start([sse(&[
         json!({"candidates":[{"content":{"parts":[{"text":"cut off"}]}}]}),
     ])])
     .await?;
@@ -593,7 +492,7 @@ async fn eof_without_finish_preserves_partial_text_but_fails_the_turn() -> Resul
 
 #[tokio::test]
 async fn not_found_after_a_tool_call_never_replays_the_turn() -> Result<()> {
-    let g = Gateway::start([
+    let g = Fixture::start([
         sse(&[
             json!({"candidates":[{"content":{"parts":[lookup("once","x")]}}]}),
             json!({"error":{"code":404,"status":"NOT_FOUND","message":"lost stream"}}),
@@ -612,7 +511,7 @@ async fn not_found_after_a_tool_call_never_replays_the_turn() -> Result<()> {
 
 #[tokio::test]
 async fn incomplete_calls_end_at_length_without_dispatch() -> Result<()> {
-    let g = Gateway::start([
+    let g = Fixture::start([
         finished("MAX_TOKENS", json!([lookup("a", "x")])),
         finished(
             "CONTINUATION",
@@ -640,7 +539,7 @@ async fn invalid_continuations_and_unfinished_calls_fail_without_dispatch_or_rep
         json!({"candidates":[{"content":{"parts":[lookup("a","x")]},"finishReason":"STOP"}]}),
         json!({"error":{"code":500,"message":"invalid trailing frame"}}),
     ]);
-    let g = Gateway::start([]).await?;
+    let g = Fixture::start([]).await?;
     for (case, replies) in [
         ("missing finish", vec![eof]),
         ("error after STOP", vec![late_error]),
@@ -667,7 +566,7 @@ async fn invalid_continuations_and_unfinished_calls_fail_without_dispatch_or_rep
 
 #[tokio::test]
 async fn resumed_calls_commit_once_per_id_with_their_trailing_signature() -> Result<()> {
-    let g = Gateway::start([
+    let g = Fixture::start([
         pending_call("next"),
         sse(&[
             json!({"candidates":[{"content":{"parts":[lookup("a","x"),lookup("b","x")]}}]}),
@@ -705,7 +604,7 @@ async fn resumed_calls_commit_once_per_id_with_their_trailing_signature() -> Res
 
 #[tokio::test]
 async fn sparse_usage_merges_per_segment_and_zero_resets_only_the_reported_fields() -> Result<()> {
-    let g = Gateway::start([
+    let g = Fixture::start([
         sse(&[
             json!({"usageMetadata":{"promptTokenCount":100,"cachedContentTokenCount":80,
                 "cacheWriteTokenCount":5,"thoughtsTokenCount":2,
@@ -747,7 +646,7 @@ async fn empty_and_malformed_turns_recover_only_within_the_retry_budget() -> Res
     ] {
         let failures = |n| (0..n).map(move |_| finished(finish, json!([])));
         let recovered = finished("STOP", json!([{"text":"recovered"}]));
-        let g = Gateway::start(
+        let g = Fixture::start(
             failures(attempts - 1)
                 .chain([recovered])
                 .chain(failures(attempts)),
@@ -771,7 +670,7 @@ async fn empty_and_malformed_turns_recover_only_within_the_retry_budget() -> Res
 
 #[tokio::test]
 async fn done_marker_ends_an_open_body_but_does_not_replace_a_finish_reason() -> Result<()> {
-    let g = Gateway::start([
+    let g = Fixture::start([
         open_after_done(&[json!({"candidates":[{"content":{"parts":[
             {"text":"preview"},{"inlineData":{"mimeType":"image/png","data":"cGlj"}}
         ]},"finishReason":"STOP"}]})]),
@@ -788,7 +687,7 @@ async fn done_marker_ends_an_open_body_but_does_not_replace_a_finish_reason() ->
     ];
     let events = timeout(Duration::from_secs(15), g.stream(&prompt(), &expected))
         .await
-        .context("gateway waited for EOF after [DONE]")??;
+        .context("decoder waited for EOF after [DONE]")??;
     let image = json!({"type":"image","mimeType":"image/png","data":"cGlj"});
     assert_eq!(events[4]["contentIndex"], 1);
     assert_eq!(events[4]["content"], image);
@@ -803,7 +702,7 @@ async fn done_marker_ends_an_open_body_but_does_not_replace_a_finish_reason() ->
         g.stream(&prompt(), &["start", "error"]),
     )
     .await
-    .context("gateway waited for EOF on an incomplete turn")??;
+    .context("decoder waited for EOF on an incomplete turn")??;
     assert!(
         events[1]["error"]["errorMessage"]
             .as_str()
@@ -824,7 +723,7 @@ async fn burst_coalescing_preserves_every_utf8_delta_and_rolling_snapshot() -> R
         frames.push(json!({"candidates":[{"content":{"parts":[{"text":piece}]}}]}));
     }
     frames.push(json!({"candidates":[{"finishReason":"STOP"}]}));
-    let g = Gateway::start([sse(&frames)]).await?;
+    let g = Fixture::start([sse(&frames)]).await?;
     let events = g.events(&prompt(), json!({"reasoning":"high"})).await?;
     let mut received = String::new();
     let mut count = 0;

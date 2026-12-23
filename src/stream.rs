@@ -42,7 +42,7 @@ enum Finish {
 }
 
 pub struct Turn<'a> {
-    tx: Option<&'a Sender>,
+    tx: &'a Sender,
     pub message: Value,
     pub started: Instant,
     open: Option<&'static str>,
@@ -63,17 +63,15 @@ pub struct Turn<'a> {
 
 impl Turn<'_> {
     async fn emit(&self, fields: Value) -> Result<()> {
-        if let Some(tx) = self.tx {
-            let terminal = matches!(fields["type"].as_str(), Some("done" | "error"));
-            let event = WireEvent {
-                fields,
-                partial: (!terminal).then_some(&self.message),
-            };
-            tx.send(Ok(Event::default().json_data(event)?))
-                .await
-                .map_err(|_| anyhow::anyhow!("Client disconnected"))?;
-        }
-        Ok(())
+        let terminal = matches!(fields["type"].as_str(), Some("done" | "error"));
+        let event = WireEvent {
+            fields,
+            partial: (!terminal).then_some(&self.message),
+        };
+        self.tx
+            .send(Ok(Event::default().json_data(event)?))
+            .await
+            .map_err(|_| anyhow::anyhow!("Client disconnected"))
     }
 
     pub async fn flush(&mut self) -> Result<()> {
@@ -450,13 +448,7 @@ impl Turn<'_> {
     }
 }
 
-pub async fn run(
-    pool: &Pool,
-    model: Value,
-    input: Input,
-    session: String,
-    tx: Option<&Sender>,
-) -> Value {
+pub async fn run(pool: &Pool, model: Value, input: Input, session: String, tx: &Sender) {
     let usage = Usage::default();
     let mut turn = Turn {
         tx,
@@ -509,8 +501,5 @@ pub async fn run(
             .emit(json!({"type":"done","reason":turn.message["stopReason"],"message":turn.message}))
             .await;
     }
-    if let Some(tx) = tx {
-        let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
-    }
-    turn.message
+    let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
 }

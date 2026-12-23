@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use std::{
+    collections::HashMap,
     fs::File,
     path::{Path, PathBuf},
 };
@@ -18,7 +19,7 @@ pub enum Launcher {
 }
 
 impl Launcher {
-    pub fn new(agy: PathBuf, sandboxed: bool) -> Result<Self> {
+    pub fn new(agy: PathBuf, sandboxed: bool, path: Option<&str>) -> Result<Self> {
         if !sandboxed {
             let binary = if agy.is_relative() && agy.components().count() > 1 {
                 agy.canonicalize()?
@@ -31,9 +32,9 @@ impl Launcher {
         anyhow::bail!("The bwrap sandbox requires Linux");
         #[cfg(target_os = "linux")]
         Ok(Self::Bubblewrap {
-            bwrap: linux::executable(Path::new("bwrap"))
+            bwrap: linux::executable(Path::new("bwrap"), path)
                 .context("Sandbox requested but bwrap is not on PATH")?,
-            agy: linux::executable(&agy)
+            agy: linux::executable(&agy, path)
                 .context("Cannot locate agy; install it or set PI_NATIVE_AGY_BIN")?,
         })
     }
@@ -47,12 +48,20 @@ impl Launcher {
         dir: &Path,
         profile: Option<&Path>,
         helper: Option<&Path>,
+        env: &HashMap<String, String>,
     ) -> Result<Command> {
         match self {
-            Self::Direct(agy) => Ok(Command::new(agy)),
+            Self::Direct(agy) => {
+                // Inherit only the environment selected by the plugin.
+                let mut cmd = Command::new(agy);
+                cmd.env_clear().envs(env);
+                Ok(cmd)
+            }
             #[cfg(target_os = "linux")]
-            Self::Bubblewrap { bwrap, agy } => linux::command(bwrap, agy, dir, profile, helper)
-                .context("Cannot prepare the agy bwrap sandbox"),
+            Self::Bubblewrap { bwrap, agy } => {
+                linux::command(bwrap, agy, dir, profile, helper, env)
+                    .context("Cannot prepare the agy bwrap sandbox")
+            }
         }
     }
 }
@@ -62,7 +71,7 @@ pub fn open_profile_file(root: &Path, path: &Path, sandboxed: bool) -> Option<Fi
         return File::open(root.join(path)).ok();
     }
     // The worker can modify its own mounted directories. Never follow a symlink it
-    // placed there out into the gateway's filesystem or block on a FIFO.
+    // placed there out into the host filesystem or block on a FIFO.
     #[cfg(target_os = "linux")]
     {
         use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
@@ -92,12 +101,12 @@ mod linux {
     };
     use std::{env, fs, io::ErrorKind, os::fd::AsRawFd};
 
-    pub fn executable(name: &Path) -> Option<PathBuf> {
+    pub fn executable(name: &Path, path: Option<&str>) -> Option<PathBuf> {
         let usable = |p: &Path| p.is_file() && access(p, Access::EXEC_OK).is_ok();
         if name.is_absolute() || name.components().count() > 1 {
             return name.canonicalize().ok().filter(|p| usable(p));
         }
-        env::split_paths(&env::var_os("PATH")?)
+        env::split_paths(path?)
             .map(|dir| dir.join(name))
             .find(|p| usable(p))?
             .canonicalize()
@@ -110,6 +119,7 @@ mod linux {
         dir: &Path,
         profile: Option<&Path>,
         helper: Option<&Path>,
+        env: &HashMap<String, String>,
     ) -> Result<Command> {
         let mut cmd = Command::new(bwrap);
         cmd.env_clear()
@@ -126,7 +136,7 @@ mod linux {
             "http_proxy",
             "no_proxy",
         ] {
-            if let Some(value) = env::var_os(key) {
+            if let Some(value) = env.get(key) {
                 cmd.env(key, value);
             }
         }
@@ -222,7 +232,7 @@ mod linux {
         cmd.args(["--remount-ro", "/", "--", "/app/agy"]);
 
         // After fork, use only allocation-free system calls. Clear
-        // CLOEXEC in this child alone, not in concurrent gateway workers. A
+        // CLOEXEC in this child alone, not in concurrent ACP workers. A
         // nested bwrap also refuses capabilities inherited from the outer host.
         unsafe {
             cmd.pre_exec(move || {

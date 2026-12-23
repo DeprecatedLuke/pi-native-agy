@@ -136,14 +136,10 @@ impl Worker {
             dir.path(),
             profile.as_deref(),
             bridge.as_ref().map(|_| pool.helper.as_path()),
+            &pool.env,
         )?;
-        if !sandboxed && let Host::Plugin { env, .. } = &pool.host {
-            // Do not leak the rest of omp's environment to the CLI.
-            cmd.env_clear().envs(env);
-        }
         cmd.arg("acp")
             .arg("--include-default-customizations=false")
-            .env_remove("PI_NATIVE_AGY_TOKEN")
             .current_dir(dir.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -159,7 +155,7 @@ impl Worker {
                     .arg(dir.path())
                     .env_clear()
                     .env("HOME", dir.path())
-                    .env("PATH", std::env::var_os("PATH").unwrap_or_default());
+                    .env("PATH", pool.env.get("PATH").context("agy requires PATH")?);
             }
             cmd.arg("--cloud_code_endpoint")
                 .arg(format!("http://127.0.0.1:{port}"))
@@ -469,20 +465,12 @@ impl Idle {
     }
 }
 
-pub enum Host {
-    Standalone,
-    Plugin {
-        helper: PathBuf,
-        env: HashMap<String, String>,
-    },
-}
-
 pub struct Pool {
     #[cfg(all(debug_assertions, feature = "fixtures"))]
     pub wire_port: Option<u16>,
     #[cfg(all(debug_assertions, feature = "fixtures"))]
     acp_fixture_port: Option<u16>,
-    host: Host,
+    env: HashMap<String, String>,
     profile: Option<PathBuf>,
     helper: PathBuf,
     launcher: sandbox::Launcher,
@@ -493,7 +481,11 @@ pub struct Pool {
 }
 
 impl Pool {
-    pub fn new(config: crate::Config, host: Host) -> Result<Self> {
+    pub fn new(
+        config: crate::Config,
+        helper: PathBuf,
+        env: HashMap<String, String>,
+    ) -> Result<Self> {
         let crate::Config {
             agy,
             sandbox: sandboxed,
@@ -504,23 +496,11 @@ impl Pool {
             #[cfg(all(debug_assertions, feature = "fixtures"))]
             acp_fixture_port,
         } = config;
-        let (helper, home) = match &host {
-            Host::Standalone => {
-                #[cfg(target_os = "linux")]
-                let program = PathBuf::from(format!("/proc/{}/exe", std::process::id()));
-                #[cfg(not(target_os = "linux"))]
-                let program = std::env::current_exe()?;
-                (program, std::env::var_os("HOME").map(PathBuf::from))
-            }
-            Host::Plugin { helper, env } => (
-                helper
-                    .canonicalize()
-                    .context("Cannot locate pi-native-agy-mcp; run task release")?,
-                env.get("HOME").map(PathBuf::from),
-            ),
-        };
-        let profile = home.map(|path| path.join(".gemini"));
-        let launcher = sandbox::Launcher::new(agy, sandboxed)?;
+        let helper = helper
+            .canonicalize()
+            .context("Cannot locate pi-native-agy-mcp; run task release")?;
+        let profile = env.get("HOME").map(|home| Path::new(home).join(".gemini"));
+        let launcher = sandbox::Launcher::new(agy, sandboxed, env.get("PATH").map(String::as_str))?;
         if let Some(path) = &diag_dir {
             crate::conversation::private_dir(path)?;
         }
@@ -543,7 +523,7 @@ impl Pool {
             wire_port,
             #[cfg(all(debug_assertions, feature = "fixtures"))]
             acp_fixture_port,
-            host,
+            env,
             profile,
             helper,
             launcher,

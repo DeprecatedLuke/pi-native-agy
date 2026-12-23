@@ -50,7 +50,7 @@ tasks:
           ln -sfnT "$root/node_modules/.bin/$bin" "node_modules/.bin/$bin"
         done
   catalog:
-    desc: Regenerate the gateway's models.json from the plugin's omp catalog.
+    desc: Regenerate models.json from the plugin's omp catalog.
     dir: plugin
     env:
       ALLOW_MODEL_REMOVAL: '{{.ALLOW_MODEL_REMOVAL | default "0"}}'
@@ -84,12 +84,12 @@ tasks:
         cp libpi_native_agy_addon.so "$tmp"
         mv -f "$tmp" pi-native-agy.node
   build:
-    desc: Build the debug addon, stdio helper and optional gateway.
+    desc: Build the debug addon and MCP stdio helper.
     cmds:
       - task: compile
         vars: {PROFILE: debug}
   release:
-    desc: Build the release addon, stdio helper and optional gateway.
+    desc: Build the release addon and MCP stdio helper.
     cmds:
       - task: compile
         vars: {PROFILE: release}
@@ -118,12 +118,6 @@ tasks:
     cmds:
       - cargo fmt --all
       - cd plugin && bun run oxfmt --write *.ts
-  serve:
-    desc: Interactive loopback server. For PID-based supervision run ./serve.
-    deps: [build]
-    dotenv: ['.env']
-    cmds:
-      - exec ./target/debug/pi-native-agy {{.CLI_ARGS}}
   models:
     desc: List available models through the local plugin without installing it.
     deps: [setup, build]

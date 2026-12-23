@@ -20,15 +20,11 @@ use uuid::Uuid;
 #[derive(clap::Args)]
 pub struct Options {
     /// Persist completed conversation tips in this private directory. Off by default.
-    #[arg(long, env = "PI_NATIVE_AGY_STATE_DIR")]
+    #[arg(long)]
     state_dir: Option<PathBuf>,
-    #[arg(long, env = "PI_NATIVE_AGY_STATE_TTL_SECS", default_value_t = 86400)]
+    #[arg(long, default_value_t = 86400)]
     state_ttl_secs: u64,
-    #[arg(
-        long,
-        env = "PI_NATIVE_AGY_STATE_MAX_BYTES",
-        default_value_t = 536870912
-    )]
+    #[arg(long, default_value_t = 536870912)]
     state_max_bytes: u64,
 }
 

@@ -26,7 +26,7 @@ function validLimit(value: number | null) {
   return value !== null && Number.isSafeInteger(value) && value > 0;
 }
 
-// The gateway can be newer than the plugin's bundled catalog. Require the
+// The addon's catalog can be newer than the plugin's bundled one. Require the
 // fields omp needs for chat, not a second copy of the model in that catalog.
 export function isChatModel(
   row: ModelSpec,

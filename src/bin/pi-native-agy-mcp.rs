@@ -1,4 +1,4 @@
-//! agy launches this transport for stdio MCP. It never starts a gateway.
+//! agy launches this helper to bridge MCP stdio to the worker's private socket.
 use anyhow::{Context, Result, ensure};
 use std::path::PathBuf;
 

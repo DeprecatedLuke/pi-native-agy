@@ -19,27 +19,29 @@ use axum::{
     Json,
     body::Bytes,
     http::StatusCode,
-    response::{IntoResponse, Response, Sse, sse::KeepAlive},
+    response::{IntoResponse, Response, Sse},
 };
 use clap::Parser;
 pub use mcp::stdio;
 use serde_json::{Value, json};
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
+const MAX_BODY: usize = 128 * 1024 * 1024;
+
 #[derive(Parser)]
 pub struct Config {
-    #[arg(long, env = "PI_NATIVE_AGY_BIN", default_value = "agy")]
+    #[arg(long, default_value = "agy")]
     agy: PathBuf,
     /// Write per-generation counters and request IDs, without prompts or credentials.
-    #[arg(long, env = "PI_NATIVE_AGY_DIAG_DIR")]
+    #[arg(long)]
     diag_dir: Option<PathBuf>,
     #[command(flatten)]
     state: checkpoint::Options,
     /// Isolate agy with Linux bubblewrap. Never fall back to an unrestricted process.
     #[arg(
-        long, visible_alias = "bwrap", env = "PI_NATIVE_AGY_SANDBOX",
+        long, visible_alias = "bwrap",
         action = clap::ArgAction::Set, num_args = 0..=1, require_equals = true,
         default_missing_value = "true", default_value_t = false,
         value_parser = clap::builder::BoolishValueParser::new()
@@ -64,7 +66,7 @@ fn now_ms() -> i64 {
     (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
 }
 
-pub fn error(status: StatusCode, msg: &str) -> Response {
+fn error(status: StatusCode, msg: &str) -> Response {
     let kind = if status == StatusCode::UNAUTHORIZED {
         "authentication_error"
     } else {
@@ -74,9 +76,9 @@ pub fn error(status: StatusCode, msg: &str) -> Response {
 }
 
 impl Engine {
-    pub fn new(config: Config, host: Host) -> Result<Arc<Self>> {
+    pub fn new(config: Config, helper: PathBuf, env: HashMap<String, String>) -> Result<Arc<Self>> {
         Ok(Arc::new(Self {
-            pool: acp::Pool::new(config, host)?,
+            pool: acp::Pool::new(config, helper, env)?,
             models: serde_json::from_str(include_str!("../models.json"))?,
         }))
     }
@@ -132,29 +134,15 @@ impl Engine {
             Ok(v) => v,
             Err(e) => return error(StatusCode::BAD_REQUEST, &e.to_string()),
         };
-        let streaming = req["stream"] != false;
         drop(req);
-        if !streaming {
-            let message = stream::run(&self.pool, model, input, affinity, None).await;
-            return Json(json!({"message":message})).into_response();
-        }
         let (tx, rx) = mpsc::channel(8);
         tokio::spawn(async move {
-            // Both transports cancel a checked-out worker by dropping the body.
+            // Cancelling the native request drops its body and checked-out worker.
             tokio::select! {
-                _=tx.closed()=>(),
-                _=stream::run(&self.pool,model,input,affinity,Some(&tx))=>(),
+                _ = tx.closed() => (),
+                _ = stream::run(&self.pool, model, input, affinity, &tx) => (),
             }
         });
-        Sse::new(ReceiverStream::new(rx))
-            .keep_alive(
-                KeepAlive::new()
-                    .interval(Duration::from_secs(15))
-                    .text("keepalive"),
-            )
-            .into_response()
+        Sse::new(ReceiverStream::new(rx)).into_response()
     }
 }
-
-pub use acp::Host;
-pub const MAX_BODY: usize = 128 * 1024 * 1024;

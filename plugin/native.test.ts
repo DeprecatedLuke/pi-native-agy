@@ -103,7 +103,10 @@ if (process.argv[1] === import.meta.path && process.argv[2] === "probe") {
 } else {
   // This file also runs as the standalone plugin host, where bun:test is unavailable.
   const { expect, test } = await import("bun:test");
-  test("local discovery, streaming and cancellation use ACP directly from Bun", () => {
+  function checkNative(settings: Record<string, string>) {
+    const extra = Object.fromEntries(
+      Object.entries(settings).map(([key, value]) => [`PI_NATIVE_AGY_${key}`, value]),
+    );
     const home = mkdtempSync("/tmp/agy-addon-");
     try {
       const binary = join(home, "fake-acp.js");
@@ -111,6 +114,7 @@ if (process.argv[1] === import.meta.path && process.argv[2] === "probe") {
       const child = Bun.spawnSync([process.execPath, "--no-env-file", import.meta.path, "probe"], {
         cwd: import.meta.dir,
         env: {
+          ...extra,
           HOME: home,
           TMPDIR: home,
           PATH: home,
@@ -137,5 +141,15 @@ if (process.argv[1] === import.meta.path && process.argv[2] === "probe") {
     } finally {
       rmSync(home, { recursive: true, force: true });
     }
-  }, 15_000);
+  }
+
+  for (const [name, settings] of [
+    ["clean environment", {}],
+    ["stale endpoint", { URL: "http://127.0.0.1:0", TOKEN: "stale" }],
+    ["stale executable", { PROXY: "/bin/false" }],
+  ] as const) {
+    test(`discovery, streaming and cancellation use ACP directly from Bun: ${name}`, () => {
+      checkNative(settings);
+    }, 15_000);
+  }
 }

@@ -110,9 +110,8 @@ impl Bridge {
                 Path::new(crate::sandbox::CWD).join("client.sock"),
             )
         } else {
-            // agy persists the agent's MCP commands across session/load. Both
-            // the gateway PID and scratch directory change on restart. Resolve
-            // them from the new worker's private cwd, not the retired worker.
+            // agy persists MCP commands across session/load. Resolve both paths
+            // relative to the new worker's private cwd after a restart.
             if !definitions.is_empty() {
                 std::os::unix::fs::symlink(helper, dir.join("bridge"))?;
             }

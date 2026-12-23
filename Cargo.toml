@@ -8,10 +8,6 @@ publish = false
 members = ["native"]
 resolver = "3"
 
-[[bin]]
-name = "pi-native-agy"
-path = "src/main.rs"
-
 [features]
 fixtures = ["dep:futures-util", "dep:httpdate", "dep:reqwest", "dep:tokio-util", "time/formatting"]
 
@@ -25,9 +21,9 @@ required-features = ["fixtures"]
 
 [dependencies]
 anyhow = "1"
-axum = "0.8"
+axum = { version = "0.8", default-features = false, features = ["json"] }
 base64 = "0.22"
-clap = { version = "4", features = ["derive", "env"] }
+clap = { version = "4", features = ["derive"] }
 futures-util = { version = "0.3", optional = true }
 httpdate = { version = "1", optional = true }
 prost = "0.14"
@@ -39,10 +35,14 @@ serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
 tempfile = "3"
 time = "0.3"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "process", "io-util", "net", "time", "sync"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "io-util", "net", "time", "sync"] }
 tokio-stream = "0.1"
 tokio-util = { version = "0.7", features = ["io"], optional = true }
 uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+# Only the loopback model fixtures need an HTTP listener.
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 
 [profile.dev]
 debug = 0

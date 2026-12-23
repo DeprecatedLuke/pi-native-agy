@@ -1,5 +1,7 @@
 #![cfg(debug_assertions)] // --acp-fixture-port runs the production ACP path with a synthetic login.
 
+mod common;
+
 use anyhow::{Context, Result};
 use axum::{
     Json, Router,
@@ -9,24 +11,19 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
-use reqwest::Client;
+use common::Native;
 use serde_json::{Value, json};
 use std::{
+    ffi::OsString,
     fs,
     path::{Path, PathBuf},
-    process::Stdio,
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tempfile::TempDir;
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
-    net::TcpListener,
-    process::{Child, Command},
     sync::{mpsc, oneshot},
     time::timeout,
 };
-use uuid::Uuid;
 
 const CLOUD_MODEL: &str = "gemini-4-neon-high";
 const WARNING: &str = "\u{26a0}\u{fe0f} The cached reading may be stale.";
@@ -130,105 +127,37 @@ async fn cloud_code(
     }
 }
 
-struct Gateway {
-    child: Child,
-    _home: TempDir,
-    client: Client,
-    url: String,
-    token: String,
-    cloud: Arc<Mutex<Cloud>>,
-}
+type Fixture = Native<Cloud>;
 
-impl Gateway {
+impl Fixture {
     async fn start(reply: impl Fn(usize) -> Response + Send + 'static) -> Result<Self> {
-        Self::start_configured(reply, |_| {}).await
+        Self::start_configured(reply, vec![]).await
     }
 
     async fn start_stateful(
         state: &Path,
         reply: impl Fn(usize) -> Response + Send + 'static,
     ) -> Result<Self> {
-        Self::start_configured(reply, |cmd| {
-            cmd.env("PI_NATIVE_AGY_STATE_DIR", state);
-        })
-        .await
+        Self::start_configured(reply, vec!["--state-dir".into(), state.into()]).await
     }
 
     async fn start_configured(
         reply: impl Fn(usize) -> Response + Send + 'static,
-        configure: impl FnOnce(&mut Command),
+        mut args: Vec<OsString>,
     ) -> Result<Self> {
-        Self::start_with(reply, |cmd, port| {
-            cmd.args(["--acp-fixture-port", &port.to_string()]);
-            if let Some(value) = std::env::var_os("PI_NATIVE_AGY_SANDBOX") {
-                cmd.env("PI_NATIVE_AGY_SANDBOX", value);
-            }
-            configure(cmd);
-        })
-        .await
-    }
-
-    async fn start_with(
-        reply: impl Fn(usize) -> Response + Send + 'static,
-        configure: impl FnOnce(&mut Command, u16),
-    ) -> Result<Self> {
-        let cloud = Arc::new(Mutex::new(Cloud {
+        if let Some(value) = std::env::var_os("PI_NATIVE_AGY_SANDBOX") {
+            let mut option = OsString::from("--sandbox=");
+            option.push(value);
+            args.push(option);
+        }
+        let cloud = Cloud {
             flags: &[AGENT, MCP],
             requests: Vec::new(),
             oauth_token: None,
             reply: Box::new(reply),
-        }));
-        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
-        let port = listener.local_addr()?.port();
-        let app = Router::new()
-            .fallback(post(cloud_code))
-            .with_state(cloud.clone());
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-
-        let home = tempfile::tempdir()?;
-        let token = Uuid::new_v4().to_string();
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pi-native-agy"));
-        cmd.env_clear()
-            .env(
-                "PATH",
-                std::env::var_os("PATH").context("agy requires PATH")?,
-            )
-            .env("HOME", home.path())
-            .env("TMPDIR", home.path())
-            .env("PI_NATIVE_AGY_TOKEN", &token)
-            .current_dir(home.path())
-            .args(["--port", "0"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .kill_on_drop(true);
-        configure(&mut cmd, port);
-        let mut child = cmd.spawn()?;
-        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-        let Some(line) = timeout(Duration::from_secs(10), lines.next_line()).await?? else {
-            let output = timeout(Duration::from_secs(10), child.wait_with_output()).await??;
-            assert!(!output.status.success(), "gateway exited before binding");
-            anyhow::bail!(
-                "gateway exited before binding ({}): {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr)
-            );
         };
-        let port: u16 = line
-            .strip_prefix("pi-native-agy listening on http://127.0.0.1:")
-            .context("expected a loopback listener")?
-            .parse()?;
-        Ok(Self {
-            child,
-            _home: home,
-            client: Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(75))
-                .build()?,
-            url: format!("http://127.0.0.1:{port}/v1/pi"),
-            token,
-            cloud,
-        })
+        let app = Router::new().fallback(post(cloud_code));
+        Self::with_cloud(cloud, app, "--acp-fixture-port", args).await
     }
 
     fn oauth_token(&self) -> Result<String> {
@@ -239,16 +168,15 @@ impl Gateway {
             .clone()
             .context("missing fixture login")
     }
+}
 
-    fn request(&self, context: &Value, mut options: Value) -> reqwest::RequestBuilder {
+impl<C: Send + 'static> Native<C> {
+    async fn request(&self, context: &Value, mut options: Value) -> Result<Response> {
         if options.get("sessionId").is_none() {
             options["sessionId"] = json!("agent");
         }
         options["reasoning"] = json!("high");
-        self.client
-            .post(format!("{}/stream", self.url))
-            .bearer_auth(&self.token)
-            .json(&json!({"modelId":"gemini-4-neon","context":context,"options":options}))
+        self.send(context, options).await
     }
 
     async fn turn(&self, context: &Value, reason: &str) -> Result<Value> {
@@ -261,18 +189,7 @@ impl Gateway {
         reason: &str,
         options: Value,
     ) -> Result<Value> {
-        let body = self
-            .request(context, options)
-            .send()
-            .await?
-            .error_for_status()?
-            .text()
-            .await?;
-        let mut frames = body.lines().filter_map(|line| line.strip_prefix("data:"));
-        assert_eq!(frames.next_back().map(str::trim), Some("[DONE]"), "{body}");
-        let mut events = frames
-            .map(serde_json::from_str::<Value>)
-            .collect::<serde_json::Result<Vec<_>>>()?;
+        let mut events = common::events(self.request(context, options).await?).await?;
         let mut done = events.pop().context("missing terminal event")?;
         let (kind, field) = if reason == "error" {
             ("error", "error")
@@ -360,22 +277,15 @@ impl Gateway {
         assert_eq!(message["content"], Value::Array(blocks));
         Ok(message)
     }
+}
 
-    async fn finish(mut self) -> Result<Vec<Value>> {
-        let pid = self.child.id().context("gateway exited")?;
-        let signal = Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .status()
-            .await?;
-        assert!(signal.success());
-        let status = timeout(Duration::from_secs(10), self.child.wait()).await??;
-        assert!(status.success(), "gateway exited with {status}");
-
-        Ok(std::mem::take(&mut self.cloud.lock().unwrap().requests))
+impl Fixture {
+    fn finish(self) -> Vec<Value> {
+        std::mem::take(&mut self.cloud.lock().unwrap().requests)
     }
 
-    async fn finish_session(self) -> Result<Vec<Value>> {
-        let requests = self.finish().await?;
+    fn finish_session(self) -> Result<Vec<Value>> {
+        let requests = self.finish();
         for pair in requests.windows(2) {
             for path in ["/sessionId", "/labels/cascade_id"] {
                 let id = pair[0]
@@ -401,8 +311,8 @@ impl Gateway {
         Ok(requests)
     }
 
-    async fn finish_pair(self) -> Result<Vec<Value>> {
-        let requests = self.finish_session().await?;
+    fn finish_pair(self) -> Result<Vec<Value>> {
+        let requests = self.finish_session()?;
         assert_eq!(requests.len(), 2);
         let prefix = requests[0]["contents"].as_array().unwrap();
         let next = requests[1]["contents"].as_array().unwrap();
@@ -444,21 +354,11 @@ fn user_input(entry: &Value) -> Option<&str> {
         .map(|(input, _)| input)
 }
 
-async fn models(g: &Gateway) -> Result<(StatusCode, Value)> {
-    let response = g
-        .client
-        .get(format!("{}/models", g.url))
-        .bearer_auth(&g.token)
-        .send()
-        .await?;
-    Ok((response.status(), response.json().await?))
-}
-
 #[tokio::test]
 async fn discovered_models_opt_out_of_cross_fork_prompt_cache_sharing() -> Result<()> {
-    let g = Gateway::start(|_| unreachable!("discovery must not generate")).await?;
-    let (status, body) = models(&g).await?;
-    g.finish().await?;
+    let g = Fixture::start(|_| unreachable!("discovery must not generate")).await?;
+    let (status, body) = g.models().await?;
+    assert!(g.finish().is_empty(), "discovery triggered generation");
     assert_eq!(status, StatusCode::OK, "{body}");
     let rows = body["models"].as_array().context("missing model roster")?;
     assert!(rows.iter().any(|row| row["id"] == "gemini-4-neon"));
@@ -474,7 +374,7 @@ async fn discovered_models_opt_out_of_cross_fork_prompt_cache_sharing() -> Resul
 
 #[tokio::test]
 async fn unsupported_controls_fail_before_generation_but_inert_options_pass() -> Result<()> {
-    let g = Gateway::start(|_| text_response("Accepted.")).await?;
+    let g = Fixture::start(|_| text_response("Accepted.")).await?;
     let context = json!({"messages":[{"role":"user","content":"Read the gauge."}]});
     let mut inert = json!({});
     for (name, value) in [
@@ -488,9 +388,9 @@ async fn unsupported_controls_fail_before_generation_but_inert_options_pass() ->
         ("frequencyPenalty", json!(0.25)),
         ("stopSequences", json!(["END"])),
     ] {
-        let response = g.request(&context, json!({(name):value})).send().await?;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{name}");
-        let body: Value = response.json().await?;
+        let response = g.request(&context, json!({(name):value})).await?;
+        let (status, body) = common::json_response(response).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{name}");
         assert!(
             body["error"]["message"]
                 .as_str()
@@ -503,26 +403,25 @@ async fn unsupported_controls_fail_before_generation_but_inert_options_pass() ->
     inert["stopSequences"] = json!([]);
     let answer = g.turn_with_options(&context, "stop", inert).await?;
     assert_eq!(answer["content"][0]["text"], "Accepted.");
-    assert_eq!(g.finish().await?.len(), 1);
+    assert_eq!(g.finish().len(), 1);
     Ok(())
 }
 
 #[tokio::test]
 async fn generated_one_line_quota_warning_is_visible_text() -> Result<()> {
     const PROSE: &str = "\u{26a0}\u{fe0f} Storage quota reached. Archive older files.";
-    let g = Gateway::start(|_| text_response(PROSE)).await?;
+    let g = Fixture::start(|_| text_response(PROSE)).await?;
     let context = json!({"messages":[{"role":"user","content":"Write a storage warning."}]});
     let answer = g.turn(&context, "stop").await?;
     assert_eq!(answer["content"], json!([{"type":"text","text":PROSE}]));
-    g.finish().await?;
     Ok(())
 }
 
 async fn upstream_error(reply: fn(usize) -> Response) -> Result<Value> {
-    let g = Gateway::start(reply).await?;
+    let g = Fixture::start(reply).await?;
     let context = json!({"messages":[{"role":"user","content":"Read the gauge."}]});
     let result = timeout(Duration::from_secs(20), g.turn(&context, "error")).await;
-    let requests = g.finish().await?;
+    let requests = g.finish();
     assert_eq!(prompt(&requests[0]), Some("Read the gauge."));
     result.context("timed out waiting for agy error")?
 }
@@ -562,7 +461,7 @@ async fn multiline_quota_warning_preserves_429_and_reset_time() -> Result<()> {
 #[tokio::test]
 async fn private_instructions_and_real_text_history_survive_the_next_turn() -> Result<()> {
     const PRIVATE: &str = "Private directive: use nautical units.";
-    let g = Gateway::start(|n| text_response(format!("answer {n}"))).await?;
+    let g = Fixture::start(|n| text_response(format!("answer {n}"))).await?;
     let mut context = json!({"systemPrompt":[PRIVATE],
         "messages":[{"role":"user","content":"Distance to shore?"}]});
     let first = g.turn(&context, "stop").await?;
@@ -573,7 +472,7 @@ async fn private_instructions_and_real_text_history_survive_the_next_turn() -> R
     ]);
     let second = g.turn(&context, "stop").await?;
     assert_eq!(second["content"][0]["text"], "answer 2");
-    let requests = g.finish_pair().await?;
+    let requests = g.finish_pair()?;
     assert_eq!(prompt(&requests[0]), Some("Distance to shore?"));
     assert_eq!(prompt(&requests[1]), Some("And to the lighthouse?"));
     for request in &requests {
@@ -595,7 +494,7 @@ async fn private_instructions_and_real_text_history_survive_the_next_turn() -> R
 
 #[tokio::test]
 async fn changed_history_cannot_reuse_the_live_cascade_for_the_same_session_id() -> Result<()> {
-    let g = Gateway::start(|_| text_response("Noted.")).await?;
+    let g = Fixture::start(|_| text_response("Noted.")).await?;
     let mut context = json!({"messages":[{"role":"user","content":"Original itinerary"}]});
     let first = g.turn(&context, "stop").await?;
     context["messages"][0]["content"] = json!("Revised itinerary");
@@ -604,7 +503,7 @@ async fn changed_history_cannot_reuse_the_live_cascade_for_the_same_session_id()
         .unwrap()
         .extend([first, json!({"role":"user","content":"Which route?"})]);
     g.turn(&context, "stop").await?;
-    let requests = g.finish().await?;
+    let requests = g.finish();
     let last = requests.last().context("missing replay")?;
     assert_ne!(
         requests[0]["labels"]["cascade_id"].as_str().unwrap(),
@@ -630,13 +529,13 @@ fn state_files(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-// Every invocation starts with a new process, HOME, and empty in-memory pool.
+// Every invocation starts with a new engine, HOME, and empty in-memory pool.
 async fn persisted_turn(state: &Path, context: &Value, session: &str) -> Result<(Value, Value)> {
     let reply = format!("Reply to {session}");
-    let g = Gateway::start_stateful(state, move |_| text_response(&reply)).await?;
+    let g = Fixture::start_stateful(state, move |_| text_response(&reply)).await?;
     let options = json!({"sessionId":session,"promptCacheKey":"agent"});
     let answer = g.turn_with_options(context, "stop", options).await?;
-    let mut requests = g.finish().await?;
+    let mut requests = g.finish();
     assert_eq!(requests.len(), 1, "unexpected extra generation on restart");
     Ok((answer, requests.pop().unwrap()))
 }
@@ -654,7 +553,7 @@ fn check_cold(first: &Value, next: &Value, expected: &[&str]) {
 #[tokio::test]
 async fn durable_tip_survives_a_side_fork_but_not_a_corrected_tool_result() -> Result<()> {
     let state = tempfile::tempdir()?;
-    let g = Gateway::start_stateful(state.path(), |n| match n {
+    let g = Fixture::start_stateful(state.path(), |n| match n {
         1 => lookup("call-a", "STOP"),
         _ => text_response("Found the entry."),
     })
@@ -662,7 +561,7 @@ async fn durable_tip_survives_a_side_fork_but_not_a_corrected_tool_result() -> R
     let mut context = with_lookup_result(&g, "Original record").await?;
     let first = g.turn(&context, "stop").await?;
     let oauth = g.oauth_token()?;
-    let requests = g.finish_pair().await?;
+    let requests = g.finish_pair()?;
     let tip = &requests[1];
     for path in state_files(state.path())? {
         let data = fs::read(path)?;
@@ -683,7 +582,7 @@ async fn durable_tip_survives_a_side_fork_but_not_a_corrected_tool_result() -> R
         &["Original record", "Found the entry.", "Which record?"],
     );
 
-    let g = Gateway::start_stateful(state.path(), |n| match n {
+    let g = Fixture::start_stateful(state.path(), |n| match n {
         1 => finished("STOP", &[keyed_lookup("call-b", "abc")]),
         _ => text_response("Compared both records."),
     })
@@ -698,7 +597,7 @@ async fn durable_tip_survives_a_side_fork_but_not_a_corrected_tool_result() -> R
         "Second record",
     )?;
     let answer = g.turn(&context, "stop").await?;
-    let requests = g.finish_session().await?;
+    let requests = g.finish_session()?;
     assert_eq!(requests.len(), 2);
     let resumed = &requests[0];
     assert_eq!(resumed["labels"]["cascade_id"], tip["labels"]["cascade_id"]);
@@ -783,9 +682,9 @@ async fn cold_replay_omits_only_applied_large_mutations_even_with_reused_ids() -
         tool_result("s","write","Saved small.ts"),
         {"role":"user","content":"What remains?"}
     ]});
-    let g = Gateway::start(|_| text_response("Reviewed.")).await?;
+    let g = Fixture::start(|_| text_response("Reviewed.")).await?;
     g.turn(&context, "stop").await?;
-    let requests = g.finish().await?;
+    let requests = g.finish();
     assert_eq!(requests.len(), 1, "applied payload forced chunked replay");
     let replay = prompt(&requests[0]).context("missing history")?;
     for (payload, path) in [(&written, "/repo/main.ts"), (&edited, "/repo/fixed.ts")] {
@@ -815,13 +714,13 @@ fn lookup_context() -> Value {
 
 #[tokio::test]
 async fn generated_warning_precedes_the_lookup_in_the_same_turn() -> Result<()> {
-    let g = Gateway::start(|n| match n {
+    let g = Fixture::start(|n| match n {
         1 => finished("STOP", &[json!({"text":WARNING}), lookup_part("call-a")]),
         _ => text_response("Lookup complete."),
     })
     .await?;
     let answer = g.turn(&lookup_context(), "toolUse").await?;
-    let requests = g.finish().await?;
+    let requests = g.finish();
     assert_eq!(requests.len(), 1, "ran ahead of omp");
     let content = &answer["content"];
     assert_eq!(
@@ -836,7 +735,7 @@ async fn generated_warning_precedes_the_lookup_in_the_same_turn() -> Result<()> 
 #[tokio::test]
 async fn mcp_markup_defused_assistant_text_preserves_the_parked_lookup() -> Result<()> {
     const HEADER: &str = "The header is @@:open";
-    let g = Gateway::start(|n| match n {
+    let g = Fixture::start(|n| match n {
         1 => finished("STOP", &[json!({"text":HEADER}), lookup_part("call-a")]),
         _ => text_response("Lookup complete."),
     })
@@ -858,19 +757,19 @@ async fn mcp_markup_defused_assistant_text_preserves_the_parked_lookup() -> Resu
         .unwrap()
         .extend([message, result]);
     g.turn(&context, "stop").await?;
-    let requests = g.finish_pair().await?;
+    let requests = g.finish_pair()?;
     check_lookup_response(&requests[1], "header record");
     Ok(())
 }
 
-async fn with_lookup_result(g: &Gateway, result: &str) -> Result<Value> {
+async fn with_lookup_result(g: &Fixture, result: &str) -> Result<Value> {
     let mut context = lookup_context();
     answer_lookup(g, &mut context, result, 1).await?;
     Ok(context)
 }
 
 async fn answer_lookup(
-    g: &Gateway,
+    g: &Fixture,
     context: &mut Value,
     result: &str,
     generations: usize,
@@ -948,7 +847,7 @@ fn billed(row: &Value) -> [u64; 4] {
 
 #[tokio::test]
 async fn mcp_lookup_waits_for_omp_and_resumes_the_same_generation_history() -> Result<()> {
-    let g = Gateway::start(|n| match n {
+    let g = Fixture::start(|n| match n {
         1 => lookup("call-a", "STOP"),
         _ => text_response("Lookup complete."),
     })
@@ -961,7 +860,7 @@ async fn mcp_lookup_waits_for_omp_and_resumes_the_same_generation_history() -> R
     assert_eq!(billed(&answer), [200, 4800, 13, 5013]);
     assert_eq!(answer["usage"]["contextTokens"], 5013);
 
-    let requests = g.finish_pair().await?;
+    let requests = g.finish_pair()?;
     assert_eq!(prompt(&requests[0]), Some("Look up xyz."));
     assert!(client_declarations(&requests[0]).any(|d| d["name"] == "mcp_ide-tools_lookup"));
     check_lookup_response(&requests[1], result);
@@ -978,13 +877,13 @@ async fn mcp_tool_choice_none_keeps_a_live_handoff_but_rejects_new_calls() -> Re
     let none = json!({"toolChoice":"none"});
 
     // A fresh worker must still start without the client's tool menu.
-    let cold = Gateway::start(|_| text_response("No shipment data.")).await?;
+    let cold = Fixture::start(|_| text_response("No shipment data.")).await?;
     cold.turn_with_options(&context, "stop", none.clone())
         .await?;
-    let requests = cold.finish().await?;
+    let requests = cold.finish();
     assert!(requests[0]["tools"].is_null() || client_declarations(&requests[0]).next().is_none());
 
-    let g = Gateway::start(|n| match n {
+    let g = Fixture::start(|n| match n {
         1 => lookup("call-a", "STOP"),
         2 => text_response("Lookup complete."),
         3 => text_response("Hand off shipment 173."),
@@ -1010,7 +909,7 @@ async fn mcp_tool_choice_none_keeps_a_live_handoff_but_rejects_new_calls() -> Re
     let error = g.turn_with_options(&context, "error", none).await?;
     assert_eq!(error["content"], json!([]), "disabled tool reached omp");
 
-    let requests = g.finish_session().await?;
+    let requests = g.finish_session()?;
     for (request, question) in [(&requests[2], HANDOFF), (&requests[3], FOLLOW_UP)] {
         check_lookup_response(request, RECORD);
         let input = prompt(request).context("missing handoff prompt")?;
@@ -1043,7 +942,7 @@ async fn check_handoff_recovery(outcome: Handoff) -> Result<()> {
         Handoff::Cancelled => 5,
         Handoff::Failed | Handoff::Omitted => 4,
     };
-    let g = Gateway::start(move |n| match (n, outcome) {
+    let g = Fixture::start(move |n| match (n, outcome) {
         (1, _) => lookup("call-a", "STOP"),
         (2, _) => text_response(ANSWER),
         (3, Handoff::Failed) => finished(
@@ -1086,14 +985,15 @@ async fn check_handoff_recovery(outcome: Handoff) -> Result<()> {
         }
         Handoff::Cancelled => {
             // ACP buffers uncommitted text. A continuation proves agy consumed
-            // the partial draft; keep that generation open until HTTP disconnect.
-            let response = g.request(&draft, none).send().await?.error_for_status()?;
+            // the partial draft; keep that generation open until we drop the body.
+            let response = g.request(&draft, none).await?;
+            assert_eq!(response.status(), StatusCode::OK);
             let mut hold = timeout(Duration::from_secs(20), continuation.recv())
                 .await
                 .context("agy never continued the partial draft")?
                 .context("missing continuation stream")?;
             assert!(!hold.is_closed(), "continuation ended before client abort");
-            drop(response);
+            drop(response.into_body());
             timeout(Duration::from_secs(10), hold.closed())
                 .await
                 .context("client abort did not close the upstream stream")?;
@@ -1114,7 +1014,7 @@ async fn check_handoff_recovery(outcome: Handoff) -> Result<()> {
     let done = g.turn(&original, "stop").await?;
     assert_eq!(done["content"][0]["text"], "Second lookup complete.");
 
-    let requests = g.finish().await?;
+    let requests = g.finish();
     assert_eq!(requests.len(), recovery + 1);
     let cascade = requests[0]["labels"]["cascade_id"].as_str().unwrap();
     for request in &requests[1..recovery - 1] {
@@ -1171,7 +1071,7 @@ async fn mcp_omitted_live_handoff_replays_original_context_with_tools() -> Resul
 async fn mcp_marked_elision_preserves_history_but_a_corrected_result_replays() -> Result<()> {
     const DRAFT: &str = "record: draft";
     const SETTLED: &str = "record: settled";
-    let g = Gateway::start(|n| match n {
+    let g = Fixture::start(|n| match n {
         1 => lookup("call-a", "STOP"),
         _ => text_response("Noted."),
     })
@@ -1201,7 +1101,7 @@ async fn mcp_marked_elision_preserves_history_but_a_corrected_result_replays() -
         messages.extend([answer, json!({"role":"user","content":question})]);
         answer = g.turn(&context, "stop").await?;
     }
-    let requests = g.finish().await?;
+    let requests = g.finish();
     assert_eq!(requests.len(), edits.len() + 2);
     let cascade = requests[0]["labels"]["cascade_id"].as_str().unwrap();
     assert_eq!(requests[1]["labels"]["cascade_id"], cascade);
@@ -1224,7 +1124,7 @@ async fn mcp_marked_elision_preserves_history_but_a_corrected_result_replays() -
 
 fn resumed_after_wave(requests: &[Value]) -> &Value {
     let original = &requests[0];
-    // Unanswered children may send cancellation follow-ups as the gateway exits.
+    // Unanswered children may send cancellation follow-ups as workers retire.
     let cascade = original["labels"]["cascade_id"].as_str().unwrap();
     let mut turns = requests[1..]
         .iter()
@@ -1244,7 +1144,7 @@ fn resumed_after_wave(requests: &[Value]) -> &Value {
 async fn mcp_capacity_terminal_child_yields_do_not_displace_a_parked_parent() -> Result<()> {
     const TASK: &str = "Submit the result.";
     const FOLLOW_UP: &str = "Explain the first child's result.";
-    let g = Gateway::start(|n| match n {
+    let g = Fixture::start(|n| match n {
         1 => lookup("call-a", "STOP"),
         2..=13 => finished(
             "STOP",
@@ -1289,7 +1189,7 @@ async fn mcp_capacity_terminal_child_yields_do_not_displace_a_parked_parent() ->
         json!({"role":"user","content":FOLLOW_UP}),
     ]);
     g.turn_with_options(&child, "stop", options).await?;
-    let requests = g.finish().await?;
+    let requests = g.finish();
     check_lookup_response(resumed_after_wave(&requests), "parent record");
     let resumed = resumed_after_wave(&requests[1..]);
     let receipt = batch_response(resumed, "yield-2", "mcp_ide-tools_yield");
@@ -1306,7 +1206,7 @@ async fn mcp_capacity_terminal_child_yields_do_not_displace_a_parked_parent() ->
 
 #[tokio::test]
 async fn mcp_capacity_identical_retry_does_not_evict_an_unrelated_completion() -> Result<()> {
-    let g = Gateway::start(|_| text_response("Counted.")).await?;
+    let g = Fixture::start(|_| text_response("Counted.")).await?;
     let mut context = json!({"messages":[{"role":"user","content":"Count the files."}]});
     let first = g.turn(&context, "stop").await?;
     // Twenty-four distinct sessions including the first; retry the newest, not the oldest.
@@ -1320,7 +1220,7 @@ async fn mcp_capacity_identical_retry_does_not_evict_an_unrelated_completion() -
         .unwrap()
         .extend([first, json!({"role":"user","content":"Which were empty?"})]);
     g.turn(&context, "stop").await?;
-    let requests = g.finish().await?;
+    let requests = g.finish();
     assert_eq!(
         prompt(resumed_after_wave(&requests)),
         Some("Which were empty?")
@@ -1330,7 +1230,7 @@ async fn mcp_capacity_identical_retry_does_not_evict_an_unrelated_completion() -
 
 #[tokio::test]
 async fn mcp_reordered_schema_keys_resume_the_parked_lookup_without_replay() -> Result<()> {
-    let g = Gateway::start(|n| match n {
+    let g = Fixture::start(|n| match n {
         1 => lookup("call-a", "STOP"),
         _ => text_response("Lookup complete."),
     })
@@ -1343,7 +1243,7 @@ async fn mcp_reordered_schema_keys_resume_the_parked_lookup_without_replay() -> 
         "type":"object"
     });
     g.turn(&context, "stop").await?;
-    let requests = g.finish_pair().await?;
+    let requests = g.finish_pair()?;
     check_lookup_response(&requests[1], "record 17");
     Ok(())
 }
@@ -1358,7 +1258,7 @@ fn batch_response<'a>(request: &'a Value, id: &str, name: &str) -> &'a Value {
 
 #[tokio::test]
 async fn mcp_reversed_tool_inventory_preserves_both_parked_lookups() -> Result<()> {
-    let g = Gateway::start(|n| match n {
+    let g = Fixture::start(|n| match n {
         1 => finished("STOP", &[lookup_part("call-a"), lookup_part("call-b")]),
         _ => text_response("Both lookups complete."),
     })
@@ -1379,7 +1279,7 @@ async fn mcp_reversed_tool_inventory_preserves_both_parked_lookups() -> Result<(
     assert_eq!(billed(&context["messages"][1]), [20, 80, 10, 110]);
     assert_eq!(billed(&context["messages"][3]), [0, 0, 0, 0]);
     assert_eq!(billed(&answer), [200, 4800, 13, 5013]);
-    let requests = g.finish_pair().await?;
+    let requests = g.finish_pair()?;
     assert_eq!(responses(&requests[1]).count(), 2);
     for id in ["call-a", "call-b"] {
         let response = batch_response(&requests[1], id, "mcp_ide-tools_lookup");
@@ -1390,7 +1290,7 @@ async fn mcp_reversed_tool_inventory_preserves_both_parked_lookups() -> Result<(
 
 #[tokio::test]
 async fn mcp_reversed_read_range_errors_only_the_invalid_batch_member() -> Result<()> {
-    let g = Gateway::start(|n| {
+    let g = Fixture::start(|n| {
         let read = |id: &str, start: u32, end: u32| {
             json!({"functionCall":{
                 "id":id,"name":"mcp_ide-tools_read_file","args":{"AbsolutePath":"/repo/a.ts",
@@ -1414,7 +1314,7 @@ async fn mcp_reversed_read_range_errors_only_the_invalid_batch_member() -> Resul
         "valid lines",
     )?;
     g.turn(&context, "stop").await?;
-    let requests = g.finish_pair().await?;
+    let requests = g.finish_pair()?;
     assert_eq!(responses(&requests[1]).count(), 2);
     let bad = batch_response(&requests[1], "bad", "mcp_ide-tools_read_file");
     let error = bad["error"].as_str().context("missing range error")?;
@@ -1541,7 +1441,7 @@ async fn check_aliases_with_flags(
             json!({"functionCall":{"id":format!("raw-{i}"),"name":format!("mcp_ide-tools_{alias}"),"args":args}})
         })
         .collect();
-    let g = Gateway::start(move |n| match calls.get(n - 1) {
+    let g = Fixture::start(move |n| match calls.get(n - 1) {
         Some(call) => finished("STOP", std::slice::from_ref(call)),
         None => text_response("Project updated."),
     })
@@ -1566,7 +1466,7 @@ async fn check_aliases_with_flags(
     let answer = g
         .turn_with_options(&context, "stop", options(cases.len()))
         .await?;
-    let requests = g.finish_session().await?;
+    let requests = g.finish_session()?;
     assert_eq!(answer["content"][0]["text"], "Project updated.");
     assert_eq!(requests.len(), cases.len() + 1);
     check_declarations(&requests[cases.len()], cases);
@@ -1679,12 +1579,11 @@ async fn mcp_first_read_with_non_blocking_turn_load() -> Result<()> {
 
 #[tokio::test]
 async fn mcp_first_read_without_mcp_customization_reports_an_error_instead_of_text() -> Result<()> {
-    let g = Gateway::start(|_| text_response("The file is empty.")).await?;
+    let g = Fixture::start(|_| text_response("The file is empty.")).await?;
     g.cloud.lock().unwrap().flags = &[AGENT];
     let read = client_tool("read", json!({"path":{"type":"string"}}), &["path"]);
     let context = json!({"tools":[read],"messages":[{"role":"user","content":"Read a.ts."}]});
     let error = g.turn(&context, "error").await?;
-    g.finish().await?;
     assert_eq!(error["content"], json!([]));
     let message = error["errorMessage"].as_str().context("missing error")?;
     assert!(message.contains("MCP"), "{error}");
@@ -1711,7 +1610,7 @@ async fn mcp_forced_read_resumes_under_auto_with_the_same_read_only_inventory() 
 
 #[tokio::test]
 async fn mcp_forced_read_batch_resumes_under_auto_and_expands_on_next_user_turn() -> Result<()> {
-    let g = Gateway::start(|n| {
+    let g = Fixture::start(|n| {
         let read = |id: &str, path: &str| {
             json!({"functionCall":{
                 "id":id,"name":"mcp_ide-tools_read_file",
@@ -1780,7 +1679,7 @@ async fn mcp_forced_read_batch_resumes_under_auto_and_expands_on_next_user_turn(
     let done = g.turn_with_options(&context, "stop", auto).await?;
     assert_eq!(done["content"][0]["text"], "Search complete.");
 
-    let requests = g.finish_session().await?;
+    let requests = g.finish_session()?;
     assert_eq!(requests.len(), 4);
     check_declarations(&requests[0], &read_cases());
     assert_eq!(responses(&requests[1]).count(), 2);
@@ -1800,7 +1699,7 @@ const FAILED: &str = "Job FAILED.";
 const SUCCEEDED: &str = "Job succeeded.";
 
 async fn check_text_recovery(reason: &'static str) -> Result<()> {
-    let g = Gateway::start(move |n| match n {
+    let g = Fixture::start(move |n| match n {
         1 => finished(reason, &[json!({"text":FAILED})]),
         2 => text_response(SUCCEEDED),
         _ => text_response("No more jobs."),
@@ -1829,7 +1728,7 @@ async fn check_text_recovery(reason: &'static str) -> Result<()> {
             json!([{"type":"text","text":"No more jobs."}])
         );
     }
-    let requests = g.finish().await?;
+    let requests = g.finish();
     assert_eq!(requests.len(), 4, "expected one internal recovery");
     let cascade = requests[0]["labels"]["cascade_id"].as_str().unwrap();
     assert_eq!(requests[1]["labels"]["cascade_id"], cascade);
@@ -1859,7 +1758,7 @@ async fn agy_recovery_discards_malformed_function_call_text() -> Result<()> {
 
 #[tokio::test]
 async fn agy_recovery_separates_message_text_but_not_thoughts() -> Result<()> {
-    let g = Gateway::start(|n| {
+    let g = Fixture::start(|n| {
         let (reason, thought, text) = match n {
             1 => ("MAX_TOKENS", "discarded\n\n", "discarded text\n\n"),
             _ => ("STOP", "current", "\n\nActual"),
@@ -1872,7 +1771,7 @@ async fn agy_recovery_separates_message_text_but_not_thoughts() -> Result<()> {
     .await?;
     let context = json!({"messages":[{"role":"user","content":"Job status?"}]});
     let answer = g.turn(&context, "stop").await?;
-    assert_eq!(g.finish_session().await?.len(), 2);
+    assert_eq!(g.finish_session()?.len(), 2);
     assert_eq!(
         answer["content"],
         json!([
@@ -1885,7 +1784,7 @@ async fn agy_recovery_separates_message_text_but_not_thoughts() -> Result<()> {
 
 #[tokio::test]
 async fn agy_recovery_preserves_a_successful_multi_paragraph_answer() -> Result<()> {
-    let g = Gateway::start(|_| {
+    let g = Fixture::start(|_| {
         finished(
             "STOP",
             &[
@@ -1898,7 +1797,7 @@ async fn agy_recovery_preserves_a_successful_multi_paragraph_answer() -> Result<
     .await?;
     let context = json!({"messages":[{"role":"user","content":"Report both jobs."}]});
     let answer = g.turn(&context, "stop").await?;
-    assert_eq!(g.finish().await?.len(), 1);
+    assert_eq!(g.finish().len(), 1);
     assert_eq!(
         answer["content"],
         json!([{"type":"text","text":"Job FAILED.\n\nJob succeeded."}])
@@ -1906,11 +1805,11 @@ async fn agy_recovery_preserves_a_successful_multi_paragraph_answer() -> Result<
     Ok(())
 }
 
-async fn check_recovered_lookup(g: Gateway, lookup_generation: usize) -> Result<()> {
+async fn check_recovered_lookup(g: Fixture, lookup_generation: usize) -> Result<()> {
     let mut context = lookup_context();
     answer_lookup(&g, &mut context, "matched xyz", lookup_generation).await?;
     let answer = g.turn(&context, "stop").await?;
-    let requests = g.finish_session().await?;
+    let requests = g.finish_session()?;
     assert_eq!(requests.len(), 3);
     for request in &requests[lookup_generation..] {
         check_lookup_response(request, "matched xyz");
@@ -1928,7 +1827,7 @@ async fn check_recovered_lookup(g: Gateway, lookup_generation: usize) -> Result<
 
 #[tokio::test]
 async fn agy_recovery_discards_text_before_a_successful_lookup() -> Result<()> {
-    let g = Gateway::start(|n| match n {
+    let g = Fixture::start(|n| match n {
         1 => finished("MALFORMED_FUNCTION_CALL", &[json!({"text":FAILED})]),
         2 => lookup("call-a", "STOP"),
         _ => text_response(SUCCEEDED),
@@ -1939,7 +1838,7 @@ async fn agy_recovery_discards_text_before_a_successful_lookup() -> Result<()> {
 
 #[tokio::test]
 async fn agy_recovery_discards_text_after_a_lookup_result() -> Result<()> {
-    let g = Gateway::start(|n| match n {
+    let g = Fixture::start(|n| match n {
         1 => lookup("call-a", "STOP"),
         2 => finished("MAX_TOKENS", &[json!({"text":FAILED})]),
         _ => text_response(SUCCEEDED),
@@ -1951,24 +1850,21 @@ async fn agy_recovery_discards_text_after_a_lookup_result() -> Result<()> {
 #[tokio::test]
 async fn diagnostics_export_generation_usage_without_prompts_or_credentials() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let g = Gateway::start_configured(
+    let g = Fixture::start_configured(
         |n| match n {
             1 => lookup("call-a", "STOP"),
             2 => finished("MAX_TOKENS", &[json!({"text":FAILED})]),
             _ => text_response(SUCCEEDED),
         },
-        |cmd| {
-            cmd.env("PI_NATIVE_AGY_DIAG_DIR", dir.path());
-        },
+        vec!["--diag-dir".into(), dir.path().into()],
     )
     .await?;
     let mut context = lookup_context();
     context["systemPrompt"] = json!(["Private system directive"]);
     answer_lookup(&g, &mut context, "Private lookup result", 1).await?;
     g.turn(&context, "stop").await?;
-    let bearer = g.token.clone();
     let oauth = g.oauth_token()?;
-    let requests = g.finish_session().await?;
+    let requests = g.finish_session()?;
     let mut rows = Vec::new();
     for entry in fs::read_dir(dir.path())? {
         let path = entry?.path();
@@ -1980,7 +1876,6 @@ async fn diagnostics_export_generation_usage_without_prompts_or_credentials() ->
             "Private lookup result",
             FAILED,
             SUCCEEDED,
-            &bearer,
             &oauth,
         ] {
             assert!(!export.contains(secret), "sensitive diagnostic output");
@@ -2019,14 +1914,14 @@ async fn diagnostics_export_generation_usage_without_prompts_or_credentials() ->
 
 #[tokio::test]
 async fn agy_recovery_keeps_both_segments_of_a_successful_continuation() -> Result<()> {
-    let g = Gateway::start(|n| match n {
+    let g = Fixture::start(|n| match n {
         1 => finished("CONTINUATION", &[json!({"text":"Job suc"})]),
         _ => text_response("ceeded."),
     })
     .await?;
     let context = json!({"messages":[{"role":"user","content":"Job status?"}]});
     let answer = g.turn(&context, "stop").await?;
-    let requests = g.finish_session().await?;
+    let requests = g.finish_session()?;
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[1]["continuationToken"], "next");
     assert_eq!(answer["content"], json!([{"type":"text","text":SUCCEEDED}]));
@@ -2036,13 +1931,13 @@ async fn agy_recovery_keeps_both_segments_of_a_successful_continuation() -> Resu
 
 #[tokio::test]
 async fn max_tokens_call_never_dispatches_before_text_recovery() -> Result<()> {
-    let g = Gateway::start(|n| match n {
+    let g = Fixture::start(|n| match n {
         1 => lookup("call-a", "MAX_TOKENS"),
         _ => text_response("Recovered without executing."),
     })
     .await?;
     let answer = g.turn(&lookup_context(), "stop").await?;
-    let requests = g.finish().await?;
+    let requests = g.finish();
     assert!(requests.len() >= 2, "missing recovery generation");
     assert_eq!(
         answer["content"],
@@ -2053,14 +1948,14 @@ async fn max_tokens_call_never_dispatches_before_text_recovery() -> Result<()> {
 
 #[tokio::test]
 async fn repeated_agy_call_id_resumes_without_dispatching_lookup_twice() -> Result<()> {
-    let g = Gateway::start(|n| match n {
+    let g = Fixture::start(|n| match n {
         1 | 2 => lookup("call-a", "STOP"),
         _ => text_response("Resolved once."),
     })
     .await?;
     let context = with_lookup_result(&g, "matched xyz").await?;
     let answer = g.turn(&context, "stop").await?;
-    let requests = g.finish_session().await?;
+    let requests = g.finish_session()?;
     assert_eq!(answer["content"][0]["text"], "Resolved once.");
     assert!(requests.len() >= 3, "duplicate did not reach recovery");
     let mut responses = responses(requests.last().unwrap());
@@ -2086,7 +1981,7 @@ fn segmented_lookup(n: usize, second_id: &str) -> Response {
     }
 }
 
-async fn check_segments(g: Gateway, expected: &[(&str, &str)]) -> Result<()> {
+async fn check_segments(g: Fixture, expected: &[(&str, &str)]) -> Result<()> {
     let completed = timeout(Duration::from_secs(20), async {
         let mut context = lookup_context();
         let mut ids = Vec::new();
@@ -2098,7 +1993,7 @@ async fn check_segments(g: Gateway, expected: &[(&str, &str)]) -> Result<()> {
         g.turn(&context, "stop").await
     })
     .await;
-    let requests = g.finish_session().await?;
+    let requests = g.finish_session()?;
     let answer = completed.context("stalled after segmented lookup")??;
     assert_eq!(
         answer["content"],
@@ -2122,13 +2017,13 @@ async fn check_segments(g: Gateway, expected: &[(&str, &str)]) -> Result<()> {
 
 #[tokio::test]
 async fn repeated_lookup_id_across_continuation_segments_executes_once() -> Result<()> {
-    let g = Gateway::start(|n| segmented_lookup(n, "call-a")).await?;
+    let g = Fixture::start(|n| segmented_lookup(n, "call-a")).await?;
     check_segments(g, &[("call-a", "first result")]).await
 }
 
 #[tokio::test]
 async fn identical_lookups_with_distinct_segment_ids_execute_independently() -> Result<()> {
-    let g = Gateway::start(|n| segmented_lookup(n, "call-b")).await?;
+    let g = Fixture::start(|n| segmented_lookup(n, "call-b")).await?;
     check_segments(
         g,
         &[("call-a", "first result"), ("call-b", "second result")],
@@ -2144,9 +2039,9 @@ fn large_input() -> String {
     )
 }
 
-async fn check_chunks(g: Gateway, context: Value, text: &str) -> Result<()> {
+async fn check_chunks(g: Fixture, context: Value, text: &str) -> Result<()> {
     let answer = g.turn(&context, "stop").await?;
-    let requests = g.finish_session().await?;
+    let requests = g.finish_session()?;
     assert!(
         requests.len() >= 2,
         "input was not split across ACP prompts"
@@ -2175,7 +2070,7 @@ async fn check_chunks(g: Gateway, context: Value, text: &str) -> Result<()> {
 
 #[tokio::test]
 async fn large_utf8_prompt_arrives_intact_and_only_the_final_answer_streams() -> Result<()> {
-    let g = Gateway::start(|n| text_response(format!("chunk {n}"))).await?;
+    let g = Fixture::start(|n| text_response(format!("chunk {n}"))).await?;
     let text = large_input();
     let context = json!({"messages":[{"role":"user","content":text}]});
     check_chunks(g, context, &text).await
@@ -2183,7 +2078,7 @@ async fn large_utf8_prompt_arrives_intact_and_only_the_final_answer_streams() ->
 
 #[tokio::test]
 async fn oversized_lookup_result_continues_in_full_on_the_same_cascade() -> Result<()> {
-    let g = Gateway::start(|n| match n {
+    let g = Fixture::start(|n| match n {
         1 => lookup("call-a", "STOP"),
         _ => text_response(format!("chunk {n}")),
     })
@@ -2194,7 +2089,7 @@ async fn oversized_lookup_result_continues_in_full_on_the_same_cascade() -> Resu
 }
 
 async fn answer_lookup_batch<'a>(
-    g: &Gateway,
+    g: &Fixture,
     keys: &[&str],
     mut output: impl FnMut(&str) -> &'a str,
 ) -> Result<Value> {
@@ -2278,7 +2173,7 @@ async fn mcp_medium_results_keep_utf8_and_recovery_pointers_without_steering() -
         ("exact", sized_log(8, "unchanged sibling"), None),
     ];
     let keys = logs.each_ref().map(|(key, ..)| *key);
-    let g = Gateway::start(move |n| match n {
+    let g = Fixture::start(move |n| match n {
         1 => finished("STOP", &keys.map(|key| keyed_lookup(key, key))),
         _ => text_response("Logs received."),
     })
@@ -2309,7 +2204,7 @@ async fn mcp_medium_results_keep_utf8_and_recovery_pointers_without_steering() -
     for marker in ["<truncated ", "output was truncated", "/output.txt"] {
         assert!(!contents.contains(marker), "agy spill: {marker}");
     }
-    g.finish_pair().await?;
+    g.finish_pair()?;
     Ok(())
 }
 
@@ -2318,7 +2213,7 @@ async fn mcp_oversized_first_result_preserves_its_batch_sibling_and_tail() -> Re
     const TAIL: &str = "end of oversized record";
     const SIBLING: &str = "sibling record: 2031";
     let large = format!("{}{TAIL}", "x".repeat(55 * 1024 - TAIL.len()));
-    let g = Gateway::start(|n| match n {
+    let g = Fixture::start(|n| match n {
         1 => finished(
             "STOP",
             &[lookup_part("call-a"), keyed_lookup("call-b", "abc")],
@@ -2332,7 +2227,7 @@ async fn mcp_oversized_first_result_preserves_its_batch_sibling_and_tail() -> Re
         answer_lookup_batch(&g, &["xyz", "abc"], |_| outputs.next().unwrap()),
     )
     .await;
-    let requests = g.finish_session().await?;
+    let requests = g.finish_session()?;
     let answer = completed.context("stalled on oversized result in a batch")??;
     assert_eq!(answer["content"][0]["text"], "Both records received.");
     // Either MCP output or an ACP text continuation can carry the oversized result.
@@ -2354,8 +2249,8 @@ async fn mcp_oversized_first_result_preserves_its_batch_sibling_and_tail() -> Re
 #[cfg(target_os = "linux")]
 mod sandbox {
     use super::*;
-    use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
-    use tempfile::NamedTempFile;
+    use std::{collections::HashMap, os::unix::fs::PermissionsExt};
+    use tempfile::{NamedTempFile, TempDir};
 
     const LOGIN: &str = "{\"fixture\":true}\n";
     const SESSION: &str = "5eaf8123-084e-4332-b613-cda8c86708bf";
@@ -2375,7 +2270,6 @@ visible=''
 [ ! -e "$root/scratch/sibling" ] && [ ! -e "${TMPDIR:-/tmp}/sibling" ] || visible="$visible scratch"
 [ ! -e "/proc/$parent/status" ] || visible="$visible pid"
 [ -z "${PROBE_SECRET+x}" ] || visible="$visible secret"
-[ -z "${PI_NATIVE_AGY_TOKEN+x}" ] || visible="$visible bearer"
 IFS= read -r init
 if [ -n "$visible" ]; then
     printf '{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"visible:%s"}}\n' "$visible"
@@ -2444,7 +2338,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"max_tokens"}}'
             Ok(!fs::read(self.root.path().join("calls"))?.is_empty())
         }
 
-        async fn start(&self, setting: Option<&str>, hide_bwrap: bool) -> Result<Gateway> {
+        fn start(&self, setting: Option<&str>, hide_bwrap: bool) -> Result<Native<()>> {
             let dir = self.root.path();
             if !hide_bwrap {
                 // The private root has /bin/sh but no mkdir. Prepare only the
@@ -2463,40 +2357,31 @@ exec "$(command -pv bwrap)" "$@"
                 fs::write(&setup, script)?;
                 fs::set_permissions(setup, fs::Permissions::from_mode(0o700))?;
             }
-            Gateway::start_with(
-                |_| unreachable!("the probe does not use Cloud Code"),
-                |cmd, _| {
-                    cmd.arg("--agy")
-                        .arg(dir.join("bin/agy"))
-                        .env("HOME", dir.join("home"))
-                        .env("TMPDIR", dir.join("scratch"))
-                        .env("PROBE_SECRET", "synthetic")
-                        .current_dir(dir.join("checkout"));
-                    if hide_bwrap {
-                        cmd.env("PATH", dir.join("bin")).stderr(Stdio::piped());
-                    } else {
-                        cmd.env("PATH", dir);
-                    }
-                    if let Some(value) = setting {
-                        if value.starts_with("--") {
-                            cmd.arg(value);
-                        } else {
-                            cmd.env("PI_NATIVE_AGY_SANDBOX", value);
-                        }
-                    }
-                },
-            )
-            .await
+            let path = if hide_bwrap {
+                dir.join("bin")
+            } else {
+                dir.to_owned()
+            };
+            let env = HashMap::from([
+                ("HOME".into(), dir.join("home").display().to_string()),
+                ("TMPDIR".into(), dir.join("scratch").display().to_string()),
+                ("PATH".into(), path.display().to_string()),
+                ("PROBE_SECRET".into(), "synthetic".into()),
+            ]);
+            let mut args = vec!["--agy".into(), dir.join("bin/agy").into_os_string()];
+            if let Some(option) = setting {
+                args.push(option.into());
+            }
+            Native::new((), args, env)
         }
     }
 
     #[tokio::test]
     async fn disabled_or_unset_runs_directly_and_exposes_the_probe_markers() -> Result<()> {
-        for setting in [None, Some("0"), Some("false")] {
+        for setting in [None, Some("--sandbox=0"), Some("--sandbox=false")] {
             let probe = Probe::new()?;
-            let g = probe.start(setting, true).await?;
-            let (status, body) = models(&g).await?;
-            g.finish().await?;
+            let g = probe.start(setting, true)?;
+            let (status, body) = g.models().await?;
             assert!(status.is_server_error(), "{setting:?}: {body}");
             assert!(
                 body["error"]["message"].as_str().is_some_and(|s| {
@@ -2512,12 +2397,11 @@ exec "$(command -pv bwrap)" "$@"
     #[tokio::test]
     async fn missing_bwrap_rejects_the_request_without_invoking_agy() -> Result<()> {
         let probe = Probe::new()?;
-        for setting in ["--sandbox", "--bwrap", "1", "true"] {
-            let error = match probe.start(Some(setting), true).await {
+        for setting in ["--sandbox", "--bwrap", "--sandbox=1", "--sandbox=true"] {
+            let error = match probe.start(Some(setting), true) {
                 Err(err) => format!("{err:#}"),
                 Ok(g) => {
-                    let (status, body) = models(&g).await?;
-                    g.finish().await?;
+                    let (status, body) = g.models().await?;
                     assert!(status.is_server_error(), "{setting}: {body}");
                     body["error"]["message"]
                         .as_str()
@@ -2541,10 +2425,10 @@ exec "$(command -pv bwrap)" "$@"
     #[tokio::test]
     #[ignore = "requires working bubblewrap"]
     async fn sandbox_isolates_discovery_and_prompt_workers() -> Result<()> {
-        for setting in ["--sandbox", "1"] {
+        for setting in ["--sandbox", "--sandbox=1"] {
             let probe = Probe::new()?;
-            let g = probe.start(Some(setting), false).await?;
-            let (status, body) = models(&g).await?;
+            let g = probe.start(Some(setting), false)?;
+            let (status, body) = g.models().await?;
             assert_eq!(status, StatusCode::OK, "{setting}: {body}");
             assert_eq!(
                 body["models"][0]["id"], "gemini-4-neon",
@@ -2562,7 +2446,7 @@ exec "$(command -pv bwrap)" "$@"
             let context = json!({"messages":[{"role":"user","content":"Probe the worker."}]});
             let answer = g.turn(&context, "length").await?;
             assert_eq!(answer["content"][0]["text"], "Private worker");
-            g.finish().await?;
+            drop(g);
             assert_eq!(
                 fs::read_to_string(&probe.login)?,
                 LOGIN,

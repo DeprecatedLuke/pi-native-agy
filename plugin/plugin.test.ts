@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { isJsonSchemaValueValid } from "@oh-my-pi/pi-ai/utils/schema";
 import { getBundledModels } from "@oh-my-pi/pi-catalog";
@@ -11,11 +11,13 @@ import type {
 } from "@oh-my-pi/pi-coding-agent";
 import { __resetInstallIdCacheForTests } from "@oh-my-pi/pi-utils";
 import piNativeAgy from "./index";
+import * as addon from "./native";
 
 type Provider = Parameters<ExtensionAPI["registerProvider"]>[1];
 type StartSession = (model: Model, registered?: Model) => Promise<Model>;
 
 const provider = "antigravity-cli";
+const baseUrl = "http://localhost";
 const agyPolicy = {
   sideTurnCache: "never",
   handoffSession: "live",
@@ -36,50 +38,30 @@ const offered = {
   headers: { authorization: "Bearer from-roster", "x-roster-route": "untrusted" },
 };
 
-async function withGateway(
+async function withProvider(
   rows: unknown[],
-  check: (
-    registered: Provider,
-    requests: string[],
-    baseUrl: string,
-    startSession: StartSession,
-  ) => Promise<void>,
+  check: (registered: Provider, requests: string[], startSession: StartSession) => Promise<void>,
 ) {
-  const token = crypto.randomUUID();
   const requests: string[] = [];
-  const server = Bun.serve({
-    hostname: "127.0.0.1",
-    port: 0,
-    async fetch(req) {
-      if (req.headers.get("authorization") !== `Bearer ${token}`) {
-        return new Response(null, { status: 401 });
-      }
-      const path = new URL(req.url).pathname;
-      if (req.method === "GET" && path === "/v1/pi/models") {
-        return Response.json({ models: rows });
-      }
-      if (req.method !== "POST" || path !== "/v1/pi/stream") {
-        return new Response(null, { status: 404 });
-      }
-      if (req.headers.has("x-roster-route")) return new Response(null, { status: 400 });
-      requests.push(await req.text());
-      const message = {
-        role: "assistant",
-        content: [{ type: "text", text: "accepted" }],
-        stopReason: "stop",
-      };
-      const done = JSON.stringify({ type: "done", reason: "stop", message });
-      return new Response(`data: ${done}\n\ndata: [DONE]\n\n`, {
-        headers: { "Content-Type": "text/event-stream" },
-      });
-    },
+  const request = spyOn(addon, "nativeRequest").mockImplementation(async (operation, init) => {
+    if (operation === "models") return Response.json({ models: rows });
+    if (new Headers(init?.headers).has("x-roster-route")) {
+      throw new Error("Forwarded routing headers from model discovery");
+    }
+    if (typeof init?.body !== "string") throw new Error("Expected a JSON request body");
+    requests.push(init.body);
+    const message = {
+      role: "assistant",
+      content: [{ type: "text", text: "accepted" }],
+      stopReason: "stop",
+    };
+    const done = JSON.stringify({ type: "done", reason: "stop", message });
+    return new Response(`data: ${done}\n\ndata: [DONE]\n\n`, {
+      headers: { "Content-Type": "text/event-stream" },
+    });
   });
 
   const env = {
-    PI_NATIVE_AGY_URL: `http://127.0.0.1:${server.port}`,
-    PI_NATIVE_AGY_TOKEN: token,
-    NO_PROXY: "127.0.0.1",
-    no_proxy: "127.0.0.1",
     // streamPiNative's installation ID falls back to memory under a non-directory.
     HOME: "/dev/null",
     PI_CONFIG_DIR: ".omp",
@@ -114,18 +96,18 @@ async function withGateway(
       await start!({ type: "session_start" }, { model, modelRegistry } as ExtensionContext);
       return selected;
     };
-    await check(providers.get(provider)!, requests, env.PI_NATIVE_AGY_URL, startSession);
+    await check(providers.get(provider)!, requests, startSession);
   } finally {
+    request.mockRestore();
     for (const [key, value] of previous) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }
     __resetInstallIdCacheForTests();
-    await server.stop(true);
   }
 }
 
-test("discovery accepts gateway chat models and prices but not gateway routing", async () => {
+test("discovery accepts chat models and prices but not routing overrides", async () => {
   const newest = {
     ...offered,
     id: "claude-fixture-next",
@@ -151,7 +133,7 @@ test("discovery accepts gateway chat models and prices but not gateway routing",
     null,
     newest,
   ];
-  await withGateway(rows, async (registered, _requests, baseUrl) => {
+  await withProvider(rows, async (registered) => {
     const models = await registered.fetchDynamicModels!(undefined);
     expect(models.map((m) => m.id).sort()).toEqual([offered.id, newest.id].sort());
     for (const row of [offered, newest]) {
@@ -170,7 +152,7 @@ test("discovery accepts gateway chat models and prices but not gateway routing",
 });
 
 test("registration requires cap omission but leaves newer session rules optional", async () => {
-  await withGateway([], async (registered) => {
+  await withProvider([], async (registered) => {
     expect(Reflect.get(registered, "rules")).toEqual({ "omit-max-output-tokens": true });
     expect(Reflect.get(registered, "optionalRules")).toEqual({
       "side-turn-cache": "never",
@@ -179,8 +161,8 @@ test("registration requires cap omission but leaves newer session rules optional
   });
 });
 
-test("session start upgrades bundled selections and stale native session policy", async () => {
-  await withGateway([offered], async (registered, _requests, baseUrl, startSession) => {
+test("session start upgrades bundled selections, stale native policy and stale routing", async () => {
+  await withProvider([offered], async (registered, _requests, startSession) => {
     const selected = { ...claude, sharesPromptCacheAcrossForks: true };
     const native = {
       id: claude.id,
@@ -206,18 +188,31 @@ test("session start upgrades bundled selections and stale native session policy"
         contextWindow: offered.contextWindow,
       });
     }
+
+    // Both the selected row and the registry can retain an old route despite current policy.
+    for (const route of [
+      { baseUrl: offered.baseUrl },
+      { headers: offered.headers },
+      { baseUrl: offered.baseUrl, headers: offered.headers },
+    ]) {
+      const stale = { ...(discovered as Model), ...route };
+      const rebound = await startSession(stale, stale);
+      expect(rebound).toMatchObject({ ...native, contextWindow: offered.contextWindow });
+      expect(rebound.headers ?? {}).toEqual({});
+    }
   });
 });
 
 test("streamSimple strips helper output caps without mutating caller options", async () => {
-  await withGateway([offered], async (registered, requests) => {
+  await withProvider([offered], async (registered, requests) => {
     const [model] = await registered.fetchDynamicModels!(undefined);
     const context = { messages: [{ role: "user" as const, content: "Summarize", timestamp: 0 }] };
     // Older hosts can dispatch a cached model without the cap directive.
     for (const row of [model, { ...model, omitMaxOutputTokens: undefined }]) {
       const options = { sessionId: "summary:side:1", maxTokens: 256 };
       const original = { ...options };
-      await registered.streamSimple!(row as Model, context, options).result();
+      const result = await registered.streamSimple!(row as Model, context, options).result();
+      expect(result.stopReason).toBe("stop");
       expect(options).toEqual(original);
     }
     expect(requests.map((body) => JSON.parse(body).options)).toEqual([
@@ -228,7 +223,7 @@ test("streamSimple strips helper output caps without mutating caller options", a
 });
 
 test("CLI-discovered Claude sends issues as one object without weakening local validation", async () => {
-  await withGateway([offered], async (registered, requests) => {
+  await withProvider([offered], async (registered, requests) => {
     expect(registered.models ?? []).toEqual([]);
     const models = await registered.fetchDynamicModels!(undefined);
     expect(models.map((m) => m.id)).toEqual([claude.id]);
