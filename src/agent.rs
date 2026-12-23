@@ -2,7 +2,7 @@ use crate::{
     acp::{Pool, Worker},
     attempts,
     mcp::{self, Call},
-    prompt::{self, Fingerprint},
+    prompt::{self, Fingerprint, MediaShape},
     request::{Input, ResultStamp},
     stream::Turn,
     tools,
@@ -53,6 +53,8 @@ struct Pending {
 pub struct State {
     prefix: Vec<Fingerprint>,
     results: Vec<Fingerprint>,
+    turn_media: HashMap<usize, MediaShape>,
+    result_media: HashMap<usize, MediaShape>,
     pending: Option<Pending>,
     automatic: Option<Fingerprint>,
     text_only: bool,
@@ -110,19 +112,40 @@ impl State {
         entries: &[Value],
         defused: bool,
         results: &[ResultStamp],
+        turn_media: &HashMap<usize, MediaShape>,
     ) -> bool {
         let Some((answer, prior)) = self.prefix.split_last() else {
             return false;
         };
-        if history.len() <= self.prefix.len() || !history.starts_with(prior) {
+        if history.len() <= self.prefix.len() {
             return false;
+        }
+        for (i, expected) in prior.iter().enumerate() {
+            if history[i] != *expected
+                && !self
+                    .turn_media
+                    .get(&i)
+                    .zip(turn_media.get(&i))
+                    .is_some_and(|(old, new)| old.matches_image_omission(new))
+            {
+                return false;
+            }
         }
         if results.len() < self.results.len()
             || self
                 .results
                 .iter()
                 .zip(results)
-                .any(|(old, new)| !new.elided && *old != new.digest)
+                .enumerate()
+                .any(|(i, (old, new))| {
+                    *old != new.digest
+                        && !new.elided
+                        && !self
+                            .result_media
+                            .get(&i)
+                            .zip(new.media.as_ref())
+                            .is_some_and(|(old, new)| old.matches_image_omission(new))
+                })
         {
             return false;
         }
@@ -744,12 +767,16 @@ pub async fn run(
             automatic = Some(identity(&full)?);
         }
     }
-    let accepts =
-        |state: &State| state.accepts(&history, entries, input.markup_defused, &input.results);
-    let store = pool
-        .store
-        .as_ref()
-        .filter(|_| !session.is_empty() && !session.contains(":side:"));
+    let accepts = |state: &State| {
+        state.accepts(
+            &history,
+            entries,
+            input.markup_defused,
+            &input.results,
+            &input.turn_media,
+        )
+    };
+    let store = pool.store.as_ref().filter(|_| is_scoped_session(session));
     // A handoff is a text-only turn over a completed conversation. Keeping
     // its existing MCP menu preserves the warm prefix. Enforce "none" at
     // park() before granting permission or publishing any tool to omp.
@@ -777,6 +804,8 @@ pub async fn run(
             let state = State {
                 prefix: tip.prefix,
                 results: tip.results,
+                turn_media: tip.turn_media,
+                result_media: tip.result_media,
                 confirmed_step: Some(tip.confirmed_step),
                 ..State::default()
             };
@@ -834,16 +863,31 @@ pub async fn run(
         worker.state.answer(pending.tool.id, call, output)?;
         resumed = true;
     }
-    worker.state.prefix = history;
-    // A pruning notice on a warm turn never replaces what agy was given.
-    let retained = worker.state.results.len();
-    worker.state.results.extend(
+    // Preserve original image-bearing fingerprints and media shapes across
+    // provider image-budget clamping, while updating the just-emitted answer
+    // in case omp defused its markup when storing history.
+    let retained_prefix = worker.state.prefix.len();
+    if retained_prefix > 0 {
+        worker.state.prefix[retained_prefix - 1] = history[retained_prefix - 1];
+    }
+    worker
+        .state
+        .prefix
+        .extend(history.into_iter().skip(retained_prefix));
+    worker.state.turn_media.extend(
         input
-            .results
+            .turn_media
             .into_iter()
-            .skip(retained)
-            .map(|stamp| stamp.digest),
+            .filter(|(idx, _)| *idx >= retained_prefix),
     );
+    // A pruning notice on a warm turn never replaces what agy was given.
+    let retained_results = worker.state.results.len();
+    for (i, stamp) in input.results.into_iter().enumerate().skip(retained_results) {
+        worker.state.results.push(stamp.digest);
+        if let Some(media) = stamp.media {
+            worker.state.result_media.insert(i, media);
+        }
+    }
     if resumed {
         worker.drive(turn, false, false, input.accept_empty).await?;
     } else {
@@ -855,7 +899,8 @@ pub async fn run(
                 .await?;
         }
     }
-    if (!session.is_empty() || worker.state.parked())
+    let ephemeral_side = is_ephemeral_side(session);
+    if ((!session.is_empty() && !ephemeral_side) || worker.state.parked())
         && let Some(id) = prompt::assistant(&turn.message)?
     {
         worker.state.prefix.push(id);
@@ -874,12 +919,184 @@ pub async fn run(
                         session: worker.session.clone(),
                         prefix: worker.state.prefix.clone(),
                         results: worker.state.results.clone(),
+                        turn_media: worker.state.turn_media.clone(),
+                        result_media: worker.state.result_media.clone(),
                         confirmed_step,
                     },
                 )
                 .await;
         }
-        pool.put(key, worker, !session.is_empty());
+        pool.put(key, worker, is_scoped_session(session));
     }
     Ok(())
+}
+
+fn is_ephemeral_side(session: &str) -> bool {
+    session.contains(":side:") && !session.contains(":side:conversation:")
+}
+
+fn is_scoped_session(session: &str) -> bool {
+    !session.is_empty() && !session.contains(":side:")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn side_session_classification() {
+        assert!(!is_ephemeral_side("main-parent"));
+        assert!(is_scoped_session("main-parent"));
+
+        assert!(is_ephemeral_side("main-parent:side:1"));
+        assert!(!is_scoped_session("main-parent:side:1"));
+
+        assert!(!is_ephemeral_side("main-parent:side:conversation:1"));
+        assert!(!is_scoped_session("main-parent:side:conversation:1"));
+
+        assert!(!is_ephemeral_side(""));
+        assert!(!is_scoped_session(""));
+    }
+
+    fn build_input(messages: Value) -> Result<(Input, Vec<Fingerprint>)> {
+        let model = json!({
+            "api": "google-generative-ai",
+            "provider": "antigravity-cli",
+            "id": "gemini-4-neon",
+            "input": ["text", "image"]
+        });
+        let input =
+            crate::request::build(&json!({"messages": messages}), &json!({}), &model, false)?;
+        let entries = input.body["contents"].as_array().unwrap();
+        let history = entries
+            .iter()
+            .map(prompt::fingerprint)
+            .collect::<Result<Vec<_>>>()?;
+        Ok((input, history))
+    }
+
+    #[test]
+    fn state_accepts_media_omission_and_collapsed_stub_and_rejects_edits() -> Result<()> {
+        let img = |data: &str| json!({"type": "image", "mimeType": "image/png", "data": data});
+        let base = json!([
+            {"role": "user", "content": [{"type": "text", "text": "Inspect"}, img("dXNlcg==")]},
+            {"role": "assistant", "content": [{"type": "toolCall", "id": "call-1", "name": "lookup", "arguments": {"key": "x"}}]},
+            {"role": "toolResult", "toolCallId": "call-1", "toolName": "lookup", "isError": false, "content": [
+                {"type": "text", "text": "screenshot"},
+                img("aW1nMQ=="),
+                img("aW1nMg==")
+            ]},
+            {"role": "assistant", "content": [{"type": "text", "text": "Done."}]}
+        ]);
+        let (initial, initial_history) = build_input(base.clone())?;
+        let mut state = State {
+            prefix: initial_history,
+            turn_media: initial.turn_media,
+            ..State::default()
+        };
+        for (i, stamp) in initial.results.into_iter().enumerate() {
+            state.results.push(stamp.digest);
+            if let Some(media) = stamp.media {
+                state.result_media.insert(i, media);
+            }
+        }
+
+        let check = |mut msgs: Value| -> Result<bool> {
+            msgs.as_array_mut()
+                .unwrap()
+                .push(json!({"role": "user", "content": "Follow up?"}));
+            let (next, history) = build_input(msgs)?;
+            let entries = next.body["contents"].as_array().unwrap();
+            Ok(state.accepts(&history, entries, false, &next.results, &next.turn_media))
+        };
+
+        // Partial omission of 1 image in toolResult
+        let mut one_omitted = base.clone();
+        one_omitted[2]["content"] = json!([
+            {"type": "text", "text": "screenshot"},
+            img("aW1nMg=="),
+            {"type": "text", "text": "[1 image omitted: provider image limit]"}
+        ]);
+        assert!(check(one_omitted)?);
+
+        // Full omission of both toolResult images + user image
+        let mut all_omitted = base.clone();
+        all_omitted[0]["content"] = json!([
+            {"type": "text", "text": "Inspect"},
+            {"type": "text", "text": "[1 image omitted: provider image limit]"}
+        ]);
+        all_omitted[2]["content"] = json!([
+            {"type": "text", "text": "screenshot"},
+            {"type": "text", "text": "[2 images omitted: provider image limit]"}
+        ]);
+        assert!(check(all_omitted.clone())?);
+
+        // Flipping isError on toolResult must still fail history matching
+        let mut flipped_error = all_omitted.clone();
+        flipped_error[2]["isError"] = json!(true);
+        assert!(!check(flipped_error)?);
+
+        // Editing toolResult text while keeping omission marker must fail
+        let mut edited_text = all_omitted;
+        edited_text[2]["content"][0]["text"] = json!("altered");
+        assert!(!check(edited_text)?);
+
+        // collapsedStub: true marks toolResult elided
+        let mut collapsed = base;
+        collapsed[2]["collapsedStub"] = json!(true);
+        collapsed[2]["content"] = json!([{"type": "text", "text": "lookup: collapsed"}]);
+        assert!(check(collapsed)?);
+
+        // Image-only user turn replaced with single-block omission placeholder
+        let img_only_base = json!([
+            {"role": "user", "content": [img("dXNlcg==")]},
+            {"role": "assistant", "content": [{"type": "text", "text": "Saw it."}]}
+        ]);
+        let (init_only, hist_only) = build_input(img_only_base.clone())?;
+        let only_state = State {
+            prefix: hist_only,
+            turn_media: init_only.turn_media,
+            ..State::default()
+        };
+        let mut clamped_only = img_only_base;
+        clamped_only[0]["content"] = json!("[image omitted: provider image limit]");
+        clamped_only
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role": "user", "content": "Next?"}));
+        let (next_only, next_hist) = build_input(clamped_only)?;
+        let next_entries = next_only.body["contents"].as_array().unwrap();
+        assert!(only_state.accepts(
+            &next_hist,
+            next_entries,
+            false,
+            &next_only.results,
+            &next_only.turn_media
+        ));
+
+        // Checkpoint Tip roundtrip and backward-compat deserialization
+        let tip = crate::checkpoint::Tip {
+            session: Uuid::new_v4().to_string(),
+            prefix: state.prefix.clone(),
+            results: state.results.clone(),
+            turn_media: state.turn_media.clone(),
+            result_media: state.result_media.clone(),
+            confirmed_step: 7,
+        };
+        let encoded = serde_json::to_vec(&tip)?;
+        let decoded: crate::checkpoint::Tip = serde_json::from_slice(&encoded)?;
+        assert_eq!(decoded.turn_media, state.turn_media);
+        assert_eq!(decoded.result_media, state.result_media);
+
+        let legacy = json!({
+            "session": tip.session,
+            "prefix": tip.prefix,
+            "results": tip.results,
+            "confirmed_step": 7
+        });
+        let legacy_tip: crate::checkpoint::Tip = serde_json::from_value(legacy)?;
+        assert!(legacy_tip.turn_media.is_empty());
+        assert!(legacy_tip.result_media.is_empty());
+        Ok(())
+    }
 }

@@ -2,12 +2,13 @@ use crate::{
     acp::Scratch,
     attempts,
     conversation::{Source, private_dir},
-    prompt::{Fingerprint, digest},
+    prompt::{Fingerprint, MediaShape, digest},
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     fs::{self, File},
     io::{self, Read},
     os::unix::fs::PermissionsExt,
@@ -49,6 +50,10 @@ pub struct Tip {
     pub session: String,
     pub prefix: Vec<Fingerprint>,
     pub results: Vec<Fingerprint>,
+    #[serde(default)]
+    pub turn_media: HashMap<usize, MediaShape>,
+    #[serde(default)]
+    pub result_media: HashMap<usize, MediaShape>,
     pub confirmed_step: u64,
 }
 

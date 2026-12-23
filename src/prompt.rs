@@ -11,6 +11,183 @@ pub fn digest(value: &impl serde::Serialize) -> Result<Fingerprint> {
     Ok(hash.finalize().into())
 }
 
+const PROVIDER_IMAGE_OMISSION: &str = "[image omitted: provider image limit]";
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum MediaPart {
+    Image(Fingerprint),
+    Other(Fingerprint),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MediaShape {
+    pub parts: Vec<MediaPart>,
+    pub omitted: usize,
+    pub omitted_all: bool,
+}
+
+fn parse_image_omission(text: &str) -> Option<usize> {
+    if text == "[1 image omitted: provider image limit]" {
+        return Some(1);
+    }
+    let count = text
+        .strip_prefix('[')?
+        .strip_suffix(" images omitted: provider image limit]")?;
+    if count.is_empty() || count.starts_with('0') || !count.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    count.parse::<usize>().ok().filter(|&n| n > 1)
+}
+
+pub fn is_image_omission(text: &str) -> bool {
+    text == PROVIDER_IMAGE_OMISSION || parse_image_omission(text).is_some()
+}
+
+enum MediaToken {
+    OmittedAll(Fingerprint),
+    Omitted(usize, Fingerprint),
+    Image(Fingerprint),
+    Other(Fingerprint),
+}
+
+#[derive(Default)]
+pub struct MediaShapeBuilder {
+    tokens: Vec<MediaToken>,
+}
+
+impl MediaShapeBuilder {
+    pub fn push_text(&mut self, text: &str) -> Result<()> {
+        let fp = digest(&("text", text))?;
+        let token = if text == PROVIDER_IMAGE_OMISSION {
+            MediaToken::OmittedAll(fp)
+        } else if let Some(n) = parse_image_omission(text) {
+            MediaToken::Omitted(n, fp)
+        } else {
+            MediaToken::Other(fp)
+        };
+        self.tokens.push(token);
+        Ok(())
+    }
+
+    pub fn push_image(&mut self, part: &Value) -> Result<()> {
+        self.tokens.push(MediaToken::Image(digest(part)?));
+        Ok(())
+    }
+
+    pub fn push_other(&mut self, part: &Value) -> Result<()> {
+        self.tokens.push(MediaToken::Other(digest(part)?));
+        Ok(())
+    }
+
+    pub fn finish(self) -> Option<MediaShape> {
+        if matches!(self.tokens.as_slice(), [MediaToken::OmittedAll(_)]) {
+            return Some(MediaShape {
+                parts: Vec::new(),
+                omitted: 0,
+                omitted_all: true,
+            });
+        }
+        let mut start = 0;
+        let mut omitted: usize = 0;
+        while let Some(MediaToken::Omitted(n, _)) = self.tokens.get(start) {
+            let Some(next) = omitted.checked_add(*n) else {
+                break;
+            };
+            omitted = next;
+            start += 1;
+        }
+        let mut end = self.tokens.len();
+        while end > start {
+            let Some(MediaToken::Omitted(n, _)) = self.tokens.get(end - 1) else {
+                break;
+            };
+            let Some(next) = omitted.checked_add(*n) else {
+                break;
+            };
+            omitted = next;
+            end -= 1;
+        }
+        let mut has_image = false;
+        let parts = self.tokens[start..end]
+            .iter()
+            .map(|token| match *token {
+                MediaToken::Image(fp) => {
+                    has_image = true;
+                    MediaPart::Image(fp)
+                }
+                MediaToken::OmittedAll(fp) | MediaToken::Omitted(_, fp) | MediaToken::Other(fp) => {
+                    MediaPart::Other(fp)
+                }
+            })
+            .collect();
+        if !has_image && omitted == 0 {
+            return None;
+        }
+        Some(MediaShape {
+            parts,
+            omitted,
+            omitted_all: false,
+        })
+    }
+}
+
+pub fn media_shape_from_parts(parts: &[Value]) -> Result<Option<MediaShape>> {
+    let interesting = parts.iter().any(|part| {
+        part.get("inlineData").is_some()
+            || part.get("fileData").is_some()
+            || part["text"].as_str().is_some_and(is_image_omission)
+    });
+    if !interesting {
+        return Ok(None);
+    }
+    let mut builder = MediaShapeBuilder::default();
+    for part in parts {
+        if part.get("inlineData").is_some() || part.get("fileData").is_some() {
+            builder.push_image(part)?;
+        } else if let Some(text) = part["text"].as_str() {
+            builder.push_text(text)?;
+        } else {
+            builder.push_other(part)?;
+        }
+    }
+    Ok(builder.finish())
+}
+
+impl MediaShape {
+    pub fn matches_image_omission(&self, current: &Self) -> bool {
+        if !self.parts.iter().any(|p| matches!(p, MediaPart::Image(_))) {
+            return false;
+        }
+        let mut cursor = 0;
+        let mut dropped = 0;
+        for part in &self.parts {
+            match part {
+                MediaPart::Other(h) => {
+                    if current.parts.get(cursor) != Some(&MediaPart::Other(*h)) {
+                        return false;
+                    }
+                    cursor += 1;
+                }
+                MediaPart::Image(h) => {
+                    if current.parts.get(cursor) == Some(&MediaPart::Image(*h)) {
+                        cursor += 1;
+                    } else {
+                        dropped += 1;
+                    }
+                }
+            }
+        }
+        if cursor != current.parts.len() || dropped == 0 {
+            return false;
+        }
+        if current.omitted_all {
+            current.parts.is_empty()
+        } else {
+            !self.omitted_all && self.omitted.checked_add(dropped) == Some(current.omitted)
+        }
+    }
+}
+
 // Check call identity even when omp rewrites tool arguments. Result payloads
 // have a separate ledger so marked elisions do not hide ordinary corrections.
 pub fn fingerprint(entry: &Value) -> Result<Fingerprint> {
@@ -429,4 +606,106 @@ pub fn prompts(entries: &[Value], hint: &str) -> Result<Vec<Vec<Value>>> {
         }
     }
     Ok(b.chunks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn img(data: &str) -> Value {
+        json!({"inlineData": {"mimeType": "image/png", "data": data}})
+    }
+
+    fn txt(text: &str) -> Value {
+        json!({"text": text})
+    }
+
+    #[test]
+    fn parses_strict_provider_image_omissions() {
+        assert_eq!(
+            parse_image_omission("[1 image omitted: provider image limit]"),
+            Some(1)
+        );
+        assert_eq!(
+            parse_image_omission("[2 images omitted: provider image limit]"),
+            Some(2)
+        );
+        assert_eq!(
+            parse_image_omission("[12 images omitted: provider image limit]"),
+            Some(12)
+        );
+        for bad in [
+            PROVIDER_IMAGE_OMISSION,
+            "[0 images omitted: provider image limit]",
+            "[1 images omitted: provider image limit]",
+            "[2 image omitted: provider image limit]",
+            "[02 images omitted: provider image limit]",
+            "[+2 images omitted: provider image limit]",
+            "[-1 images omitted: provider image limit]",
+            "[ images omitted: provider image limit]",
+        ] {
+            assert_eq!(
+                parse_image_omission(bad),
+                None,
+                "unexpected match for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn matches_partial_and_full_image_omissions_without_false_positives() -> Result<()> {
+        assert_eq!(media_shape_from_parts(&[txt("plain text")])?, None);
+
+        let orig = media_shape_from_parts(&[txt("look"), img("aaa"), img("bbb")])?.unwrap();
+        let drop_one = media_shape_from_parts(&[
+            txt("look"),
+            img("bbb"),
+            txt("[1 image omitted: provider image limit]"),
+        ])?
+        .unwrap();
+        let drop_one_prepended = media_shape_from_parts(&[
+            txt("[1 image omitted: provider image limit]"),
+            txt("look"),
+            img("bbb"),
+        ])?
+        .unwrap();
+        let drop_two = media_shape_from_parts(&[
+            txt("look"),
+            txt("[2 images omitted: provider image limit]"),
+        ])?
+        .unwrap();
+        let wrong_count =
+            media_shape_from_parts(&[txt("look"), txt("[1 image omitted: provider image limit]")])?
+                .unwrap();
+        let edited_text = media_shape_from_parts(&[
+            txt("edited"),
+            txt("[2 images omitted: provider image limit]"),
+        ])?
+        .unwrap();
+        let swapped_img = media_shape_from_parts(&[
+            txt("look"),
+            img("ccc"),
+            txt("[1 image omitted: provider image limit]"),
+        ])?
+        .unwrap();
+        let omitted_all = media_shape_from_parts(&[txt(PROVIDER_IMAGE_OMISSION)])?.unwrap();
+
+        assert!(orig.matches_image_omission(&drop_one));
+        assert!(orig.matches_image_omission(&drop_one_prepended));
+        assert!(orig.matches_image_omission(&drop_two));
+        assert!(drop_one.matches_image_omission(&drop_two));
+        assert!(!orig.matches_image_omission(&orig));
+        assert!(!orig.matches_image_omission(&wrong_count));
+        assert!(!orig.matches_image_omission(&edited_text));
+        assert!(!orig.matches_image_omission(&swapped_img));
+        // Non-image-only message must never match the image-only placeholder.
+        assert!(!orig.matches_image_omission(&omitted_all));
+        // Message with no images left cannot match further omissions.
+        assert!(!drop_two.matches_image_omission(&drop_two));
+
+        let img_only = media_shape_from_parts(&[img("aaa"), img("bbb")])?.unwrap();
+        assert!(img_only.matches_image_omission(&omitted_all));
+        assert!(!omitted_all.matches_image_omission(&omitted_all));
+        Ok(())
+    }
 }

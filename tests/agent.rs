@@ -1080,21 +1080,30 @@ async fn mcp_marked_elision_preserves_history_but_a_corrected_result_replays() -
     let mut answer = g.turn(&context, "stop").await?;
     let original = context["messages"][2].clone();
     let edits = [
-        (Some("prunedAt"), "[output pruned]", "After pruning?"),
+        (
+            Some(("prunedAt", json!(1_780_000_000_000_u64))),
+            "[output pruned]",
+            "After pruning?",
+        ),
         (None, DRAFT, "After restoring the original?"),
         (
-            Some("compactedAt"),
+            Some(("compactedAt", json!(1_780_000_000_000_u64))),
             "record: [… omitted …]",
             "After compaction?",
         ),
+        (
+            Some(("collapsedStub", json!(true))),
+            "lookup: collapsed",
+            "After collapse?",
+        ),
         (None, SETTLED, "After correcting the record?"),
     ];
-    for (marker, text, question) in edits {
+    for (marker, text, question) in &edits {
         // Replace only the result body and optional marker, retaining the same call ID.
         let mut result = original.clone();
         result["content"][0]["text"] = json!(text);
-        if let Some(key) = marker {
-            result[key] = json!(1_780_000_000_000_u64);
+        if let Some((key, value)) = marker {
+            result[key] = value.clone();
         }
         let messages = context["messages"].as_array_mut().unwrap();
         messages[2] = result;
@@ -1106,19 +1115,184 @@ async fn mcp_marked_elision_preserves_history_but_a_corrected_result_replays() -
     let cascade = requests[0]["labels"]["cascade_id"].as_str().unwrap();
     assert_eq!(requests[1]["labels"]["cascade_id"], cascade);
     check_lookup_response(&requests[1], DRAFT);
-    for (request, (_, text, question)) in requests[2..].iter().zip(edits) {
+    for (request, (_, text, question)) in requests[2..].iter().zip(&edits) {
         let id = request["labels"]["cascade_id"].as_str().unwrap();
-        if text == SETTLED {
+        if *text == SETTLED {
             assert_ne!(id, cascade, "kept stale tool output after correction");
             let replay = request["contents"].to_string();
             assert!(replay.contains(SETTLED) && replay.contains(question));
             assert!(!replay.contains(DRAFT), "stale result in corrected history");
         } else {
             assert_eq!(id, cascade, "{question}");
-            assert_eq!(prompt(request), Some(question));
+            assert_eq!(prompt(request), Some(*question));
             check_lookup_response(request, DRAFT);
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_image_budget_omission_preserves_cascade_but_edits_replay() -> Result<()> {
+    // Valid 1x1 PNGs with distinct payloads.
+    const PNG_USER: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+    const PNG_A: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC";
+    const PNG_B: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC";
+    let img = |data: &str| json!({"type":"image","mimeType":"image/png","data":data});
+
+    let g = Fixture::start(|n| match n {
+        1 => lookup("call-a", "STOP"),
+        _ => text_response("Noted."),
+    })
+    .await?;
+    let mut context = lookup_context();
+    context["messages"] = json!([{
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "Look up xyz."},
+            img(PNG_USER)
+        ]
+    }]);
+    let tool_msg = g.turn(&context, "toolUse").await?;
+    let id = tool_msg["content"][0]["id"]
+        .as_str()
+        .context("missing lookup id")?
+        .to_owned();
+    let result = json!({
+        "role": "toolResult",
+        "toolCallId": id,
+        "toolName": "lookup",
+        "isError": false,
+        "content": [
+            {"type": "text", "text": "screenshot record"},
+            img(PNG_A),
+            img(PNG_B)
+        ]
+    });
+    context["messages"]
+        .as_array_mut()
+        .unwrap()
+        .extend([tool_msg, result]);
+    let answer1 = g.turn(&context, "stop").await?;
+
+    // Turn 2: omit 1 of the 2 toolResult images.
+    context["messages"][2]["content"] = json!([
+        {"type": "text", "text": "screenshot record"},
+        img(PNG_B),
+        {"type": "text", "text": "[1 image omitted: provider image limit]"}
+    ]);
+    context["messages"].as_array_mut().unwrap().extend([
+        answer1,
+        json!({"role":"user","content":"After omitting one?"}),
+    ]);
+    let answer2 = g.turn(&context, "stop").await?;
+
+    // Turn 3: omit both toolResult images AND the user message's image.
+    context["messages"][0]["content"] = json!([
+        {"type": "text", "text": "Look up xyz."},
+        {"type": "text", "text": "[1 image omitted: provider image limit]"}
+    ]);
+    context["messages"][2]["content"] = json!([
+        {"type": "text", "text": "screenshot record"},
+        {"type": "text", "text": "[2 images omitted: provider image limit]"}
+    ]);
+    context["messages"].as_array_mut().unwrap().extend([
+        answer2,
+        json!({"role":"user","content":"After omitting all?"}),
+    ]);
+    let answer3 = g.turn(&context, "stop").await?;
+
+    // Turn 4: alter the tool result's text while keeping the omission marker -> must cold replay.
+    context["messages"][2]["content"] = json!([
+        {"type": "text", "text": "edited record"},
+        {"type": "text", "text": "[2 images omitted: provider image limit]"}
+    ]);
+    context["messages"].as_array_mut().unwrap().extend([
+        answer3,
+        json!({"role":"user","content":"After editing text?"}),
+    ]);
+    g.turn(&context, "stop").await?;
+
+    let requests = g.finish();
+    assert_eq!(requests.len(), 5);
+    let cascade = requests[0]["labels"]["cascade_id"].as_str().unwrap();
+    assert_eq!(requests[1]["labels"]["cascade_id"], cascade);
+    assert_eq!(
+        requests[2]["labels"]["cascade_id"], cascade,
+        "cold replayed after 1-image omission"
+    );
+    assert_eq!(prompt(&requests[2]), Some("After omitting one?"));
+    assert_eq!(
+        requests[3]["labels"]["cascade_id"], cascade,
+        "cold replayed after omitting all images"
+    );
+    assert_eq!(prompt(&requests[3]), Some("After omitting all?"));
+    assert_ne!(
+        requests[4]["labels"]["cascade_id"], cascade,
+        "kept stale cascade after editing tool result text"
+    );
+    let replay = requests[4]["contents"].to_string();
+    assert!(replay.contains("edited record") && replay.contains("After editing text?"));
+    assert!(
+        !replay.contains("screenshot record"),
+        "stale result in replayed history"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn ephemeral_side_turns_do_not_evict_scoped_sessions() -> Result<()> {
+    let g = Fixture::start(|_| text_response("Counted.")).await?;
+    let mut context = json!({"messages":[{"role":"user","content":"Count the files."}]});
+    let main_opts = json!({"sessionId":"main-parent"});
+    let first = g
+        .turn_with_options(&context, "stop", main_opts.clone())
+        .await?;
+
+    // Run 25 one-shot :side: turns (> IDLE_LIMIT = 24) in concurrent batches of 5.
+    for batch in 0..5 {
+        let base = batch * 5 + 1;
+        let (r0, r1, r2, r3, r4) = tokio::join!(
+            g.turn_with_options(
+                &context,
+                "stop",
+                json!({"sessionId":format!("main-parent:side:{}", base)})
+            ),
+            g.turn_with_options(
+                &context,
+                "stop",
+                json!({"sessionId":format!("main-parent:side:{}", base + 1)})
+            ),
+            g.turn_with_options(
+                &context,
+                "stop",
+                json!({"sessionId":format!("main-parent:side:{}", base + 2)})
+            ),
+            g.turn_with_options(
+                &context,
+                "stop",
+                json!({"sessionId":format!("main-parent:side:{}", base + 3)})
+            ),
+            g.turn_with_options(
+                &context,
+                "stop",
+                json!({"sessionId":format!("main-parent:side:{}", base + 4)})
+            ),
+        );
+        for res in [r0, r1, r2, r3, r4] {
+            assert_eq!(res?["content"][0]["text"], "Counted.");
+        }
+    }
+
+    context["messages"]
+        .as_array_mut()
+        .unwrap()
+        .extend([first, json!({"role":"user","content":"Which were empty?"})]);
+    g.turn_with_options(&context, "stop", main_opts).await?;
+    let requests = g.finish();
+    assert_eq!(
+        prompt(resumed_after_wave(&requests)),
+        Some("Which were empty?")
+    );
     Ok(())
 }
 
