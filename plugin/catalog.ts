@@ -4,10 +4,23 @@ export const provider = "antigravity-cli";
 export const api = "pi-native-agy";
 
 export const sessionPolicy = {
+  sideTurnCache: "never",
+  handoffSession: "live",
+  // The pre-19.8.11 omp fork consumed these two booleans.
   sharesPromptCacheAcrossForks: false,
   supportsLiveHandoff: true,
   omitMaxOutputTokens: true,
 } as const;
+
+export const providerPolicy = {
+  sharesPromptCacheAcrossForks: sessionPolicy.sharesPromptCacheAcrossForks,
+  rules: { "omit-max-output-tokens": sessionPolicy.omitMaxOutputTokens },
+  // Older releases reject unknown directives in `rules` but ignore this field.
+  optionalRules: {
+    "side-turn-cache": sessionPolicy.sideTurnCache,
+    "handoff-session": sessionPolicy.handoffSession,
+  },
+};
 
 function validLimit(value: number | null) {
   return value !== null && Number.isSafeInteger(value) && value > 0;

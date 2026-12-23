@@ -2,7 +2,7 @@ import type { Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { streamPiNative } from "@oh-my-pi/pi-ai/providers/pi-native-client";
 import { normalizeSchemaForGoogle, toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
-import { api, provider, sessionPolicy } from "./catalog";
+import { api, provider, providerPolicy, sessionPolicy } from "./catalog";
 import { roster, stream } from "./client";
 
 type Schema = Record<string, unknown>;
@@ -71,9 +71,12 @@ export default function piNativeAgy(pi: ExtensionAPI) {
         };
       }),
     };
-    if (!url) return stream(model, wire, options);
+    // Older pi-native clients forward omp's generated handoff cap even for
+    // models that explicitly opt out. Keep the cap local on every host.
+    const uncapped = { ...options, maxTokens: undefined };
+    if (!url) return stream(model, wire, uncapped);
     return streamPiNative({ ...model, baseUrl, headers: undefined }, wire, {
-      ...options,
+      ...uncapped,
       apiKey: token,
       fetch: (input, init) => fetch(input, { ...init, redirect: "error" }),
     });
@@ -82,8 +85,8 @@ export default function piNativeAgy(pi: ExtensionAPI) {
   pi.registerProvider(provider, {
     api,
     baseUrl,
-    ...sessionPolicy,
-    // The private Unix socket uses file permissions, not an HTTP credential.
+    ...providerPolicy,
+    // Only the optional TCP transport uses a gateway credential.
     apiKey: url ? "PI_NATIVE_AGY_TOKEN" : api,
     // Register the custom API directly. A provider-wide `stream` override
     // invokes omp's built-in option mapper, which rejects plugin-defined APIs.

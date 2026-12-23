@@ -30,7 +30,9 @@
     "supportsTools": true,
     "sharesPromptCacheAcrossForks": false,
     "supportsLiveHandoff": true,
-    "omitMaxOutputTokens": true
+    "omitMaxOutputTokens": true,
+    "sideTurnCache": "never",
+    "handoffSession": "live"
   },
   {
     "id": "claude-sonnet-5-5",
@@ -63,7 +65,9 @@
     "supportsTools": true,
     "sharesPromptCacheAcrossForks": false,
     "supportsLiveHandoff": true,
-    "omitMaxOutputTokens": true
+    "omitMaxOutputTokens": true,
+    "sideTurnCache": "never",
+    "handoffSession": "live"
   },
   {
     "id": "gemini-3.8-flash",
@@ -96,7 +100,9 @@
     "supportsTools": true,
     "sharesPromptCacheAcrossForks": false,
     "supportsLiveHandoff": true,
-    "omitMaxOutputTokens": true
+    "omitMaxOutputTokens": true,
+    "sideTurnCache": "never",
+    "handoffSession": "live"
   },
   {
     "id": "gemini-4-argon",
@@ -129,7 +135,9 @@
     "supportsTools": true,
     "sharesPromptCacheAcrossForks": false,
     "supportsLiveHandoff": true,
-    "omitMaxOutputTokens": true
+    "omitMaxOutputTokens": true,
+    "sideTurnCache": "never",
+    "handoffSession": "live"
   },
   {
     "id": "gemini-4-carbon",
@@ -162,7 +170,9 @@
     "supportsTools": true,
     "sharesPromptCacheAcrossForks": false,
     "supportsLiveHandoff": true,
-    "omitMaxOutputTokens": true
+    "omitMaxOutputTokens": true,
+    "sideTurnCache": "never",
+    "handoffSession": "live"
   },
   {
     "id": "gemini-4-hydrogen",
@@ -196,7 +206,9 @@
     "supportsTools": true,
     "sharesPromptCacheAcrossForks": false,
     "supportsLiveHandoff": true,
-    "omitMaxOutputTokens": true
+    "omitMaxOutputTokens": true,
+    "sideTurnCache": "never",
+    "handoffSession": "live"
   },
   {
     "id": "gemini-4-neon",
@@ -230,7 +242,9 @@
     "supportsTools": true,
     "sharesPromptCacheAcrossForks": false,
     "supportsLiveHandoff": true,
-    "omitMaxOutputTokens": true
+    "omitMaxOutputTokens": true,
+    "sideTurnCache": "never",
+    "handoffSession": "live"
   },
   {
     "id": "gemini-helium",
@@ -265,7 +279,9 @@
     "supportsTools": true,
     "sharesPromptCacheAcrossForks": false,
     "supportsLiveHandoff": true,
-    "omitMaxOutputTokens": true
+    "omitMaxOutputTokens": true,
+    "sideTurnCache": "never",
+    "handoffSession": "live"
   },
   {
     "id": "gpt-oss-120b-medium",
@@ -287,6 +303,8 @@
     "supportsTools": true,
     "sharesPromptCacheAcrossForks": false,
     "supportsLiveHandoff": true,
-    "omitMaxOutputTokens": true
+    "omitMaxOutputTokens": true,
+    "sideTurnCache": "never",
+    "handoffSession": "live"
   }
 ]

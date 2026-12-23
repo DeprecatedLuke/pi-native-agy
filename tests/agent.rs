@@ -3,7 +3,7 @@
 use anyhow::{Context, Result};
 use axum::{
     Json, Router,
-    body::Bytes,
+    body::{Body, Bytes},
     extract::State,
     http::{HeaderMap, StatusCode, Uri, header::CONTENT_TYPE},
     response::{IntoResponse, Response},
@@ -23,6 +23,7 @@ use tokio::{
     io::{AsyncBufReadExt, BufReader},
     net::TcpListener,
     process::{Child, Command},
+    sync::{mpsc, oneshot},
     time::timeout,
 };
 use uuid::Uuid;
@@ -463,6 +464,10 @@ async fn discovered_models_opt_out_of_cross_fork_prompt_cache_sharing() -> Resul
     assert!(rows.iter().any(|row| row["id"] == "gemini-4-neon"));
     for row in rows {
         assert_eq!(row["sharesPromptCacheAcrossForks"], false, "{row}");
+        assert_eq!(row["supportsLiveHandoff"], true, "{row}");
+        assert_eq!(row["sideTurnCache"], "never", "{row}");
+        assert_eq!(row["handoffSession"], "live", "{row}");
+        assert_eq!(row["omitMaxOutputTokens"], true, "{row}");
     }
     Ok(())
 }
@@ -1015,6 +1020,151 @@ async fn mcp_tool_choice_none_keeps_a_live_handoff_but_rejects_new_calls() -> Re
         }
     }
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum Handoff {
+    Failed,
+    Cancelled,
+    Omitted,
+}
+
+async fn check_handoff_recovery(outcome: Handoff) -> Result<()> {
+    const RECORD: &str = "xyz: shipment 173";
+    const ANSWER: &str = "The first shipment is in transit.";
+    const HANDOFF: &str = "Draft a handoff for the dispatcher.";
+    const DRAFT: &str = "Dispatcher draft: reroute shipment 173";
+    const BLOCKED: &str = "dispatch-only-key";
+    const NEXT: &str = "Look up abc.";
+    const SECOND: &str = "abc: shipment 984";
+
+    let (continued, mut continuation) = mpsc::channel(1);
+    let recovery = match outcome {
+        Handoff::Cancelled => 5,
+        Handoff::Failed | Handoff::Omitted => 4,
+    };
+    let g = Gateway::start(move |n| match (n, outcome) {
+        (1, _) => lookup("call-a", "STOP"),
+        (2, _) => text_response(ANSWER),
+        (3, Handoff::Failed) => finished(
+            "STOP",
+            &[json!({"text":DRAFT}), keyed_lookup("denied", BLOCKED)],
+        ),
+        (3, Handoff::Omitted) => text_response(DRAFT),
+        (3, Handoff::Cancelled) => finished("CONTINUATION", &[json!({"text":DRAFT})]),
+        (4, Handoff::Cancelled) => {
+            let (hold, body) = oneshot::channel::<Bytes>();
+            continued.try_send(hold).unwrap();
+            (
+                [(CONTENT_TYPE, "text/event-stream")],
+                Body::from_stream(futures_util::stream::once(body)),
+            )
+                .into_response()
+        }
+        (i, _) if i == recovery => finished("STOP", &[keyed_lookup("call-b", "abc")]),
+        _ => text_response("Second lookup complete."),
+    })
+    .await?;
+
+    let mut original = lookup_context();
+    let first_id = answer_lookup(&g, &mut original, RECORD, 1).await?;
+    let answer = g.turn(&original, "stop").await?;
+    assert_eq!(answer["content"][0]["text"], ANSWER);
+    original["messages"].as_array_mut().unwrap().push(answer);
+    let mut draft = original.clone();
+    draft["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role":"user","content":HANDOFF}));
+    let none = json!({"toolChoice":"none"});
+    match outcome {
+        Handoff::Failed => {
+            let error = g.turn_with_options(&draft, "error", none).await?;
+            assert_eq!(error["content"], json!([]), "disabled tool reached omp");
+            let message = error["errorMessage"].as_str().context("missing error")?;
+            assert!(message.contains("toolChoice=none"), "{message}");
+        }
+        Handoff::Cancelled => {
+            // ACP buffers uncommitted text. A continuation proves agy consumed
+            // the partial draft; keep that generation open until HTTP disconnect.
+            let response = g.request(&draft, none).send().await?.error_for_status()?;
+            let mut hold = timeout(Duration::from_secs(20), continuation.recv())
+                .await
+                .context("agy never continued the partial draft")?
+                .context("missing continuation stream")?;
+            assert!(!hold.is_closed(), "continuation ended before client abort");
+            drop(response);
+            timeout(Duration::from_secs(10), hold.closed())
+                .await
+                .context("client abort did not close the upstream stream")?;
+        }
+        Handoff::Omitted => {
+            let done = g.turn_with_options(&draft, "stop", none).await?;
+            assert_eq!(done["content"], json!([{"type":"text","text":DRAFT}]));
+        }
+    }
+
+    // Same session and tool menu, but omp kept neither half of the handoff.
+    original["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role":"user","content":NEXT}));
+    let tool = g.turn(&original, "toolUse").await?;
+    answer_tool(&mut original, tool, "lookup", &json!({"key":"abc"}), SECOND)?;
+    let done = g.turn(&original, "stop").await?;
+    assert_eq!(done["content"][0]["text"], "Second lookup complete.");
+
+    let requests = g.finish().await?;
+    assert_eq!(requests.len(), recovery + 1);
+    let cascade = requests[0]["labels"]["cascade_id"].as_str().unwrap();
+    for request in &requests[1..recovery - 1] {
+        assert_eq!(request["labels"]["cascade_id"], cascade);
+    }
+    let warm = &requests[2];
+    check_lookup_response(warm, RECORD);
+    let input = prompt(warm).context("missing handoff prompt")?;
+    assert!(input.contains(HANDOFF));
+    assert!(!input.contains(ANSWER), "replayed history for live handoff");
+    if matches!(outcome, Handoff::Cancelled) {
+        assert_eq!(requests[3]["continuationToken"], "next");
+    }
+
+    let replay = &requests[recovery - 1];
+    let resumed = &requests[recovery];
+    check_cold(
+        warm,
+        replay,
+        &["Look up xyz.", &first_id, RECORD, ANSWER, NEXT],
+    );
+    assert!(client_declarations(replay).any(|d| d["name"] == "mcp_ide-tools_lookup"));
+    assert_eq!(
+        resumed["labels"]["cascade_id"],
+        replay["labels"]["cascade_id"]
+    );
+    for request in [replay, resumed] {
+        let contents = request["contents"].to_string();
+        for stale in [HANDOFF, DRAFT, BLOCKED, "Respond with text only."] {
+            assert!(!contents.contains(stale), "leaked handoff: {stale}");
+        }
+    }
+    let result = batch_response(resumed, "call-b", "mcp_ide-tools_lookup");
+    assert_eq!(result, &json!({"output":SECOND}));
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_failed_live_handoff_replays_original_context_with_tools() -> Result<()> {
+    check_handoff_recovery(Handoff::Failed).await
+}
+
+#[tokio::test]
+async fn mcp_cancelled_live_handoff_replays_original_context_with_tools() -> Result<()> {
+    check_handoff_recovery(Handoff::Cancelled).await
+}
+
+#[tokio::test]
+async fn mcp_omitted_live_handoff_replays_original_context_with_tools() -> Result<()> {
+    check_handoff_recovery(Handoff::Omitted).await
 }
 
 #[tokio::test]

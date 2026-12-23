@@ -16,6 +16,13 @@ type Provider = Parameters<ExtensionAPI["registerProvider"]>[1];
 type StartSession = (model: Model, registered?: Model) => Promise<Model>;
 
 const provider = "antigravity-cli";
+const agyPolicy = {
+  sideTurnCache: "never",
+  handoffSession: "live",
+  omitMaxOutputTokens: true,
+  sharesPromptCacheAcrossForks: false,
+  supportsLiveHandoff: true,
+} as const;
 const claude = getBundledModels(provider).find((m) => m.id.startsWith("claude-"))!;
 const offered = {
   ...claude,
@@ -124,7 +131,11 @@ test("discovery accepts gateway chat models and prices but not gateway routing",
     id: "claude-fixture-next",
     name: "Claude Fixture Next",
     kind: "chat",
-    sharesPromptCacheAcrossForks: false,
+    sideTurnCache: "always",
+    handoffSession: "fork",
+    omitMaxOutputTokens: false,
+    sharesPromptCacheAcrossForks: true,
+    supportsLiveHandoff: false,
     contextWindow: 262144,
     maxTokens: 16384,
     cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 0 },
@@ -152,20 +163,30 @@ test("discovery accepts gateway chat models and prices but not gateway routing",
       expect(model.contextWindow).toBe(row.contextWindow);
       expect(model.maxTokens).toBe(row.maxTokens);
       expect(model.baseUrl).toBe(baseUrl);
-      expect(model).toMatchObject({ sharesPromptCacheAcrossForks: false });
+      expect(model).toMatchObject(agyPolicy);
       expect(model.headers ?? {}).toEqual({});
     }
   });
 });
 
-test("explicit model rebind disables cold forks with or without a cached native row", async () => {
+test("registration requires cap omission but leaves newer session rules optional", async () => {
+  await withGateway([], async (registered) => {
+    expect(Reflect.get(registered, "rules")).toEqual({ "omit-max-output-tokens": true });
+    expect(Reflect.get(registered, "optionalRules")).toEqual({
+      "side-turn-cache": "never",
+      "handoff-session": "live",
+    });
+  });
+});
+
+test("session start upgrades bundled selections and stale native session policy", async () => {
   await withGateway([offered], async (registered, _requests, baseUrl, startSession) => {
     const selected = { ...claude, sharesPromptCacheAcrossForks: true };
     const native = {
       id: claude.id,
       api: "pi-native-agy",
       baseUrl,
-      sharesPromptCacheAcrossForks: false,
+      ...agyPolicy,
     };
     expect(await startSession(selected)).toMatchObject({
       ...native,
@@ -173,12 +194,36 @@ test("explicit model rebind disables cold forks with or without a cached native 
     });
 
     const [discovered] = await registered.fetchDynamicModels!(undefined);
-    // A previously cached native model may predate the fork capability.
-    const cached = { ...(discovered as Model), sharesPromptCacheAcrossForks: undefined };
-    expect(await startSession(selected, cached)).toMatchObject({
-      ...native,
-      contextWindow: offered.contextWindow,
-    });
+    // A native row with all three legacy flags must still acquire the new policy.
+    const cached = {
+      ...(discovered as Model),
+      sideTurnCache: undefined,
+      handoffSession: undefined,
+    };
+    for (const selection of [selected, cached]) {
+      expect(await startSession(selection, cached)).toMatchObject({
+        ...native,
+        contextWindow: offered.contextWindow,
+      });
+    }
+  });
+});
+
+test("streamSimple strips helper output caps without mutating caller options", async () => {
+  await withGateway([offered], async (registered, requests) => {
+    const [model] = await registered.fetchDynamicModels!(undefined);
+    const context = { messages: [{ role: "user" as const, content: "Summarize", timestamp: 0 }] };
+    // Older hosts can dispatch a cached model without the cap directive.
+    for (const row of [model, { ...model, omitMaxOutputTokens: undefined }]) {
+      const options = { sessionId: "summary:side:1", maxTokens: 256 };
+      const original = { ...options };
+      await registered.streamSimple!(row as Model, context, options).result();
+      expect(options).toEqual(original);
+    }
+    expect(requests.map((body) => JSON.parse(body).options)).toEqual([
+      { sessionId: "summary:side:1" },
+      { sessionId: "summary:side:1" },
+    ]);
   });
 });
 
