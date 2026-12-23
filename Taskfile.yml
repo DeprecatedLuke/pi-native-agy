@@ -96,11 +96,10 @@ tasks:
   test:
     desc: Run the Rust integration suites and the omp plugin tests.
     deps: [build]
-    env:
-      PI_NATIVE_AGY_ADDON: '{{.TASKFILE_DIR}}/target/debug/pi-native-agy.node'
     cmds:
       - cargo test --locked --features fixtures {{.CLI_ARGS}}
-      - cd plugin && bun --no-env-file test
+      # Task's env block lets an inherited release path override the build under test.
+      - PI_NATIVE_AGY_ADDON="$PWD/target/debug/pi-native-agy.node" bun --no-env-file test --cwd plugin
   test:sandbox:
     desc: Run the real CLI suite and filesystem isolation checks in bubblewrap.
     cmds:
