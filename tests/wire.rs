@@ -29,6 +29,9 @@ struct Cloud {
 }
 
 async fn cloud_code(State(cloud): State<Arc<Mutex<Cloud>>>, uri: Uri, body: Bytes) -> Response {
+    if uri.authority().is_some() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     match uri.path() {
         "/v1internal:loadCodeAssist" => Json(json!({
             "cloudaicompanionProject":"local-fixture", "currentTier":{"id":"standard-tier"}

@@ -157,11 +157,12 @@ impl Worker {
                     .env("HOME", dir.path())
                     .env("PATH", pool.env.get("PATH").context("agy requires PATH")?);
             }
+            let endpoint = format!("http://127.0.0.1:{port}");
             cmd.arg("--cloud_code_endpoint")
-                .arg(format!("http://127.0.0.1:{port}"))
+                .arg(&endpoint)
                 .arg("--disable-telemetry")
-                .env("HTTPS_PROXY", "http://127.0.0.1:1")
-                .env("HTTP_PROXY", "http://127.0.0.1:1")
+                .env("HTTPS_PROXY", &endpoint)
+                .env("HTTP_PROXY", &endpoint)
                 .env("NO_PROXY", "127.0.0.1,localhost")
                 .env("SSH_TTY", "pi-native-agy");
         }
