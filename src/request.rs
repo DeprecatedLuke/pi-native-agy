@@ -1,4 +1,6 @@
-use crate::prompt::{Fingerprint, digest};
+use crate::prompt::{
+    self, Fingerprint, MediaShape, MediaShapeBuilder, digest, media_shape_from_parts,
+};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -8,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 pub struct ResultStamp {
     pub digest: Fingerprint,
     pub elided: bool,
+    pub media: Option<MediaShape>,
 }
 
 pub struct Input {
@@ -17,6 +20,7 @@ pub struct Input {
     pub accept_empty: bool,
     pub markup_defused: bool,
     pub results: Vec<ResultStamp>,
+    pub turn_media: HashMap<usize, MediaShape>,
 }
 
 pub fn signature(value: &Value) -> Option<&str> {
@@ -82,25 +86,36 @@ fn input_parts(content: &Value, parts: &mut Vec<Value>, vision: bool) -> Result<
     Ok(())
 }
 
-fn response(result: &Value, call: &Value, vision: bool) -> Result<Value> {
+fn response(result: &Value, call: &Value, vision: bool) -> Result<(Value, Option<MediaShape>)> {
+    let blocks = result["content"]
+        .as_array()
+        .context("Invalid tool result")?;
+    let mut shape = blocks
+        .iter()
+        .any(|part| {
+            part["type"] != "text" || part["text"].as_str().is_some_and(prompt::is_image_omission)
+        })
+        .then(MediaShapeBuilder::default);
     let mut texts = Vec::new();
     let mut images = Vec::new();
-    for part in result["content"]
-        .as_array()
-        .context("Invalid tool result")?
-    {
+    for part in blocks {
         if part["type"] == "text" {
-            texts.push(
-                part["text"]
-                    .as_str()
-                    .context("Invalid tool result text")?
-                    .to_owned(),
-            );
+            let text = part["text"].as_str().context("Invalid tool result text")?;
+            if let Some(builder) = &mut shape {
+                builder.push_text(text)?;
+            }
+            texts.push(text.to_owned());
         } else {
             let item = media(part, vision)?;
             if let Some(note) = item["text"].as_str() {
+                if let Some(builder) = &mut shape {
+                    builder.push_text(note)?;
+                }
                 texts.push(note.to_owned())
             } else {
+                if let Some(builder) = &mut shape {
+                    builder.push_image(&item)?;
+                }
                 images.push(item);
             }
         }
@@ -121,7 +136,7 @@ fn response(result: &Value, call: &Value, vision: bool) -> Result<Value> {
     if !images.is_empty() {
         value["functionResponse"]["parts"] = Value::Array(images);
     }
-    Ok(value)
+    Ok((value, shape.and_then(MediaShapeBuilder::finish)))
 }
 
 fn content_entry(role: &str, parts: Vec<Value>) -> Value {
@@ -182,6 +197,7 @@ fn contents(
     messages: &[Value],
     model: &Value,
     stamps: &mut Vec<ResultStamp>,
+    turn_media: &mut HashMap<usize, MediaShape>,
 ) -> Result<Vec<Value>> {
     let mut turns = Vec::new();
     let results = results_for(messages)?;
@@ -249,23 +265,27 @@ fn contents(
                             // A single response turn must follow the entire parallel batch in
                             // call order, even if tools completed in the opposite order.
                             let result = results.paired.get(&(index, id));
-                            let reply = match result {
+                            let (reply, media) = match result {
                                 Some(result) => response(result, block, vision)?,
-                                None => {
+                                None => (
                                     json!({"functionResponse": {
                                         "id": id,
                                         "name": block["name"],
                                         "response": {"error": "Tool execution interrupted"}
-                                    }})
-                                }
+                                    }}),
+                                    None,
+                                ),
                             };
                             // Keep this ledger in call order too. IDs can be reused
                             // across turns, so a global set of pruned IDs is unsafe.
                             stamps.push(ResultStamp {
                                 digest: digest(&reply)?,
                                 elided: result.is_some_and(|m| {
-                                    m["prunedAt"].is_number() || m["compactedAt"].is_number()
+                                    m["prunedAt"].is_number()
+                                        || m["compactedAt"].is_number()
+                                        || m["collapsedStub"] == true
                                 }),
+                                media,
                             });
                             replies.push(reply);
                             (
@@ -300,6 +320,11 @@ fn contents(
             _ => bail!("Unknown message role"),
         };
         if !parts.is_empty() {
+            if matches!(message["role"].as_str(), Some("user" | "developer"))
+                && let Some(shape) = media_shape_from_parts(&parts)?
+            {
+                turn_media.insert(turns.len(), shape);
+            }
             turns.push(content_entry(role, parts));
         }
         if !replies.is_empty() {
@@ -390,7 +415,8 @@ pub fn build(context: &Value, opts: &Value, model: &Value, wire_fixture: bool) -
         .context("Expected context.messages array")?;
     let mut body = json!({"generationConfig": generation_config(opts, wire_fixture)?});
     let mut results = Vec::new();
-    body["contents"] = Value::Array(contents(messages, model, &mut results)?);
+    let mut turn_media = HashMap::new();
+    body["contents"] = Value::Array(contents(messages, model, &mut results, &mut turn_media)?);
     if let Some(key) = opts["promptCacheKey"]
         .as_str()
         .filter(|x| !x.is_empty())
@@ -418,6 +444,7 @@ pub fn build(context: &Value, opts: &Value, model: &Value, wire_fixture: bool) -
     Ok(Input {
         body,
         results,
+        turn_media,
         effort: effort(opts),
         hide_thinking: opts["hideThinkingSummary"] == true,
         accept_empty: opts["acceptEmptyResponse"] == true,
