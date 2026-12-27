@@ -35,6 +35,7 @@ async function load(): Promise<Engine> {
     BIN: "agy",
     SANDBOX: "sandbox",
     DIAG_DIR: "diag-dir",
+    IDLE_TTL_SECS: "idle-ttl-secs",
     STATE_DIR: "state-dir",
     STATE_TTL_SECS: "state-ttl-secs",
     STATE_MAX_BYTES: "state-max-bytes",

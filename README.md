@@ -49,7 +49,7 @@ agy can emit text and thoughts from an attempt it later discards. The engine buf
 
 The parent and each subagent have separate conversations. Bun threads in one process share an engine when the MCP helper path, arguments and environment match. A subagent can resume on another thread without replaying its history. The engine looks up omp's `sessionId` (or `promptCacheKey` if absent), then checks the model, effort, instructions, effective tools and history. Set `PI_NATIVE_AGY_STATE_DIR` to resume completed conversations after idle eviction or restart.
 
-Each engine keeps up to **24 idle workers**. Completed main and subagent conversations expire after 10 minutes. They can wait up to 30 minutes for a tool result when the engine holds the ACP permission request, before agy's three-minute MCP timeout starts. Waiting and completed conversations can borrow unused slots from each other's 12-slot share. Active parents take priority over children parked on terminal `yield` calls.
+Each engine keeps up to **24 idle workers**. Completed main and subagent conversations stay available for an hour by default. They can wait up to 30 minutes for a tool result when the engine holds the ACP permission request, before agy's three-minute MCP timeout starts. Waiting and completed conversations can borrow unused slots from each other's 12-slot share. Active parents take priority over children parked on terminal `yield` calls.
 
 Completed one-shot side requests release their workers immediately. Interactive side conversations and anonymous waits are evicted before main and subagent sessions. They expire after 155 seconds, as do calls already authorized by agy.
 
@@ -74,6 +74,7 @@ The live handoff keeps the tool inventory but enforces `toolChoice: "none"` befo
 | `PI_NATIVE_AGY_BIN` | Path to the Antigravity CLI if `agy` is not on `PATH`. |
 | `PI_NATIVE_AGY_SANDBOX` | `1` or `true` to run agy in bubblewrap on Linux. Off by default. |
 | `PI_NATIVE_AGY_ADDON` | Path to `pi-native-agy.node` with `pi-native-agy-mcp` beside it. Defaults to `target/release/`, then `target/debug/`. |
+| `PI_NATIVE_AGY_IDLE_TTL_SECS` | Idle lifetime of completed main and subagent conversations, default `3600` (range `0` to `86400`). Does not extend MCP timeouts. |
 | `PI_NATIVE_AGY_STATE_DIR` | Absolute directory for completed conversation checkpoints. Off by default. |
 | `PI_NATIVE_AGY_STATE_TTL_SECS` | Checkpoint lifetime, default `86400` (24 hours). |
 | `PI_NATIVE_AGY_STATE_MAX_BYTES` | Checkpoint budget, default `536870912` (512 MiB). Oldest unlocked checkpoints are removed first. |

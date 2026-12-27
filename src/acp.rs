@@ -476,6 +476,7 @@ pub struct Pool {
     helper: PathBuf,
     launcher: sandbox::Launcher,
     diag_dir: Option<PathBuf>,
+    idle_ttl: Duration,
     pub store: Option<crate::checkpoint::Store>,
     pub slots: Semaphore,
     idle: Arc<Mutex<VecDeque<Idle>>>,
@@ -491,6 +492,7 @@ impl Pool {
             agy,
             sandbox: sandboxed,
             diag_dir,
+            idle_ttl_secs,
             state,
             #[cfg(all(debug_assertions, feature = "fixtures"))]
                 fixture_port: wire_port,
@@ -529,6 +531,7 @@ impl Pool {
             helper,
             launcher,
             diag_dir,
+            idle_ttl: Duration::from_secs(idle_ttl_secs),
             store,
             slots: Semaphore::new(CAPACITY),
             idle,
@@ -571,7 +574,7 @@ impl Pool {
         } else if parked {
             PARKED_TTL
         } else {
-            Duration::from_secs(600)
+            self.idle_ttl
         };
         let entry = Idle {
             key,
