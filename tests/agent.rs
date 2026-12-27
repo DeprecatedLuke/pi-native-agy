@@ -870,6 +870,271 @@ async fn mcp_lookup_waits_for_omp_and_resumes_the_same_generation_history() -> R
     Ok(())
 }
 
+fn check_fork_envelope(parent: &Value, fork: &Value) {
+    for label in ["cascade_id", "request_id"] {
+        let original = parent["labels"][label].as_str().unwrap();
+        let branched = fork["labels"][label].as_str().unwrap();
+        assert_ne!(original, branched, "reused parent {label}");
+    }
+    assert_eq!(fork["tools"], parent["tools"]);
+    assert_eq!(fork["systemInstruction"], parent["systemInstruction"]);
+}
+
+// Compare sibling generations at the wire, excluding the parent's new question.
+fn check_native_fork(parent: &Value, fork: &Value, answer: &str) {
+    check_fork_envelope(parent, fork);
+    let (question, prefix) = parent["contents"].as_array().unwrap().split_last().unwrap();
+    assert!(user_input(question).is_some());
+    assert!(
+        prefix
+            .iter()
+            .any(|entry| entry["role"] == "model" && entry["parts"][0]["text"] == answer),
+        "missing native answer: {answer}"
+    );
+    assert!(
+        fork["contents"].as_array().unwrap().starts_with(prefix),
+        "lost native history before the fork"
+    );
+}
+
+fn check_no_side_leak(request: &Value, forbidden: &[&str]) {
+    let contents = request["contents"].to_string();
+    for stale in forbidden {
+        assert!(!contents.contains(stale), "side leaked: {stale}");
+    }
+}
+
+async fn completed_lookup(g: &Fixture, record: &str) -> Result<Value> {
+    let mut context = with_lookup_result(g, record).await?;
+    let answer = g.turn(&context, "stop").await?;
+    context["messages"].as_array_mut().unwrap().push(answer);
+    Ok(context)
+}
+
+fn follow_up(context: &Value, question: &str) -> Value {
+    let mut next = context.clone();
+    next["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role":"user","content":question}));
+    next
+}
+
+#[tokio::test]
+async fn mcp_btw_forks_native_history_and_keeps_follow_ups_off_main() -> Result<()> {
+    const RECORD: &str = "xyz: shipment 173";
+    const QUESTION: &str = "Which depot?";
+    const SIDE: &str = "East depot.";
+    const MORE: &str = "Which gate?";
+    const NEXT: &str = "When does it arrive?";
+    let g = Fixture::start(|n| match n {
+        1 => lookup("call-a", "STOP"),
+        2 => text_response("Shipment in transit."),
+        3 => text_response(SIDE),
+        4 => text_response("Gate seven."),
+        _ => text_response("At noon."),
+    })
+    .await?;
+    let main = completed_lookup(&g, RECORD).await?;
+    let options = json!({"sessionId":"agent:side:conversation:btw:42"});
+    let mut side = follow_up(&main, QUESTION);
+    let answer = g.turn_with_options(&side, "stop", options.clone()).await?;
+    side["messages"].as_array_mut().unwrap().push(answer);
+    let more = g
+        .turn_with_options(&follow_up(&side, MORE), "stop", options)
+        .await?;
+    assert_eq!(more["content"][0]["text"], "Gate seven.");
+    let done = g.turn(&follow_up(&main, NEXT), "stop").await?;
+    assert_eq!(done["content"][0]["text"], "At noon.");
+
+    let requests = g.finish();
+    assert_eq!(requests.len(), 5);
+    let fork = &requests[2];
+    let follow = resumed_after_wave(&requests[2..]);
+    let resumed = resumed_after_wave(&requests[1..]);
+    check_lookup_response(resumed, RECORD);
+    check_native_fork(resumed, fork, "Shipment in transit.");
+    assert_eq!(user_inputs(fork), ["Look up xyz.", QUESTION]);
+    assert_eq!(user_inputs(follow), ["Look up xyz.", QUESTION, MORE]);
+    assert!(follow["contents"].to_string().contains(SIDE));
+    assert_eq!(user_inputs(resumed), ["Look up xyz.", NEXT]);
+    check_no_side_leak(resumed, &[QUESTION, SIDE, MORE, "Gate seven."]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_corrected_result_prevents_a_native_side_fork() -> Result<()> {
+    let g = Fixture::start(|n| match n {
+        1 => lookup("call-a", "STOP"),
+        _ => text_response("Noted."),
+    })
+    .await?;
+    let mut context = completed_lookup(&g, "Stale record").await?;
+    context["messages"][2]["content"][0]["text"] = json!("Revised record");
+    let options = json!({"sessionId":"agent:side:conversation:btw:42"});
+    g.turn_with_options(&follow_up(&context, "Which record?"), "stop", options)
+        .await?;
+    let requests = g.finish();
+    assert_eq!(requests.len(), 3);
+    check_cold(
+        &requests[1],
+        &requests[2],
+        &["Revised record", "Noted.", "Which record?"],
+    );
+    assert!(!requests[2]["contents"].to_string().contains("Stale record"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_side_handoff_leaves_the_parked_lookup_for_main() -> Result<()> {
+    const RECORD: &str = "xyz: shipment 173";
+    const ACTUAL: &str = "abc: shipment 984";
+    const TAIL: &str = "Draft a handoff for both shipments.";
+    let g = Fixture::start(|n| match n {
+        1 => lookup("call-a", "STOP"),
+        2 => text_response("First lookup complete."),
+        3 => finished("STOP", &[keyed_lookup("call-b", "abc")]),
+        4 => text_response("Handoff ready."),
+        5 => finished("STOP", &[keyed_lookup("denied", "side-only-key")]),
+        _ => text_response("Second lookup complete."),
+    })
+    .await?;
+    let mut main = follow_up(&completed_lookup(&g, RECORD).await?, "Look up abc.");
+    let tool = g.turn(&main, "toolUse").await?;
+    answer_tool(&mut main, tool, "lookup", &json!({"key":"abc"}), ACTUAL)?;
+    let side = follow_up(&main, TAIL);
+    let none = |id| json!({"sessionId":format!("agent:side:{id}"),"toolChoice":"none"});
+    let handoff = g.turn_with_options(&side, "stop", none(1)).await?;
+    assert_eq!(handoff["content"][0]["text"], "Handoff ready.");
+    let error = g.turn_with_options(&side, "error", none(2)).await?;
+    assert_eq!(error["content"], json!([]), "side dispatched a tool");
+    let message = error["errorMessage"].as_str().context("missing error")?;
+    assert!(message.contains("toolChoice=none"), "{message}");
+    let done = g.turn(&main, "stop").await?;
+    assert_eq!(done["content"][0]["text"], "Second lookup complete.");
+
+    let requests = g.finish();
+    assert_eq!(requests.len(), 6);
+    let parked = &requests[2];
+    check_lookup_response(parked, RECORD);
+    for branch in &requests[3..5] {
+        check_native_fork(parked, branch, "First lookup complete.");
+        let contents = branch["contents"].to_string();
+        for item in ["Look up xyz.", RECORD, "Look up abc.", ACTUAL, TAIL] {
+            assert_eq!(contents.matches(item).count(), 1, "lost or repeated {item}");
+        }
+    }
+    let resumed = resumed_after_wave(&requests[2..]);
+    assert_eq!(responses(resumed).count(), 2);
+    assert_eq!(
+        batch_response(resumed, "call-b", "mcp_ide-tools_lookup"),
+        &json!({"output":ACTUAL})
+    );
+    check_no_side_leak(resumed, &[TAIL, "Handoff ready.", "side-only-key"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_failed_warm_turn_retries_from_a_clean_native_fork() -> Result<()> {
+    const RECORD: &str = "xyz: shipment 173";
+    const NEXT: &str = "When does it arrive?";
+    const FAILED: &str = "Invalid delivery request.";
+    let g = Fixture::start(|n| match n {
+        1 => lookup("call-a", "STOP"),
+        2 => text_response("In transit."),
+        3 => failure(StatusCode::BAD_REQUEST, "INVALID_ARGUMENT", FAILED),
+        _ => text_response("At noon."),
+    })
+    .await?;
+    let retry = follow_up(&completed_lookup(&g, RECORD).await?, NEXT);
+    let error = g.turn(&retry, "error").await?;
+    assert!(error["errorMessage"].as_str().unwrap().contains(FAILED));
+    let done = g.turn(&retry, "stop").await?;
+    assert_eq!(done["content"], json!([{"type":"text","text":"At noon."}]));
+    let requests = g.finish();
+    assert_eq!(requests.len(), 4);
+    let (failed, recovered) = (&requests[2], &requests[3]);
+    assert_eq!(
+        failed["labels"]["cascade_id"],
+        requests[0]["labels"]["cascade_id"]
+    );
+    check_lookup_response(failed, RECORD);
+    check_native_fork(failed, recovered, "In transit.");
+    assert_eq!(user_inputs(recovered), ["Look up xyz.", NEXT]);
+    assert!(!recovered["contents"].to_string().contains(FAILED));
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn default_idle_ttl_keeps_a_ten_minute_pause_warm_but_expires_after_an_hour() -> Result<()> {
+    // Keep real time running while the CLI and loopback fixture exchange requests.
+    async fn idle(seconds: u64) {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(seconds)).await;
+        tokio::time::resume();
+    }
+
+    let g = Fixture::start(|n| text_response(format!("Reading {n}"))).await?;
+    let mut context = json!({"messages":[{"role":"user","content":"Check the gauge."}]});
+    let first = g.turn(&context, "stop").await?;
+    context["messages"].as_array_mut().unwrap().push(first);
+    idle(601).await;
+    let mut next = follow_up(&context, "Check again.");
+    let second = g.turn(&next, "stop").await?;
+    next["messages"].as_array_mut().unwrap().push(second);
+    idle(3601).await;
+    g.turn(&follow_up(&next, "Any change?"), "stop").await?;
+
+    let requests = g.finish();
+    assert_eq!(requests.len(), 3);
+    let warm = resumed_after_wave(&requests[..2]);
+    assert_eq!(user_inputs(warm), ["Check the gauge.", "Check again."]);
+    check_cold(
+        warm,
+        &requests[2],
+        &[
+            "Check the gauge.",
+            "Reading 1",
+            "Check again.",
+            "Reading 2",
+            "Any change?",
+        ],
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_zero_idle_ttl_keeps_parked_calls_but_not_completed_history() -> Result<()> {
+    let g = Fixture::start_configured(
+        |n| match n {
+            1 => lookup("call-a", "STOP"),
+            _ => text_response("Found the entry."),
+        },
+        vec!["--idle-ttl-secs=0".into()],
+    )
+    .await?;
+    let main = completed_lookup(&g, "Original record").await?;
+    let next = follow_up(&main, "Which record?");
+    g.turn_with_options(&next, "stop", json!({"sessionId":"agent:side:42"}))
+        .await?;
+    g.turn(&next, "stop").await?;
+    let requests = g.finish();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(
+        requests[1]["labels"]["cascade_id"],
+        requests[0]["labels"]["cascade_id"]
+    );
+    check_lookup_response(&requests[1], "Original record");
+    for request in &requests[2..] {
+        check_cold(
+            &requests[1],
+            request,
+            &["Original record", "Found the entry.", "Which record?"],
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn mcp_tool_choice_none_keeps_a_live_handoff_but_rejects_new_calls() -> Result<()> {
     const HANDOFF: &str = "Write a handoff using the completed lookup.";
@@ -931,6 +1196,86 @@ enum Handoff {
     Omitted,
 }
 
+fn hold_continuation(continued: &mpsc::Sender<oneshot::Sender<Bytes>>) -> Response {
+    let (hold, body) = oneshot::channel();
+    continued.try_send(hold).unwrap();
+    (
+        [(CONTENT_TYPE, "text/event-stream")],
+        Body::from_stream(futures_util::stream::once(body)),
+    )
+        .into_response()
+}
+
+async fn abort_continuation(
+    response: Response,
+    mut continuation: mpsc::Receiver<oneshot::Sender<Bytes>>,
+) -> Result<()> {
+    // A continuation proves agy consumed the partial draft before the client abort.
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut hold = timeout(Duration::from_secs(20), continuation.recv())
+        .await
+        .context("agy never continued the partial draft")?
+        .context("missing continuation stream")?;
+    assert!(!hold.is_closed(), "continuation ended before client abort");
+    drop(response.into_body());
+    timeout(Duration::from_secs(10), hold.closed())
+        .await
+        .context("client abort did not close the upstream stream")?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_cancelled_after_lookup_forks_with_the_retained_call_and_result() -> Result<()> {
+    const RECORD: &str = "xyz: shipment 173";
+    const DRAFT: &str = "Uncommitted dispatch instructions";
+    const NEXT: &str = "Which depot received it?";
+    let (continued, continuation) = mpsc::channel(1);
+    let g = Fixture::start(move |n| match n {
+        1 => lookup("call-a", "STOP"),
+        2 => finished("CONTINUATION", &[json!({"text":DRAFT})]),
+        3 => hold_continuation(&continued),
+        _ => text_response("East depot."),
+    })
+    .await?;
+    let retained = with_lookup_result(&g, RECORD).await?;
+    abort_continuation(g.request(&retained, json!({})).await?, continuation).await?;
+    let done = g.turn(&follow_up(&retained, NEXT), "stop").await?;
+    assert_eq!(
+        done["content"],
+        json!([{"type":"text","text":"East depot."}])
+    );
+
+    let requests = g.finish();
+    assert_eq!(requests.len(), 4);
+    let (aborted, recovered) = (&requests[1], &requests[3]);
+    check_lookup_response(aborted, RECORD);
+    assert_eq!(requests[2]["continuationToken"], "next");
+    check_fork_envelope(aborted, recovered);
+    let history = aborted["contents"].as_array().unwrap();
+    let call = history
+        .iter()
+        .position(|entry| {
+            entry["parts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["functionCall"]["id"] == "call-a")
+        })
+        .context("missing native lookup call")?;
+    assert!(
+        recovered["contents"]
+            .as_array()
+            .unwrap()
+            .starts_with(&history[..=call])
+    );
+    let contents = recovered["contents"].to_string();
+    assert!(!contents.contains(DRAFT), "leaked cancelled answer");
+    for item in ["Look up xyz.", RECORD, NEXT] {
+        assert_eq!(contents.matches(item).count(), 1, "lost or repeated {item}");
+    }
+    Ok(())
+}
+
 async fn check_handoff_recovery(outcome: Handoff) -> Result<()> {
     const RECORD: &str = "xyz: shipment 173";
     const ANSWER: &str = "The first shipment is in transit.";
@@ -940,7 +1285,7 @@ async fn check_handoff_recovery(outcome: Handoff) -> Result<()> {
     const NEXT: &str = "Look up abc.";
     const SECOND: &str = "abc: shipment 984";
 
-    let (continued, mut continuation) = mpsc::channel(1);
+    let (continued, continuation) = mpsc::channel(1);
     let recovery = match outcome {
         Handoff::Cancelled => 5,
         Handoff::Failed | Handoff::Omitted => 4,
@@ -954,15 +1299,7 @@ async fn check_handoff_recovery(outcome: Handoff) -> Result<()> {
         ),
         (3, Handoff::Omitted) => text_response(DRAFT),
         (3, Handoff::Cancelled) => finished("CONTINUATION", &[json!({"text":DRAFT})]),
-        (4, Handoff::Cancelled) => {
-            let (hold, body) = oneshot::channel::<Bytes>();
-            continued.try_send(hold).unwrap();
-            (
-                [(CONTENT_TYPE, "text/event-stream")],
-                Body::from_stream(futures_util::stream::once(body)),
-            )
-                .into_response()
-        }
+        (4, Handoff::Cancelled) => hold_continuation(&continued),
         (i, _) if i == recovery => finished("STOP", &[keyed_lookup("call-b", "abc")]),
         _ => text_response("Second lookup complete."),
     })
@@ -987,19 +1324,7 @@ async fn check_handoff_recovery(outcome: Handoff) -> Result<()> {
             assert!(message.contains("toolChoice=none"), "{message}");
         }
         Handoff::Cancelled => {
-            // ACP buffers uncommitted text. A continuation proves agy consumed
-            // the partial draft; keep that generation open until we drop the body.
-            let response = g.request(&draft, none).await?;
-            assert_eq!(response.status(), StatusCode::OK);
-            let mut hold = timeout(Duration::from_secs(20), continuation.recv())
-                .await
-                .context("agy never continued the partial draft")?
-                .context("missing continuation stream")?;
-            assert!(!hold.is_closed(), "continuation ended before client abort");
-            drop(response.into_body());
-            timeout(Duration::from_secs(10), hold.closed())
-                .await
-                .context("client abort did not close the upstream stream")?;
+            abort_continuation(g.request(&draft, none).await?, continuation).await?;
         }
         Handoff::Omitted => {
             let done = g.turn_with_options(&draft, "stop", none).await?;
@@ -1034,11 +1359,18 @@ async fn check_handoff_recovery(outcome: Handoff) -> Result<()> {
 
     let replay = &requests[recovery - 1];
     let resumed = &requests[recovery];
-    check_cold(
-        warm,
-        replay,
-        &["Look up xyz.", &first_id, RECORD, ANSWER, NEXT],
-    );
+    match outcome {
+        Handoff::Omitted => check_cold(
+            warm,
+            replay,
+            &["Look up xyz.", &first_id, RECORD, ANSWER, NEXT],
+        ),
+        Handoff::Failed | Handoff::Cancelled => {
+            check_native_fork(warm, replay, ANSWER);
+            check_lookup_response(replay, RECORD);
+            assert_eq!(user_inputs(replay), ["Look up xyz.", NEXT]);
+        }
+    }
     assert!(client_declarations(replay).any(|d| d["name"] == "mcp_ide-tools_lookup"));
     assert_eq!(
         resumed["labels"]["cascade_id"],

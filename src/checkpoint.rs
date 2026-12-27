@@ -45,7 +45,7 @@ pub struct Lease {
     _lock: File,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Tip {
     pub session: String,
     pub prefix: Vec<Fingerprint>,
@@ -292,6 +292,11 @@ impl Lease {
         let db_path = tmp.path().join("conversation.db");
         let log_path = tmp.path().join("transcript.jsonl");
         let private = self.store.sandboxed || self.store.fixture;
+        // A transient fork lives outside the direct profile. Never opt a
+        // metadata-only store into saving conversation contents implicitly.
+        if !private && self.store.profile.as_ref() != Some(&source.root) {
+            return Ok(());
+        }
         let native = source.read(|db| {
             let stamp = native_tip(db, tip.confirmed_step)?;
             if private {

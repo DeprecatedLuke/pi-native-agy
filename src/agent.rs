@@ -1,6 +1,8 @@
 use crate::{
     acp::{Pool, Worker},
     attempts,
+    checkpoint::Tip,
+    conversation::Source,
     mcp::{self, Call},
     prompt::{self, Fingerprint, MediaShape},
     request::{Input, ResultStamp},
@@ -64,6 +66,19 @@ pub struct State {
     confirmed_step: Option<u64>,
 }
 
+impl From<Tip> for State {
+    fn from(tip: Tip) -> Self {
+        Self {
+            prefix: tip.prefix,
+            results: tip.results,
+            turn_media: tip.turn_media,
+            result_media: tip.result_media,
+            confirmed_step: Some(tip.confirmed_step),
+            ..Self::default()
+        }
+    }
+}
+
 impl State {
     pub fn parked(&self) -> bool {
         self.pending.is_some()
@@ -106,7 +121,7 @@ impl State {
             .map_err(|_| anyhow::anyhow!("agy abandoned the MCP request"))
     }
 
-    fn accepts(
+    fn matches_prefix(
         &self,
         history: &[Fingerprint],
         entries: &[Value],
@@ -152,6 +167,20 @@ impl State {
         if history[prior.len()] != *answer
             && !(defused && prompt::matches_rewritten_answer(&entries[prior.len()], answer))
         {
+            return false;
+        }
+        true
+    }
+
+    fn accepts(
+        &self,
+        history: &[Fingerprint],
+        entries: &[Value],
+        defused: bool,
+        results: &[ResultStamp],
+        turn_media: &HashMap<usize, MediaShape>,
+    ) -> bool {
+        if !self.matches_prefix(history, entries, defused, results, turn_media) {
             return false;
         }
         let tail = &entries[self.prefix.len()..];
@@ -754,17 +783,17 @@ pub async fn run(
             hint.push(' ');
         }
     }
-    let identity = |menu: &[tools::Tool]| {
-        prompt::digest(&(session, model, &input.effort, &instructions, menu))
+    let identity = |owner: &str, menu: &[tools::Tool]| {
+        prompt::digest(&(owner, model, &input.effort, &instructions, menu))
     };
-    let mut key = identity(&tools)?;
+    let mut key = identity(session, &tools)?;
     // A named choice temporarily hides the other tools. Permit only the
     // original full inventory to resume it, never a remapped alias.
     let mut automatic = None;
     if allowed.is_some() {
         let full = tools::bridge(declarations.clone());
         if full.len() > tools.len() && tools.iter().all(|t| full.contains(t)) {
-            automatic = Some(identity(&full)?);
+            automatic = Some(identity(session, &full)?);
         }
     }
     let accepts = |state: &State| {
@@ -780,12 +809,14 @@ pub async fn run(
     // A handoff is a text-only turn over a completed conversation. Keeping
     // its existing MCP menu preserves the warm prefix. Enforce "none" at
     // park() before granting permission or publishing any tool to omp.
-    let handoff = if text_only && !session.is_empty() {
-        let full_key = identity(&tools::bridge(declarations))?;
+    let full = text_only.then(|| tools::bridge(declarations));
+    let handoff = if let Some(menu) = &full
+        && !session.is_empty()
+    {
+        let full_key = identity(session, menu)?;
         pool.take(full_key, |w| !w.state.parked() && accepts(&w.state))
             .inspect(|_| {
                 key = full_key;
-                hint.push_str("\nRespond with text only. Do not call any tools.");
             })
     } else {
         None
@@ -793,25 +824,49 @@ pub async fn run(
     let mut worker = if let Some(w) = handoff.or_else(|| pool.take(key, |w| accepts(&w.state))) {
         w
     } else {
+        let mut loaded = None;
+        // The owner is the host's main session, never a shared cache key.
+        // A fork gets a fresh ACP identity and bridge, not the parent's
+        // permission channel or its in-flight generation.
+        let parent = session.split_once(":side:").map_or(session, |(id, _)| id);
+        let menu = full.as_deref().unwrap_or(&tools);
+        if !parent.is_empty()
+            && let Some(point) = pool.branches.get(identity(parent, menu)?)
+        {
+            let state = State::from(point.tip.clone());
+            if state.matches_prefix(
+                &history,
+                entries,
+                input.markup_defused,
+                &input.results,
+                &input.turn_media,
+            ) && let Ok(mut w) = point
+                .fork(pool, menu, &instructions, model, &input.effort)
+                .await
+            {
+                if point.parked {
+                    hint.push_str("\nThe fork closed the pending tool locally. Use the client-supplied result above, not the fork's cancellation notice.");
+                }
+                key = identity(session, menu)?;
+                w.state = state;
+                loaded = Some(w);
+            }
+        }
+        // A text-only branch may have restored the full menu. Acquire the
+        // matching lease, not one for the empty cold-start inventory.
         let lease = match store {
             Some(store) => store.acquire(key).await,
             None => None,
         };
-        let mut loaded = None;
-        if let Some(lease) = &lease
+        if loaded.is_none()
+            && let Some(lease) = &lease
             && let Some((dir, tip)) = lease.load().await
         {
-            let state = State {
-                prefix: tip.prefix,
-                results: tip.results,
-                turn_media: tip.turn_media,
-                result_media: tip.result_media,
-                confirmed_step: Some(tip.confirmed_step),
-                ..State::default()
-            };
+            let session_id = tip.session.clone();
+            let state = State::from(tip);
             if accepts(&state) {
-                let mut w = Worker::spawn(pool, Some(&tools), instructions.clone(), dir)?;
-                w.session = tip.session;
+                let mut w = Worker::spawn(pool, Some(&tools), instructions.clone(), dir, None)?;
+                w.session = session_id;
                 w.state = state;
                 // Never retry a generation, only a failed load before prompting.
                 if let Ok(Ok(())) =
@@ -839,6 +894,9 @@ pub async fn run(
         if let Some(store) = store {
             worker.lease = store.acquire(key).await;
         }
+    }
+    if text_only && worker.bridge.as_ref().is_some_and(|b| !b.routes.is_empty()) {
+        hint.push_str("\nRespond with text only. Do not call any tools.");
     }
     worker.state.automatic = automatic;
     worker.state.text_only = text_only;
@@ -904,27 +962,29 @@ pub async fn run(
         && let Some(id) = prompt::assistant(&turn.message)?
     {
         worker.state.prefix.push(id);
-        if turn.message["stopReason"] == "stop"
-            && !worker.state.parked()
-            && let (Some(lease), Some(confirmed_step), Some(source)) = (
-                &worker.lease,
-                worker.state.confirmed_step,
-                crate::conversation::Source::of(&worker),
-            )
+        let parked = worker.state.parked();
+        if is_scoped_session(session)
+            && (parked
+                || (turn.message["stopReason"] == "stop" && worker.state.confirmed_step.is_some()))
+            && let Some(source) = Source::of(&worker)
         {
-            lease
-                .save(
-                    source,
-                    crate::checkpoint::Tip {
-                        session: worker.session.clone(),
-                        prefix: worker.state.prefix.clone(),
-                        results: worker.state.results.clone(),
-                        turn_media: worker.state.turn_media.clone(),
-                        result_media: worker.state.result_media.clone(),
-                        confirmed_step,
-                    },
-                )
-                .await;
+            let tip = Tip {
+                session: worker.session.clone(),
+                prefix: worker.state.prefix.clone(),
+                results: worker.state.results.clone(),
+                turn_media: worker.state.turn_media.clone(),
+                result_media: worker.state.result_media.clone(),
+                confirmed_step: worker.state.confirmed_step.unwrap_or_default(),
+            };
+            if !parked && let Some(lease) = &worker.lease {
+                lease.save(source.clone(), tip.clone()).await;
+            }
+            let ttl = if parked {
+                crate::acp::PARKED_TTL
+            } else {
+                pool.idle_ttl
+            };
+            pool.branches.remember(key, source, tip, parked, ttl).await;
         }
         pool.put(key, worker, is_scoped_session(session));
     }

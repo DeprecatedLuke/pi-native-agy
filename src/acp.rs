@@ -11,14 +11,14 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex, Once},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tempfile::TempDir;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
     process::{Child, ChildStdin, ChildStdout},
     sync::Semaphore,
-    time::timeout,
+    time::{Instant, timeout},
 };
 
 pub struct Scratch {
@@ -83,6 +83,7 @@ pub struct Worker {
     pub sandboxed: bool,
     pub profile: Option<PathBuf>,
     pub session: String,
+    fork_from: Option<String>,
     pub serial: u32,
 }
 
@@ -94,7 +95,7 @@ impl Drop for Worker {
 
 impl Worker {
     pub fn launch(pool: &Pool, tools: Option<&[Tool]>, instructions: String) -> Result<Self> {
-        Self::spawn(pool, tools, instructions, Scratch::new()?)
+        Self::spawn(pool, tools, instructions, Scratch::new()?, None)
     }
 
     pub fn spawn(
@@ -102,6 +103,7 @@ impl Worker {
         tools: Option<&[Tool]>,
         instructions: String,
         dir: Scratch,
+        fork_from: Option<String>,
     ) -> Result<Self> {
         let sandboxed = pool.launcher.sandboxed();
         let bridge = tools
@@ -148,6 +150,21 @@ impl Worker {
         if bridge.is_some() {
             cmd.args(["--agent", "pi-native-agy"]);
         }
+        // Fork only the pinned copy. Pointing session/fork at the live
+        // profile would race later prompts and could include a failed draft.
+        let profile = if !sandboxed && fork_from.is_some() && profile.as_deref() != Some(dir.path())
+        {
+            let login = Path::new("antigravity-cli/antigravity-oauth-token");
+            if let Some(root) = &profile
+                && root.join(login).is_file()
+            {
+                std::os::unix::fs::symlink(root.join(login), dir.path().join(login))?;
+            }
+            cmd.arg("--gemini-dir").arg(dir.path());
+            Some(dir.path().to_owned())
+        } else {
+            profile
+        };
         #[cfg(all(debug_assertions, feature = "fixtures"))]
         if let Some(port) = fixture {
             if !sandboxed {
@@ -192,6 +209,7 @@ impl Worker {
             meter: crate::generation::Meter::new(pool.diag_dir.clone()),
             lease: None,
             session: String::new(),
+            fork_from,
             serial: 0,
         })
     }
@@ -277,11 +295,27 @@ impl Worker {
             params["_meta"] = json!({"antigravity":{"systemPrompt":{"append":std::mem::take(&mut self.instructions)}}});
         }
         let session = if self.session.is_empty() {
-            let created = self.rpc("session/new", params).await?;
+            let parent = self.fork_from.take();
+            let created = if let Some(id) = &parent {
+                ensure!(
+                    init["agentCapabilities"]["sessionCapabilities"]["fork"].is_object(),
+                    "agy does not support session/fork"
+                );
+                params["sessionId"] = json!(id);
+                self.rpc("session/fork", params).await?
+            } else {
+                self.rpc("session/new", params).await?
+            };
             self.session = created["sessionId"]
                 .as_str()
                 .context("Missing ACP sessionId")?
                 .to_owned();
+            if let Some(id) = parent {
+                ensure!(
+                    self.session != id && uuid::Uuid::parse_str(&self.session).is_ok(),
+                    "agy did not create an independent fork"
+                );
+            }
             created
         } else {
             params["sessionId"] = json!(self.session);
@@ -439,7 +473,7 @@ fn select_model(models: &Value, model: &str, effort: &str) -> Option<String> {
 
 pub const PARKED_TTL: Duration = Duration::from_secs(30 * 60);
 const CAPACITY: usize = 12;
-const IDLE_LIMIT: usize = 2 * CAPACITY;
+pub const IDLE_LIMIT: usize = 2 * CAPACITY;
 
 struct Idle {
     key: [u8; 32],
@@ -476,7 +510,8 @@ pub struct Pool {
     helper: PathBuf,
     launcher: sandbox::Launcher,
     diag_dir: Option<PathBuf>,
-    idle_ttl: Duration,
+    pub idle_ttl: Duration,
+    pub branches: Arc<crate::branch::Cache>,
     pub store: Option<crate::checkpoint::Store>,
     pub slots: Semaphore,
     idle: Arc<Mutex<VecDeque<Idle>>>,
@@ -514,11 +549,17 @@ impl Pool {
         let store = crate::checkpoint::Store::new(state, sandboxed, fixture, profile.clone())?;
         let idle = Arc::new(Mutex::new(VecDeque::<Idle>::new()));
         let weak = Arc::downgrade(&idle);
+        let branches = Arc::new(crate::branch::Cache::default());
+        let weak_branches = Arc::downgrade(&branches);
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(10)).await;
                 let Some(queue) = weak.upgrade() else { break };
                 queue.lock().unwrap().retain_mut(Idle::live);
+                let Some(branches) = weak_branches.upgrade() else {
+                    break;
+                };
+                branches.prune();
             }
         });
         Ok(Self {
@@ -532,6 +573,7 @@ impl Pool {
             launcher,
             diag_dir,
             idle_ttl: Duration::from_secs(idle_ttl_secs),
+            branches,
             store,
             slots: Semaphore::new(CAPACITY),
             idle,

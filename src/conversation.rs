@@ -57,6 +57,10 @@ impl Source {
     }
 
     pub fn read<T>(&self, operation: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        operation(&self.open()?)
+    }
+
+    pub fn open(&self) -> Result<Connection> {
         let relative = self.db_path();
         let scratch;
         let path = if self.sandboxed {
@@ -81,6 +85,8 @@ impl Source {
         )?;
         db.busy_timeout(Duration::from_millis(50))?;
         db.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
+        // Pin the same read view for identity validation and any later backup.
+        db.execute_batch("BEGIN")?;
         let id: String = db.query_row(
             "SELECT cascade_id FROM trajectory_meta LIMIT 1",
             [],
@@ -90,6 +96,8 @@ impl Source {
             id == self.session.to_string(),
             "Mismatched agy conversation"
         );
-        operation(&db)
+        // The transaction owns the open DB and WAL descriptors. Unlink
+        // sandbox copies now so even an abrupt Bun exit releases the data.
+        Ok(db)
     }
 }

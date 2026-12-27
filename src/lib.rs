@@ -1,6 +1,7 @@
 mod acp;
 mod agent;
 mod attempts;
+mod branch;
 mod checkpoint;
 mod conversation;
 mod generation;

@@ -67,7 +67,9 @@ agy ACP exposes model and effort selection, but not per-request sampling or outp
 
 The plugin advertises `sideTurnCache: "never"`, `handoffSession: "live"` and `omitMaxOutputTokens: true`. On [omp 19.8.11](https://github.com/can1357/oh-my-pi/issues/23945#issuecomment-7974774347), automatic side requests that need a shared cache are skipped. Only a blocking threshold handoff at a completed turn boundary can reuse the active conversation. Manual handoffs still fork. Older hosts ignore unsupported `optionalRules`; the plugin retains the earlier fork's capability flags.
 
-The live handoff keeps the tool inventory but enforces `toolChoice: "none"` before dispatch. **omp's transcript is authoritative.** An interrupted generation loses its checked-out worker. A completed handoff omitted from the next request fails the history check. In either case the engine can load a matching checkpoint or replay the supplied history in a new conversation, without the draft.
+The live handoff keeps the tool inventory but enforces `toolChoice: "none"` before dispatch. A side handoff or `/btw` can instead use ACP `session/fork` from the matching main conversation, even while a tool waits for permission. Only the new suffix is sent as client input. The fork gets a separate session and bridge; a pending tool stays on the main worker. Native prefix reuse does not guarantee a provider cache hit.
+
+**omp's transcript is authoritative.** The engine pins a read-only view of the last completed response or held permission for each scoped conversation (up to 24 views and 512 MiB of logical database size). Cancellation or failure drops the running worker, not its previous view. A matching next request can fork that view without inheriting the failed draft. If the history changed, the view expired, or the CLI cannot verify the fork, the engine falls back to a matching checkpoint or client replay. It never retries a generation on its own.
 
 | Variable | Purpose |
 | --- | --- |
@@ -91,7 +93,7 @@ omp --model antigravity-cli/gemini-4-neon --thinking high
 
 Resume the same omp session. The engine checks the saved history and the latest completed agy step before `session/load`. Missing, changed, expired or corrupt state falls back to a new conversation and client replay. Pending tool calls and `:side:` requests are not checkpointed.
 
-Outside the sandbox, a checkpoint contains a manifest that references agy's existing profile. In sandbox mode, the checkpoint also contains the conversation database and transcript, which can include source code and tool output. Only that conversation is copied into the new worker. Checkpoints never include the CLI login file. The retention settings apply to checkpoints, not the native profile or diagnostic logs.
+Outside the sandbox, a checkpoint contains a manifest that references agy's existing profile. A recovered fork uses a temporary profile and stays process-local in this mode. In sandbox mode, the checkpoint also contains the conversation database and transcript, which can include source code and tool output. Only that conversation is copied into the new worker. Checkpoints never include the CLI login file. The retention settings apply to checkpoints, not the native profile or diagnostic logs.
 
 ### Optional filesystem sandbox
 

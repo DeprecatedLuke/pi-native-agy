@@ -43,6 +43,7 @@ uuid = { version = "1", features = ["v4"] }
 [dev-dependencies]
 # Only the loopback model fixtures need an HTTP listener.
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+tokio = { version = "1", features = ["test-util"] }
 
 [profile.dev]
 debug = 0
