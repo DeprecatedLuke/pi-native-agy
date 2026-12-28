@@ -490,6 +490,10 @@ pub async fn run(pool: &Pool, model: Value, input: Input, session: String, tx: &
         let _ = turn.close_block().await;
         if let Some(status) = err.downcast_ref::<StatusCode>() {
             turn.message["errorStatus"] = json!(status.as_u16());
+            // agy meters each model family on its own. The login still serves the others.
+            if *status == StatusCode::TOO_MANY_REQUESTS {
+                turn.message["errorModelScoped"] = json!(true);
+            }
         }
         turn.message["stopReason"] = json!("error");
         turn.message["errorMessage"] = json!(format!("{err:#}"));

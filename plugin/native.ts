@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 
 type Operation = "models" | "stream";
 interface NativeRequest {
@@ -16,34 +16,13 @@ interface Addon {
   createEngine(helper: string, args: string[], env: Record<string, string>): Promise<Engine>;
 }
 
-let ready: Promise<Engine> | undefined;
+// One engine per agy home; the empty key is the process's own login.
+const engines = new Map<string, Promise<Engine>>();
 
-async function load(): Promise<Engine> {
-  const root = join(import.meta.dir, "../target");
-  const release = join(root, "release/pi-native-agy.node");
-  const file = process.env.PI_NATIVE_AGY_ADDON
-    ? resolve(process.env.PI_NATIVE_AGY_ADDON)
-    : existsSync(release)
-      ? release
-      : join(root, "debug/pi-native-agy.node");
-  if (!existsSync(file))
-    throw new Error("Missing pi-native-agy addon. Run task release from the repository root.");
-  const addon: Addon = createRequire(import.meta.url)(file);
-  const args: string[] = [];
-  // Bun's process.env may differ from libc's environment after omp startup.
-  for (const [name, option] of Object.entries({
-    BIN: "agy",
-    SANDBOX: "sandbox",
-    DIAG_DIR: "diag-dir",
-    IDLE_TTL_SECS: "idle-ttl-secs",
-    STATE_DIR: "state-dir",
-    STATE_TTL_SECS: "state-ttl-secs",
-    STATE_MAX_BYTES: "state-max-bytes",
-  })) {
-    const value = process.env[`PI_NATIVE_AGY_${name}`];
-    if (value !== undefined) args.push(`--${option}=${value}`);
-  }
+/** agy's environment, for the login in `home` or the process's own. */
+export function agyEnv(home?: string): Record<string, string> {
   const env: Record<string, string> = {};
+  // Bun's process.env may differ from libc's environment after omp startup.
   for (const name of [
     "PATH",
     "HOME",
@@ -59,11 +38,47 @@ async function load(): Promise<Engine> {
     "https_proxy",
     "http_proxy",
     "no_proxy",
+    "AGY_CLI_DISABLE_AUTO_UPDATE",
   ]) {
     const value = process.env[name];
     if (value !== undefined) env[name] = value;
   }
-  const engine = await addon.createEngine(join(dirname(file), "pi-native-agy-mcp"), args, env);
+  if (home) {
+    env.HOME = home;
+    // The home holds a file login; the desktop keyring has only one.
+    env.SSH_TTY = "pi-native-agy";
+  }
+  return env;
+}
+
+async function load(home?: string): Promise<Engine> {
+  const root = join(import.meta.dir, "../target");
+  const release = join(root, "release/pi-native-agy.node");
+  const file = process.env.PI_NATIVE_AGY_ADDON
+    ? resolve(process.env.PI_NATIVE_AGY_ADDON)
+    : existsSync(release)
+      ? release
+      : join(root, "debug/pi-native-agy.node");
+  if (!existsSync(file))
+    throw new Error("Missing pi-native-agy addon. Run task release from the repository root.");
+  const addon: Addon = createRequire(import.meta.url)(file);
+  const args: string[] = [];
+  for (const [name, option] of Object.entries({
+    BIN: "agy",
+    SANDBOX: "sandbox",
+    DIAG_DIR: "diag-dir",
+    IDLE_TTL_SECS: "idle-ttl-secs",
+    STATE_DIR: "state-dir",
+    STATE_TTL_SECS: "state-ttl-secs",
+    STATE_MAX_BYTES: "state-max-bytes",
+  })) {
+    let value = process.env[`PI_NATIVE_AGY_${name}`];
+    // Checkpoints refer to conversations in one home's profile.
+    if (value && home && name === "STATE_DIR") value = join(value, basename(home));
+    if (value !== undefined) args.push(`--${option}=${value}`);
+  }
+  const helper = join(dirname(file), "pi-native-agy-mcp");
+  const engine = await addon.createEngine(helper, args, agyEnv(home));
   process.once("exit", () => engine.close());
   return engine;
 }
@@ -73,14 +88,20 @@ export async function nativeRequest(
   operation: Operation,
   init?: RequestInit,
   caller?: AbortSignal,
+  home = "",
 ) {
   const signal =
     caller && init?.signal ? AbortSignal.any([caller, init.signal]) : (caller ?? init?.signal);
   signal?.throwIfAborted();
-  const engine = await (ready ??= load().catch((error) => {
-    ready = undefined;
-    throw error;
-  }));
+  let ready = engines.get(home);
+  if (!ready) {
+    ready = load(home).catch((error) => {
+      engines.delete(home);
+      throw error;
+    });
+    engines.set(home, ready);
+  }
+  const engine = await ready;
   signal?.throwIfAborted();
   if (init?.body != null && typeof init.body !== "string")
     throw new Error("Expected a JSON request body");

@@ -1,8 +1,10 @@
 import type { Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { normalizeSchemaForGoogle, toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
+import { accountSource } from "./accounts";
 import { api, provider, providerPolicy, sessionPolicy } from "./catalog";
 import { baseUrl, roster, stream } from "./client";
+import { usage } from "./usage";
 
 type Schema = Record<string, unknown>;
 
@@ -69,18 +71,21 @@ export default function piNativeAgy(pi: ExtensionAPI) {
     return stream(model, wire, { ...options, maxTokens: undefined });
   }
 
+  const credentials = accountSource();
   pi.registerProvider(provider, {
     api,
     baseUrl,
     ...providerPolicy,
-    // Supply a nonempty key for omp's registry; agy handles sign-in.
-    apiKey: api,
+    // Without lent accounts, supply a nonempty key for omp's registry; agy
+    // handles sign-in. A key would override the accounts.
+    ...(credentials ? { credentials } : { apiKey: api }),
     // Register the custom API directly. A provider-wide `stream` override
     // invokes omp's built-in option mapper, which rejects plugin-defined APIs.
     streamSimple: dispatch,
     // Static overlays survive a successful refresh and put unavailable models
     // back on the list. Only the CLI can say which variants this login has.
     fetchDynamicModels: roster,
+    usage,
   });
   // Explicit selections can resolve before registration. Saved models may
   // also carry a previous endpoint or headers; neither belongs on a native row.

@@ -93,6 +93,18 @@ tasks:
     cmds:
       - task: compile
         vars: {PROFILE: release}
+  dist:
+    desc: Collect the plugin with release addons for Linux amd64 and arm64 in target/dist (needs cargo-zigbuild).
+    cmds:
+      - rm -rf target/dist
+      - for: [amd64 x86_64, arm64 aarch64]
+        cmd: |
+          set -- {{.ITEM}}
+          # The glibc of Debian 12, older than the one in the images that load the addon.
+          cargo zigbuild --workspace --locked --release --target "$2-unknown-linux-gnu.2.36"
+          install -D "target/$2-unknown-linux-gnu/release/libpi_native_agy_addon.so" "target/dist/$1/pi-native-agy.node"
+          install -D "target/$2-unknown-linux-gnu/release/pi-native-agy-mcp" "target/dist/$1/pi-native-agy-mcp"
+      - install -D -m 644 -t target/dist/plugin plugin/package.json plugin/accounts.ts plugin/catalog.ts plugin/client.ts plugin/index.ts plugin/native.ts plugin/usage.ts
   test:
     desc: Run the Rust integration suites and the omp plugin tests.
     deps: [build]

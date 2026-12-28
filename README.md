@@ -74,6 +74,7 @@ The live handoff keeps the tool inventory but enforces `toolChoice: "none"` befo
 | Variable | Purpose |
 | --- | --- |
 | `PI_NATIVE_AGY_BIN` | Path to the Antigravity CLI if `agy` is not on `PATH`. |
+| `PI_NATIVE_AGY_ACCOUNTS_DIR` | Directory with one agy home per account. See [several accounts](#several-accounts). |
 | `PI_NATIVE_AGY_SANDBOX` | `1` or `true` to run agy in bubblewrap on Linux. Off by default. |
 | `PI_NATIVE_AGY_ADDON` | Path to `pi-native-agy.node` with `pi-native-agy-mcp` beside it. Defaults to `target/release/`, then `target/debug/`. |
 | `PI_NATIVE_AGY_IDLE_TTL_SECS` | Idle lifetime of completed main and subagent conversations, default `3600` (range `0` to `86400`). Does not extend MCP timeouts. |
@@ -83,6 +84,20 @@ The live handoff keeps the tool inventory but enforces `toolChoice: "none"` befo
 | `PI_NATIVE_AGY_DIAG_DIR` | Absolute directory for per-conversation JSONL with request IDs, token counts, boundary and discarded-attempt status. No prompts, tool bodies or credentials. Off by default. |
 
 `task models` and `task run` read the ignored root `.env`. When starting `omp` directly, export the variables in its environment.
+
+### Several accounts
+
+Set `PI_NATIVE_AGY_ACCOUNTS_DIR` to use more than one login, for example in an omp auth gateway. Each subdirectory is the home of one login. Name it after the account's email address:
+
+```sh
+export PI_NATIVE_AGY_ACCOUNTS_DIR="$HOME/.local/share/pi-native-agy/accounts"
+mkdir -p "$PI_NATIVE_AGY_ACCOUNTS_DIR/me@example.com"
+HOME="$PI_NATIVE_AGY_ACCOUNTS_DIR/me@example.com" SSH_TTY=pi-native-agy agy acp --login
+```
+
+omp keeps a session on one account and moves it to another when agy reports an exhausted quota or a failed login. A quota error blocks only the requested model on that account. omp lists the directory every minute, so adding or removing an account needs no restart. The process's own agy login is not used while the variable is set, and logins for `antigravity-cli` stored in omp must be removed.
+
+The plugin never contacts Google's sign-in or quota endpoints. agy renews each login in its own home, and omp's usage reports come from `agy -p /usage`, which starts no conversation.
 
 ### Optional restart recovery
 

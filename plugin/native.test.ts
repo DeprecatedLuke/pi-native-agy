@@ -1,5 +1,5 @@
 import { once } from "node:events";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { createServer } from "node:net";
 import { dirname, join, resolve } from "node:path";
@@ -7,15 +7,25 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 
 const acp = String.raw`#!${process.execPath} --no-env-file
-import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { createInterface } from "node:readline";
 
 const home = process.env.HOME;
 const sessionId = "5eaf8123-084e-4332-b613-cda8c86708bf";
-const value = "gemini-4-neon-high";
+const offer = home + "/offer";
+const value = existsSync(offer) ? readFileSync(offer, "utf8") : "gemini-4-neon-high";
 let stepIndex = 0;
 const send = frame => console.log(JSON.stringify({ jsonrpc: "2.0", ...frame }));
+if (process.argv.includes("/usage")) {
+  if (home.endsWith("b@example.com")) {
+    console.error("not signed in\nhttps://accounts.example/sign-in");
+    process.exit(1);
+  }
+  console.log("Gemini Models\tWeekly Limit Remaining\t79%\t2027-01-01T14:08:27Z");
+  console.log("Claude and GPT models\tFive Hour Limit Remaining\t0%\t2026-12-28T02:43:32Z");
+  process.exit(0);
+}
 for await (const line of createInterface({ input: process.stdin })) {
   const { id, method, params } = JSON.parse(line);
   if (method === "initialize") {
@@ -245,6 +255,59 @@ if (!Bun.isMainThread) {
   const turn3 = await runNativeTurn(mainEngine, [user1, turn1, user2, turn2, user3], sessionId);
   mainEngine.close();
   console.log(JSON.stringify({ turn1, turn2, turn3 }));
+} else if (process.argv[1] === import.meta.path && process.argv[2] === "accounts") {
+  if (process.env.PI_NATIVE_AGY_BIN !== join(process.env.HOME!, "fake-acp.js")) {
+    throw new Error("Missing isolated ACP fixture");
+  }
+  const { default: activate } = await import("./index");
+  type Provider = Parameters<ExtensionAPI["registerProvider"]>[1];
+  let provider: Provider | undefined;
+  const host: Pick<ExtensionAPI, "registerProvider" | "on"> = {
+    registerProvider(_name, config) {
+      provider = config;
+    },
+    on() {},
+  };
+  activate(host as ExtensionAPI);
+  const { apiKey, credentials, fetchDynamicModels, streamSimple, usage } = provider!;
+  const lent = await credentials!.list();
+  const models = await fetchDynamicModels!(undefined);
+  const turn = (key: string, model: string, access: string) => {
+    // The envelope omp builds for an antigravity-cli login.
+    const apiKey = JSON.stringify({ token: access, accountId: key });
+    const context = { messages: [{ role: "user" as const, content: key, timestamp: 0 }] };
+    const row = models.find((m) => m.id === model) as Model;
+    return streamSimple!(row, context, { apiKey }).result();
+  };
+  const replies: string[] = [];
+  for (const { key, credential } of lent) {
+    for (const model of ["gemini-4-neon", "gemini-helium"]) {
+      const reply = await turn(key, model, credential.access);
+      const text = reply.content.map((block) => (block.type === "text" ? block.text : ""));
+      replies.push(reply.errorMessage ?? text.join(""));
+    }
+  }
+  const ids = models.map((m) => m.id);
+  let foreign = "accepted";
+  try {
+    await turn("foreign", ids[0], "ya29.stored-in-omp");
+  } catch (error) {
+    foreign = (error as Error).message;
+  }
+  const gone = await credentials!.fetch("signed-out@example.com");
+  const quota = await Promise.allSettled(
+    lent.map(({ credential }) =>
+      usage!.fetchUsage(
+        {
+          provider: "antigravity-cli",
+          credential: { type: "oauth", accessToken: credential.access, email: credential.email },
+        },
+        { fetch },
+      ),
+    ),
+  );
+  const reports = quota.map((r) => (r.status === "fulfilled" ? r.value : String(r.reason)));
+  console.log(JSON.stringify({ apiKey, lent, ids, replies, foreign, gone, reports }));
 } else {
   // This file also runs as the standalone plugin host, where bun:test is unavailable.
   const { expect, test } = await import("bun:test");
@@ -331,6 +394,80 @@ if (!Bun.isMainThread) {
       expect(textOf(output.turn2)).not.toContain("Conversation history supplied by the client");
       expect(textOf(output.turn3)).toBe("received: third turn");
       expect(textOf(output.turn3)).not.toContain("Conversation history supplied by the client");
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  test("accounts run in their own homes, and a model only one offers is refused on the other", () => {
+    const home = mkdtempSync("/tmp/agy-addon-accounts-");
+    try {
+      const binary = join(home, "fake-acp.js");
+      writeFileSync(binary, acp, { mode: 0o700 });
+      const accounts = join(home, "accounts");
+      const names = ["a@example.com", "b@example.com"];
+      for (const name of names) {
+        const profile = join(accounts, name, ".gemini/antigravity-cli");
+        mkdirSync(profile, { recursive: true });
+        writeFileSync(join(profile, "antigravity-oauth-token"), "{}");
+        const offer = name === names[0] ? "gemini-4-neon-high" : "gemini-helium-high";
+        writeFileSync(join(accounts, name, "offer"), offer);
+      }
+      mkdirSync(join(accounts, "signed-out@example.com"));
+      const child = Bun.spawnSync(
+        [process.execPath, "--no-env-file", import.meta.path, "accounts"],
+        {
+          cwd: import.meta.dir,
+          env: {
+            HOME: home,
+            TMPDIR: home,
+            PATH: home,
+            PI_NATIVE_AGY_BIN: binary,
+            PI_NATIVE_AGY_ADDON: process.env.PI_NATIVE_AGY_ADDON,
+            PI_NATIVE_AGY_ACCOUNTS_DIR: accounts,
+          },
+          timeout: 15_000,
+          killSignal: "SIGKILL",
+        },
+      );
+      expect(child.exitedDueToTimeout, "Accounts host timed out").not.toBe(true);
+      expect(child.exitCode, child.stderr.toString()).toBe(0);
+      const output = JSON.parse(child.stdout.toString());
+      expect(output.lent.map((login: { key: string }) => login.key)).toEqual(names);
+      expect(output.lent[0].credential.email).toBe(names[0]);
+      expect(output.ids.sort()).toEqual(["gemini-4-neon", "gemini-helium"]);
+      // omp matches this wording to move the request to an account that offers the model.
+      expect(output.replies).toEqual([
+        "received: a@example.com",
+        "Unknown model ID: gemini-helium",
+        "Unknown model ID: gemini-4-neon",
+        "received: b@example.com",
+      ]);
+      const [report, failure] = output.reports;
+      expect(report.metadata.email).toBe(names[0]);
+      // agy prints what remains; omp reports what is used.
+      expect(report.limits).toMatchObject([
+        {
+          id: "antigravity-cli:gemini-models:7d",
+          window: { resetsAt: Date.parse("2027-01-01T14:08:27Z") },
+          amount: { remainingFraction: 0.79 },
+          status: "ok",
+        },
+        {
+          id: "antigravity-cli:claude-and-gpt-models:5h",
+          amount: { usedFraction: 1 },
+          status: "exhausted",
+        },
+      ]);
+      expect(failure).toContain("not signed in");
+      expect(failure).not.toContain("https://");
+      // A registered key would override the lent accounts.
+      expect(output.apiKey).toBeUndefined();
+      expect(output.foreign).toContain("PI_NATIVE_AGY_ACCOUNTS_DIR");
+      expect(output.gone).toBeNull();
+      // The fake CLI writes its launches to its own HOME.
+      for (const name of names) expect(existsSync(join(accounts, name, "parents"))).toBe(true);
+      expect(existsSync(join(home, "parents"))).toBe(false);
     } finally {
       rmSync(home, { recursive: true, force: true });
     }

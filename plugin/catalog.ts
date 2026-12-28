@@ -26,11 +26,12 @@ function validLimit(value: number | null) {
   return value !== null && Number.isSafeInteger(value) && value > 0;
 }
 
+type ChatModel = ModelSpec & { contextWindow: number; maxTokens: number };
+export type AgyModel = ChatModel & typeof sessionPolicy;
+
 // The addon's catalog can be newer than the plugin's bundled one. Require the
 // fields omp needs for chat, not a second copy of the model in that catalog.
-export function isChatModel(
-  row: ModelSpec,
-): row is ModelSpec & { contextWindow: number; maxTokens: number } {
+export function isChatModel(row: ModelSpec): row is ChatModel {
   const { input, output, cacheRead, cacheWrite } = row.cost;
   return (
     row.api === api &&
