@@ -1837,6 +1837,91 @@ async fn mcp_reversed_read_range_errors_only_the_invalid_batch_member() -> Resul
     Ok(())
 }
 
+// agy adds a required toolSummary to every tool and rejects a call without it.
+fn lookup_without_summary(id: &str) -> Value {
+    let mut part = lookup_part(id);
+    let args = part["functionCall"]["args"].as_object_mut().unwrap();
+    args.remove("toolSummary");
+    part
+}
+
+#[tokio::test]
+async fn mcp_call_without_summary_returns_to_the_model_instead_of_ending_the_turn() -> Result<()> {
+    let g = Fixture::start(|n| match n {
+        1 => finished("STOP", &[lookup_without_summary("bad")]),
+        2 => lookup("good", "STOP"),
+        _ => text_response("Found it."),
+    })
+    .await?;
+    let mut context = lookup_context();
+    let message = g.turn(&context, "toolUse").await?;
+    assert_eq!(message["content"].as_array().unwrap().len(), 1, "{message}");
+    answer_tool(
+        &mut context,
+        message,
+        "lookup",
+        &json!({"key":"xyz"}),
+        "value",
+    )?;
+    g.turn(&context, "stop").await?;
+    let requests = g.finish();
+    assert_eq!(requests.len(), 3);
+    let bad = batch_response(&requests[1], "bad", "mcp_ide-tools_lookup");
+    let error = bad["error"].as_str().context("missing argument error")?;
+    assert!(error.contains("toolSummary"), "{error}");
+    // The rejected call must not cost the conversation its live session.
+    let prefix = requests[1]["contents"].as_array().unwrap();
+    let next = requests[2]["contents"].as_array().unwrap();
+    assert!(next.starts_with(prefix), "lost ACP prefix");
+    let good = batch_response(&requests[2], "good", "mcp_ide-tools_lookup");
+    assert_eq!(good, &json!({"output":"value"}));
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_call_without_summary_does_not_stop_its_valid_sibling() -> Result<()> {
+    let g = Fixture::start(|n| match n {
+        1 => finished(
+            "STOP",
+            &[lookup_without_summary("bad"), lookup_part("good")],
+        ),
+        _ => text_response("Found it."),
+    })
+    .await?;
+    let mut context = lookup_context();
+    let message = g.turn(&context, "toolUse").await?;
+    answer_tool(
+        &mut context,
+        message,
+        "lookup",
+        &json!({"key":"xyz"}),
+        "value",
+    )?;
+    g.turn(&context, "stop").await?;
+    let requests = g.finish_pair()?;
+    let bad = batch_response(&requests[1], "bad", "mcp_ide-tools_lookup");
+    assert!(bad["error"].as_str().unwrap().contains("toolSummary"));
+    let good = batch_response(&requests[1], "good", "mcp_ide-tools_lookup");
+    assert_eq!(good, &json!({"output":"value"}));
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_call_that_is_never_corrected_ends_the_turn() -> Result<()> {
+    let g = Fixture::start(|n| {
+        let id = format!("bad-{n}");
+        finished("STOP", &[lookup_without_summary(&id)])
+    })
+    .await?;
+    let error = g.turn(&lookup_context(), "error").await?;
+    let message = error["errorMessage"].as_str().context("missing error")?;
+    assert!(message.contains("toolSummary"), "{message}");
+    // agy may start one more generation before the worker is dropped.
+    let generations = g.finish().len();
+    assert!((10..=11).contains(&generations), "{generations}");
+    Ok(())
+}
+
 fn client_declarations(request: &Value) -> impl Iterator<Item = &Value> {
     request["tools"]
         .as_array()

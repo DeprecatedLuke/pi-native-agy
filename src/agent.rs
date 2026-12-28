@@ -51,6 +51,9 @@ struct Pending {
     hold: Hold,
 }
 
+// agy lets a model repeat an invalid call without limit, one generation each.
+const MAX_REJECTED: usize = 10;
+
 #[derive(Default)]
 pub struct State {
     prefix: Vec<Fingerprint>,
@@ -64,6 +67,8 @@ pub struct State {
     answered: HashMap<String, (Fingerprint, Value)>,
     occupied: Option<u64>,
     confirmed_step: Option<u64>,
+    /// Calls agy rejected for bad arguments since the last valid one.
+    rejected: usize,
 }
 
 impl From<Tip> for State {
@@ -377,6 +382,7 @@ impl Worker {
         self.state.announced.clear();
         self.state.answered.clear();
         self.state.occupied = None;
+        self.state.rejected = 0;
         self.send_prompt(blocks).await
     }
 
@@ -489,19 +495,34 @@ impl Worker {
             let id = update["toolCallId"]
                 .as_str()
                 .context("Missing ACP tool ID")?;
-            ensure!(
-                update["status"] != "failed"
-                    || !self
-                        .bridge
-                        .as_ref()
-                        .is_some_and(|b| b.routes.contains_key(name)),
-                "agy could not load MCP tool {name}: {}",
-                update["rawOutput"]
-            );
+            if update["status"] == "failed"
+                && self
+                    .bridge
+                    .as_ref()
+                    .is_some_and(|b| b.routes.contains_key(name))
+            {
+                let error = &update["rawOutput"];
+                // agy checks arguments itself, including the toolSummary it adds
+                // to every tool. It returns this error to the model, which can
+                // correct the call. No MCP call follows, so omp never sees it.
+                if error
+                    .as_str()
+                    .is_some_and(|e| e.starts_with("invalid arguments"))
+                {
+                    self.state.rejected += 1;
+                    ensure!(
+                        self.state.rejected < MAX_REJECTED,
+                        "agy rejected {MAX_REJECTED} tool calls in a row, last {name}: {error}"
+                    );
+                    return Ok(());
+                }
+                bail!("agy could not load MCP tool {name}: {error}");
+            }
             ensure!(
                 self.state.announced.len() < 256,
                 "Too many outstanding agy calls"
             );
+            self.state.rejected = 0;
             self.state.announced.push_back(Announcement {
                 id: id.to_owned(),
                 name: name.to_owned(),
