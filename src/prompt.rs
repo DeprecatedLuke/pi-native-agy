@@ -297,13 +297,13 @@ pub fn assistant(message: &Value) -> Result<Option<Fingerprint>> {
 	{
 		match block["type"].as_str() {
 			Some("toolCall") => {
-				parts.push(json!({"functionCall":{"id":block["id"],"name":block["name"]}}))
+				parts.push(json!({"functionCall":{"id":block["id"],"name":block["name"]}}));
 			},
 			Some("text") if block["text"].as_str().is_some_and(|s| !s.trim().is_empty()) => {
-				parts.push(json!({"text":block["text"]}))
+				parts.push(json!({"text":block["text"]}));
 			},
 			Some("image") => {
-				parts.push(json!({"inlineData":{"mimeType":block["mimeType"],"data":block["data"]}}))
+				parts.push(json!({"inlineData":{"mimeType":block["mimeType"],"data":block["data"]}}));
 			},
 			Some("thinking") => parts.push(json!({"thought":true})),
 			_ => (),
@@ -370,7 +370,7 @@ pub fn mcp_reply(reply: &Value, dir: &Path) -> Result<Option<Value>> {
 	let result = &reply["response"];
 	let text = result
 		.get("error")
-		.unwrap_or(&result["output"])
+		.unwrap_or_else(|| &result["output"])
 		.as_str()
 		.context("Missing tool output")?;
 	let mut attachments = Vec::new();
@@ -420,11 +420,11 @@ fn repeated_reads(entries: &[Value]) -> HashMap<(usize, usize), &str> {
 		};
 		let calls = entry["parts"].as_array().into_iter().flatten();
 		let replies = next["parts"].as_array().into_iter().flatten().enumerate();
-		let pairs: Vec<_> = calls
+		let mut pairs: Vec<_> = calls
 			.filter_map(|p| p.get("functionCall"))
 			.zip(replies.filter_map(|(n, p)| Some((n, p.get("functionResponse")?))))
 			.collect();
-		for (call, (n, reply)) in pairs.into_iter().rev() {
+		while let Some((call, (n, reply))) = pairs.pop() {
 			let result = &reply["response"];
 			let (Some(id), Some(output)) = (reply["id"].as_str(), result["output"].as_str()) else {
 				continue;
@@ -551,7 +551,7 @@ impl Builder {
 			self.append(&format!("\n[Tool {label}: {}, id={}]\n", f["name"], f["id"]));
 			let text = result
 				.get("error")
-				.unwrap_or(&result["output"])
+				.unwrap_or_else(|| &result["output"])
 				.as_str()
 				.context("Missing tool result text")?;
 			if let Some(later) = repeated_as {

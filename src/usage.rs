@@ -34,7 +34,7 @@ impl Segment {
 			.or_else(|| self.total.map(|t| t.saturating_sub(self.output())));
 	}
 
-	fn output(self) -> u64 {
+	const fn output(self) -> u64 {
 		self.candidates.saturating_add(self.thoughts)
 	}
 
@@ -51,15 +51,16 @@ impl Segment {
 #[derive(Clone, Copy, Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Tokens {
-	pub input:            u64,
-	pub output:           u64,
-	pub cache_read:       u64,
-	pub cache_write:      u64,
-	pub reasoning_tokens: u64,
+	pub input:       u64,
+	pub output:      u64,
+	pub cache_read:  u64,
+	pub cache_write: u64,
+	#[serde(rename = "reasoningTokens")]
+	pub reasoning:   u64,
 }
 
 impl Tokens {
-	pub fn total(self) -> u64 {
+	pub const fn total(self) -> u64 {
 		self
 			.input
 			.saturating_add(self.output)
@@ -67,12 +68,12 @@ impl Tokens {
 			.saturating_add(self.cache_write)
 	}
 
-	pub fn charge(&mut self, other: Self) {
+	pub const fn charge(&mut self, other: Self) {
 		self.input = self.input.saturating_add(other.input);
 		self.output = self.output.saturating_add(other.output);
 		self.cache_read = self.cache_read.saturating_add(other.cache_read);
 		self.cache_write = self.cache_write.saturating_add(other.cache_write);
-		self.reasoning_tokens = self.reasoning_tokens.saturating_add(other.reasoning_tokens);
+		self.reasoning = self.reasoning.saturating_add(other.reasoning);
 	}
 
 	// ACP totals cover one whole prompt, including generations already
@@ -80,11 +81,11 @@ impl Tokens {
 	pub fn remaining(self, m: &Value) -> Self {
 		let n = |k: &str, prior: u64| m[k].as_u64().unwrap_or_default().saturating_sub(prior);
 		Self {
-			input:            n("inputTokens", self.input),
-			output:           n("outputTokens", self.output),
-			cache_read:       n("cachedReadTokens", self.cache_read),
-			cache_write:      n("cachedWriteTokens", self.cache_write),
-			reasoning_tokens: n("thoughtTokens", self.reasoning_tokens),
+			input:       n("inputTokens", self.input),
+			output:      n("outputTokens", self.output),
+			cache_read:  n("cachedReadTokens", self.cache_read),
+			cache_write: n("cachedWriteTokens", self.cache_write),
+			reasoning:   n("thoughtTokens", self.reasoning),
 		}
 	}
 }
@@ -107,7 +108,7 @@ impl Usage {
 		self.output = self.output.saturating_add(counts.output);
 		self.read = self.read.saturating_add(counts.cache_read);
 		self.write = self.write.saturating_add(counts.cache_write);
-		self.thoughts = self.thoughts.saturating_add(counts.reasoning_tokens);
+		self.thoughts = self.thoughts.saturating_add(counts.reasoning);
 		self.total = self.total.saturating_add(counts.total());
 		self.context = occupied.unwrap_or_else(|| counts.total());
 	}

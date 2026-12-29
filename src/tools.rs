@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::{collections::HashSet, fmt::Write as _};
 
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 // The route is part of worker identity, but never sent to MCP. A native tool
 // called read_file is distinct from the adapter over omp's read tool.
-#[derive(PartialEq, Serialize)]
+#[derive(PartialEq, Eq, Serialize)]
 pub struct Tool {
 	pub name:        String,
 	pub description: String,
@@ -14,7 +14,7 @@ pub struct Tool {
 	pub route:       Route,
 }
 
-#[derive(Clone, Copy, PartialEq, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum Route {
 	Native,
 	ReadFile,
@@ -270,7 +270,7 @@ impl Route {
 				if start.is_some() || end.is_some() {
 					let start = start.unwrap_or(1);
 					ensure!(end.is_none_or(|n| n >= start), "EndLine precedes StartLine");
-					path.push_str(&format!(":{start}-"));
+					write!(path, ":{start}-")?;
 					if let Some(n) = end {
 						path.push_str(&n.to_string());
 					}

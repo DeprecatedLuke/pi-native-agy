@@ -68,7 +68,7 @@ impl Turn<'_> {
 	}
 
 	pub async fn cancelled(&self) {
-		self.tx.closed().await
+		self.tx.closed().await;
 	}
 
 	pub fn has_published(&self) -> bool {
@@ -208,8 +208,7 @@ impl Turn<'_> {
 		let id = call["id"]
 			.as_str()
 			.filter(|v| !v.trim().is_empty())
-			.map(str::to_owned)
-			.unwrap_or_else(|| Uuid::new_v4().to_string());
+			.map_or_else(|| Uuid::new_v4().to_string(), str::to_owned);
 		let index = if let Some(&i) = self.calls.get(&id) {
 			let previous = &self.staged[i];
 			ensure!(
@@ -373,12 +372,11 @@ impl Turn<'_> {
 		let mut finish = None;
 		loop {
 			let next = if let Some(deadline) = self.flush_at {
-				match tokio::time::timeout_at(deadline, lines.next_line()).await {
-					Ok(line) => line?,
-					Err(_) => {
-						self.flush().await?;
-						continue;
-					},
+				if let Ok(line) = tokio::time::timeout_at(deadline, lines.next_line()).await {
+					line?
+				} else {
+					self.flush().await?;
+					continue;
 				}
 			} else {
 				lines.next_line().await?
@@ -498,7 +496,7 @@ pub async fn run(pool: &Pool, model: Value, input: Input, session: String, tx: &
 		#[cfg(all(debug_assertions, feature = "fixtures"))]
 		if let Some(port) = pool.wire_port {
 			return tokio::select! {
-				 _ = tx.closed() => Ok(()),
+				 () = tx.closed() => Ok(()),
 				 res = async {
 					  let (client, route) = upstream::fixture(
 							pool,

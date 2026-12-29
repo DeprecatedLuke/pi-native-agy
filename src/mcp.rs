@@ -1,5 +1,6 @@
 use std::{
 	collections::{HashMap, HashSet},
+	fmt::Write as _,
 	fs, io,
 	path::Path,
 	sync::Arc,
@@ -131,24 +132,24 @@ impl Bridge {
 		// Even a disabled agent MCP feature completes the ACP preload, then
 		// strips the tools. Only the agent can start this empty inventory.
 		let probe = UnixListener::bind(agents.join("check.sock"))?;
-		if !definitions.is_empty() {
+		if definitions.is_empty() {
+			agent.push_str("---\nThe workspace is managed by the client.\n");
+		} else {
 			let args = json!(["--mcp", socket]);
 			session_servers.push(json!({"name":SERVER_NAME,"command":program,"args":args,"env":[]}));
 			let program = serde_json::to_string(&program)?;
-			agent.push_str(&format!(
+			write!(
+				agent,
 				"mcpServers:\n  - name: {SERVER_NAME}\n    command: {program}\n    args: {args}\n"
-			));
+			)?;
 			let path = socket.with_file_name(".agents").join("agents/check.sock");
 			let check_args = json!(["--mcp", path]);
-			agent.push_str(&format!(
-				"  - name: pi-check\n    command: {program}\n    args: {check_args}\n"
-			));
-			agent.push_str(&format!(
+			write!(agent, "  - name: pi-check\n    command: {program}\n    args: {check_args}\n")?;
+			write!(
+				agent,
 				"---\nUse the client's {TOOL_PREFIX} tools for workspace actions. The workspace is \
 				 managed by the client.\n"
-			));
-		} else {
-			agent.push_str("---\nThe workspace is managed by the client.\n");
+			)?;
 		}
 		let (agent_ready, agent_listed) = watch::channel(None);
 		fs::write(agents.join("pi-native-agy.md"), agent)?;

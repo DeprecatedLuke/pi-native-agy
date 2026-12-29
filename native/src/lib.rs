@@ -34,6 +34,8 @@ fn init() {
 			unsafe extern "C" {
 				fn atexit(cb: extern "C" fn()) -> std::ffi::c_int;
 			}
+			// SAFETY: this is C's atexit signature, and the callback is an
+			// `extern "C"` function that takes no arguments.
 			unsafe {
 				atexit(shutdown_all_engines);
 			}
@@ -62,7 +64,7 @@ type EngineKey = (PathBuf, Config, Vec<(String, String)>);
 struct EngineEntry {
 	weak:      Weak<Engine>,
 	/// Retain the shared Engine across transient Bun worker thread exits so
-	/// warm pooled ACP workers survive even when no NativeEngine wrapper is
+	/// warm pooled ACP workers survive even when no `NativeEngine` wrapper is
 	/// currently held (e.g. main thread uses a non-agy model while subagent
 	/// workers come and go).
 	retained:  Option<Arc<Engine>>,
@@ -86,7 +88,7 @@ fn normalize_env_for_key(env: &HashMap<String, String>) -> Vec<(String, String)>
 		match key.as_str() {
 			"PI_NATIVE_AGY_DEBUG" => match parse_boolish(value) {
 				// Debug is disabled by default when unset.
-				Some(false) => continue,
+				Some(false) => {},
 				Some(true) => pairs.push((key.clone(), "1".to_owned())),
 				None => pairs.push((key.clone(), value.trim().to_owned())),
 			},
@@ -190,6 +192,8 @@ impl Drop for NativeEngine {
 }
 
 #[napi]
+#[allow(clippy::unused_async, reason = "async keeps engine startup off the JS thread")]
+#[allow(clippy::implicit_hasher, reason = "napi exports cannot be generic")]
 pub async fn create_engine(
 	helper: String,
 	args: Vec<String>,
@@ -250,7 +254,7 @@ impl NativeEngine {
 		let task = self.runtime.spawn(async move {
 			let response = match method.as_str() {
 				"models" => engine.models().await,
-				"stream" => engine.turn(body.into()).await,
+				"stream" => engine.turn(body.into()),
 				"usage" => engine.usage().await,
 				_ => return,
 			};

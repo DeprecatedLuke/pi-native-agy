@@ -82,14 +82,14 @@ fn read_since_once(source: &Source, next: u32) -> Result<Vec<Wave>> {
 				"Invalid generation identity"
 			);
 			let tokens = Tokens {
-				input:            c.input,
-				output:           c.output,
-				cache_read:       c.cached,
-				cache_write:      c.written,
-				reasoning_tokens: c.thoughts,
+				input:       c.input,
+				output:      c.output,
+				cache_read:  c.cached,
+				cache_write: c.written,
+				reasoning:   c.thoughts,
 			};
 			ensure!(
-				tokens.reasoning_tokens <= tokens.output && tokens.total() <= 100_000_000,
+				tokens.reasoning <= tokens.output && tokens.total() <= 100_000_000,
 				"Unknown agy usage schema"
 			);
 			let session = c
@@ -302,7 +302,7 @@ impl Meter {
 	}
 
 	pub async fn begin(&mut self, source: Option<Source>, fresh: bool) {
-		self.source = source.clone();
+		self.source.clone_from(&source);
 		self.seen.clear();
 		self.rejected = false;
 		self.seed = false;

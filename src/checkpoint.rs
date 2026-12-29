@@ -1,5 +1,6 @@
 use std::{
 	collections::HashMap,
+	fmt::Write as _,
 	fs::{self, File},
 	io::{self, Read},
 	os::unix::fs::PermissionsExt,
@@ -24,12 +25,12 @@ use crate::{
 pub struct Options {
 	/// Persist completed conversation tips in this private directory. Off by
 	/// default.
-	#[arg(long)]
-	state_dir:       Option<PathBuf>,
-	#[arg(long, default_value_t = 86400)]
-	state_ttl_secs:  u64,
-	#[arg(long, default_value_t = 536870912)]
-	state_max_bytes: u64,
+	#[arg(long = "state-dir")]
+	dir:       Option<PathBuf>,
+	#[arg(long = "state-ttl-secs", default_value_t = 86400)]
+	ttl_secs:  u64,
+	#[arg(long = "state-max-bytes", default_value_t = 536870912)]
+	max_bytes: u64,
 }
 
 #[derive(Clone)]
@@ -93,7 +94,7 @@ pub struct CloneSource {
 }
 
 impl CloneSource {
-	pub fn live(source: Source, tip: Tip, dir: Arc<Scratch>) -> Self {
+	pub const fn live(source: Source, tip: Tip, dir: Arc<Scratch>) -> Self {
 		Self { source, tip, guard: CloneGuard::Live { _dir: dir } }
 	}
 
@@ -105,7 +106,7 @@ impl CloneSource {
 		}
 	}
 
-	pub fn is_live(&self) -> bool {
+	pub const fn is_live(&self) -> bool {
 		matches!(self.guard, CloneGuard::Live { .. })
 	}
 }
@@ -288,7 +289,7 @@ impl Store {
 		fixture: bool,
 		profile: Option<PathBuf>,
 	) -> Result<Option<Self>> {
-		let Some(root) = opts.state_dir else {
+		let Some(root) = opts.dir else {
 			return Ok(None);
 		};
 		private_dir(&root)?;
@@ -300,8 +301,8 @@ impl Store {
 		);
 		let store = Self {
 			root,
-			ttl: Duration::from_secs(opts.state_ttl_secs),
-			limit: opts.state_max_bytes,
+			ttl: Duration::from_secs(opts.ttl_secs),
+			limit: opts.max_bytes,
 			sandboxed,
 			fixture,
 			profile,
@@ -322,7 +323,7 @@ impl Store {
 		Ok(dir)
 	}
 
-	pub fn is_isolated(&self) -> bool {
+	pub const fn is_isolated(&self) -> bool {
 		self.sandboxed || self.fixture
 	}
 
@@ -386,14 +387,11 @@ impl Store {
 
 	fn key_dir(&self, key: Fingerprint) -> Option<PathBuf> {
 		let identity = digest(&(key, self.sandboxed, self.fixture)).ok()?;
-		Some(
-			self.root.join(
-				identity
-					.iter()
-					.map(|b| format!("{b:02x}"))
-					.collect::<String>(),
-			),
-		)
+		let mut name = String::with_capacity(2 * identity.len());
+		for b in identity {
+			let _ = write!(name, "{b:02x}");
+		}
+		Some(self.root.join(name))
 	}
 
 	pub async fn acquire(&self, key: Fingerprint) -> Option<Arc<Lease>> {
@@ -454,7 +452,7 @@ impl Store {
 				let lock = File::open(&dir).ok()?;
 				lock.try_lock().ok()?;
 				let (scratch, source, manifest) = store.stage_dir(&dir, None).ok()?;
-				let lease = Arc::new(Lease { store: store.clone(), dir, _lock: lock });
+				let lease = Arc::new(Lease { store, dir, _lock: lock });
 				(scratch, source, manifest, Some(lease))
 			};
 			if source
@@ -754,9 +752,9 @@ mod tests {
 		for (sandboxed, fixture) in [(true, true), (false, true), (false, false)] {
 			let state_root = tempfile::tempdir()?;
 			let opts = Options {
-				state_dir:       Some(state_root.path().to_owned()),
-				state_ttl_secs:  3600,
-				state_max_bytes: 64 * 1024 * 1024,
+				dir:       Some(state_root.path().to_owned()),
+				ttl_secs:  3600,
+				max_bytes: 64 * 1024 * 1024,
 			};
 			let (src_dir, source, tip) = fixture_source(3, 15, 3)?;
 			let profile = (!sandboxed && !fixture).then(|| src_dir.path().to_owned());
@@ -827,9 +825,9 @@ mod tests {
 		let (_root, source, tip) = fixture_source(3, 15, 3)?;
 		let store = Store::new(
 			Options {
-				state_dir:       Some(state_dir.path().to_owned()),
-				state_ttl_secs:  3600,
-				state_max_bytes: 64 * 1024 * 1024,
+				dir:       Some(state_dir.path().to_owned()),
+				ttl_secs:  3600,
+				max_bytes: 64 * 1024 * 1024,
 			},
 			false,
 			true,
@@ -907,11 +905,11 @@ mod tests {
 
 	#[test]
 	fn stop_snapshot_allows_multiple_independent_clones() -> Result<()> {
-		let (_root, source, tip) = fixture_source(4, 15, 3)?;
+		let (root, source, tip) = fixture_source(4, 15, 3)?;
 		let snap = Arc::new(StopSnapshot::capture([3u8; 32], &source, tip.clone())?);
 		// Even after the original source directory is removed, the snapshot
 		// remains readable.
-		drop(_root);
+		drop(root);
 		let clone_a = clone_to_scratch(&snap.source(), &snap.tip)?;
 		let clone_b = clone_to_scratch(&snap.source(), &snap.tip)?;
 		assert_ne!(clone_a.path(), clone_b.path());

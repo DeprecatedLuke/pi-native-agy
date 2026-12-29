@@ -39,14 +39,20 @@ pub struct Native<C> {
 }
 
 impl<C: Send + 'static> Native<C> {
+	#[allow(dead_code, reason = "only the agent suite runs without a model server")]
 	pub fn new(cloud: C, args: Vec<OsString>, env: HashMap<String, String>) -> Result<Self> {
+		Self::build(Arc::new(Mutex::new(cloud)), args, env, None)
+	}
+
+	fn build(
+		cloud: Arc<Mutex<C>>,
+		args: Vec<OsString>,
+		env: HashMap<String, String>,
+		upstream: Option<Upstream>,
+	) -> Result<Self> {
 		let config = Config::try_parse_from(std::iter::once(OsString::from("test")).chain(args))?;
 		let helper = env!("CARGO_BIN_EXE_pi-native-agy-mcp").into();
-		Ok(Self {
-			engine:    Engine::new(config, helper, env)?,
-			cloud:     Arc::new(Mutex::new(cloud)),
-			_upstream: None,
-		})
+		Ok(Self { engine: Engine::new(config, helper, env)?, cloud, _upstream: upstream })
 	}
 
 	pub async fn with_cloud(
@@ -67,28 +73,28 @@ impl<C: Send + 'static> Native<C> {
 			("TMPDIR".into(), path.to_owned()),
 			("PATH".into(), std::env::var("PATH").context("agy requires PATH")?),
 		]);
-		let mut host = Self::new(cloud, args, env)?;
-		let app = app.with_state(host.cloud.clone());
-		host._upstream = Some(Upstream {
+		let cloud = Arc::new(Mutex::new(cloud));
+		let app = app.with_state(cloud.clone());
+		let upstream = Upstream {
 			server: tokio::spawn(async move { axum::serve(listener, app).await.unwrap() }),
 			_home:  home,
-		});
-		Ok(host)
+		};
+		Self::build(cloud, args, env, Some(upstream))
 	}
 
 	pub async fn models(&self) -> Result<(StatusCode, Value)> {
 		json_response(timeout(TIMEOUT, self.engine.models()).await?).await
 	}
 
-	#[allow(dead_code)]
+	#[allow(dead_code, reason = "only the agent suite reads usage")]
 	pub async fn usage(&self) -> Result<(StatusCode, Value)> {
 		json_response(timeout(TIMEOUT, self.engine.usage()).await?).await
 	}
 
-	pub async fn send(&self, context: &Value, options: Value) -> Result<Response> {
+	pub fn send(&self, context: &Value, options: Value) -> Result<Response> {
 		let request = json!({"modelId":MODEL,"context":context,"options":options});
 		let body = serde_json::to_vec(&request)?.into();
-		Ok(timeout(TIMEOUT, self.engine.clone().turn(body)).await?)
+		Ok(self.engine.clone().turn(body))
 	}
 }
 

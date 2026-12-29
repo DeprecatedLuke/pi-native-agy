@@ -191,12 +191,12 @@ impl Fixture {
 }
 
 impl<C: Send + 'static> Native<C> {
-	async fn request(&self, context: &Value, mut options: Value) -> Result<Response> {
+	fn request(&self, context: &Value, mut options: Value) -> Result<Response> {
 		if options.get("sessionId").is_none() {
 			options["sessionId"] = json!("agent");
 		}
 		options["reasoning"] = json!("high");
-		self.send(context, options).await
+		self.send(context, options)
 	}
 
 	async fn turn(&self, context: &Value, reason: &str) -> Result<Value> {
@@ -209,7 +209,7 @@ impl<C: Send + 'static> Native<C> {
 		reason: &str,
 		options: Value,
 	) -> Result<Value> {
-		let mut events = common::events(self.request(context, options).await?).await?;
+		let mut events = common::events(self.request(context, options)?).await?;
 		let mut done = events.pop().context("missing terminal event")?;
 		let (kind, field) = if reason == "error" {
 			("error", "error")
@@ -395,7 +395,7 @@ async fn unsupported_controls_fail_before_generation_but_inert_options_pass() ->
 		("frequencyPenalty", json!(0.25)),
 		("stopSequences", json!(["END"])),
 	] {
-		let response = g.request(&context, json!({(name):value})).await?;
+		let response = g.request(&context, json!({(name):value}))?;
 		let (status, body) = common::json_response(response).await?;
 		assert_eq!(status, StatusCode::BAD_REQUEST, "{name}");
 		assert!(
@@ -1236,7 +1236,7 @@ async fn mcp_cancelled_after_lookup_forks_with_the_retained_call_and_result() ->
 	})
 	.await?;
 	let retained = with_lookup_result(&g, RECORD).await?;
-	abort_continuation(g.request(&retained, json!({})).await?, continuation).await?;
+	abort_continuation(g.request(&retained, json!({}))?, continuation).await?;
 	let done = g.turn(&follow_up(&retained, NEXT), "stop").await?;
 	assert_eq!(done["content"], json!([{"type":"text","text":"East depot."}]));
 
@@ -1320,7 +1320,7 @@ async fn check_handoff_recovery(outcome: Handoff) -> Result<()> {
 			assert!(message.contains("toolChoice=none"), "{message}");
 		},
 		Handoff::Cancelled => {
-			abort_continuation(g.request(&draft, none).await?, continuation).await?;
+			abort_continuation(g.request(&draft, none)?, continuation).await?;
 		},
 		Handoff::Omitted => {
 			let done = g.turn_with_options(&draft, "stop", none).await?;
@@ -1357,7 +1357,7 @@ async fn check_handoff_recovery(outcome: Handoff) -> Result<()> {
 	let resumed = &requests[recovery];
 	match outcome {
 		Handoff::Omitted => {
-			check_cold(warm, replay, &["Look up xyz.", &first_id, RECORD, ANSWER, NEXT])
+			check_cold(warm, replay, &["Look up xyz.", &first_id, RECORD, ANSWER, NEXT]);
 		},
 		Handoff::Failed | Handoff::Cancelled => {
 			check_native_fork(warm, replay, ANSWER);
@@ -3262,7 +3262,7 @@ async fn non_excerptable_lookup_result_steers_in_full_on_the_same_cascade() -> R
 	};
 	// Make worker.dir read-only so excerpt() cannot create result-*.log.
 	// Subdirectories (antigravity-cli/) remain writable for agy.
-	let _restore = RestorePermissions(worker_dir.clone());
+	let restore = RestorePermissions(worker_dir.clone());
 	fs::set_permissions(&worker_dir, fs::Permissions::from_mode(0o500))?;
 	let id = second_call["content"][0]["id"]
 		.as_str()
@@ -3274,7 +3274,7 @@ async fn non_excerptable_lookup_result_steers_in_full_on_the_same_cascade() -> R
 		.unwrap()
 		.extend([second_call, tool_result(&id, "lookup", &text)]);
 	let answer = g.turn(&context, "stop").await?;
-	drop(_restore);
+	drop(restore);
 	let requests = g.finish_session()?;
 	assert!(
 		requests.len() >= 3,
@@ -3620,7 +3620,7 @@ async fn client_abort_salvages_warm_worker_without_cold_replay() -> Result<()> {
 		.as_array_mut()
 		.unwrap()
 		.extend([first, json!({"role":"user","content":"Second question aborted."})]);
-	let response = g.request(&context, json!({})).await?;
+	let response = g.request(&context, json!({}))?;
 	assert_eq!(response.status(), StatusCode::OK);
 	let mut hold = timeout(Duration::from_secs(20), entered_rx.recv())
 		.await
@@ -3751,7 +3751,7 @@ async fn divergent_abort_without_state_dir_drops_worker_and_replays() -> Result<
 		.unwrap()
 		.extend([first, json!({"role":"user","content":"Divergent prompt."})]);
 
-	let response = g.request(&context, json!({})).await?;
+	let response = g.request(&context, json!({}))?;
 	assert_eq!(response.status(), StatusCode::OK);
 	let mut hold = timeout(Duration::from_secs(20), entered_rx.recv())
 		.await
@@ -5508,7 +5508,7 @@ async fn unspecified_effort_and_explicit_default_effort_reuse_warm_worker() -> R
 	})
 	.await?;
 	async fn send_turn(g: &Fixture, context: &Value, options: Value) -> Result<Value> {
-		let mut events = common::events(g.send(context, options).await?).await?;
+		let mut events = common::events(g.send(context, options)?).await?;
 		let done = events.pop().context("missing done event")?;
 		anyhow::ensure!(done["type"] == "done" && done["reason"] == "stop", "{done}");
 		Ok(done["message"].clone())

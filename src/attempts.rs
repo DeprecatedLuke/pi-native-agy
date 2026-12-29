@@ -217,11 +217,11 @@ pub async fn max_step(source: Source) -> Option<u64> {
 	.ok()?
 }
 
-fn is_generic_step(kind: u32) -> bool {
+const fn is_generic_step(kind: u32) -> bool {
 	!matches!(kind, STEP_USER_INPUT | STEP_PLANNER_RESPONSE | STEP_ERROR_MESSAGE)
 }
 
-fn is_uncommitted_tail_step(kind: u32, status: u32) -> bool {
+const fn is_uncommitted_tail_step(kind: u32, status: u32) -> bool {
 	kind == STEP_ERROR_MESSAGE
 		|| (kind == STEP_PLANNER_RESPONSE && matches!(status, STATUS_ERROR | STATUS_CANCELED))
 }
@@ -527,7 +527,7 @@ mod tests {
 			r#"{"type":"USER_INPUT","step_index":2,"status":"DONE"}"#,
 		])?;
 		let log_path = dir.path().join(path(&source.session.to_string())?);
-		let writer_path = log_path.clone();
+		let writer_path = log_path;
 		let writer = std::thread::spawn(move || {
 			std::thread::sleep(Duration::from_millis(25));
 			let mut f = fs::OpenOptions::new()

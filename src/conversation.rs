@@ -164,7 +164,7 @@ impl Source {
 					// data.
 					return Ok(db);
 				},
-				Err(err) if attempt < RETRY_DELAYS_MS.len() && is_transient_error(&err) => continue,
+				Err(err) if attempt < RETRY_DELAYS_MS.len() && is_transient_error(&err) => {},
 				Err(err) => return Err(err),
 			}
 		}
@@ -187,7 +187,7 @@ impl Source {
 				.and_then(|(_scratch, db)| operation(&db));
 			match result {
 				Ok(value) => return Ok(value),
-				Err(err) if attempt < RETRY_DELAYS_MS.len() && is_transient_error(&err) => continue,
+				Err(err) if attempt < RETRY_DELAYS_MS.len() && is_transient_error(&err) => {},
 				Err(err) => return Err(err),
 			}
 		}

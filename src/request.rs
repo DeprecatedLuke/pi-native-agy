@@ -121,7 +121,7 @@ fn response(result: &Value, call: &Value, vision: bool) -> Result<(Value, Option
 				if let Some(builder) = &mut shape {
 					builder.push_text(note)?;
 				}
-				texts.push(note.to_owned())
+				texts.push(note.to_owned());
 			} else {
 				if let Some(builder) = &mut shape {
 					builder.push_image(&item)?;

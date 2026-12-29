@@ -45,7 +45,7 @@ impl Launcher {
 		})
 	}
 
-	pub fn sandboxed(&self) -> bool {
+	pub const fn sandboxed(&self) -> bool {
 		!matches!(self, Self::Direct(_))
 	}
 
@@ -227,9 +227,10 @@ mod linux {
 		}
 		cmd.args(["--remount-ro", "/", "--", "/app/agy"]);
 
-		// After fork, use only allocation-free system calls. Clear
-		// CLOEXEC in this child alone, not in concurrent ACP workers. A
-		// nested bwrap also refuses capabilities inherited from the outer host.
+		// SAFETY: between fork and exec the closure only makes system calls and
+		// never allocates. It clears CLOEXEC in this child alone, not in
+		// concurrent ACP workers. A nested bwrap also refuses capabilities
+		// inherited from the outer host.
 		unsafe {
 			cmd.pre_exec(move || {
 				set_no_new_privs(true)?;

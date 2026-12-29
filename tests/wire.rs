@@ -4,6 +4,7 @@ mod common;
 
 use std::{
 	collections::VecDeque,
+	fmt::Write as _,
 	sync::{Arc, Mutex},
 	time::Duration,
 };
@@ -61,10 +62,10 @@ async fn cloud_code(State(cloud): State<Arc<Mutex<Cloud>>>, uri: Uri, body: Byte
 }
 
 fn sse(frames: &[Value]) -> Response {
-	let data: String = frames
-		.iter()
-		.map(|r| format!("data: {}\n\n", json!({"response":r})))
-		.collect();
+	let mut data = String::new();
+	for r in frames {
+		write!(data, "data: {}\n\n", json!({"response":r})).unwrap();
+	}
 	([(CONTENT_TYPE, "text/event-stream")], data).into_response()
 }
 
@@ -119,7 +120,7 @@ impl Fixture {
 	}
 
 	async fn events(&self, context: &Value, options: Value) -> Result<Vec<Value>> {
-		let events = common::events(self.send(context, options).await?).await?;
+		let events = common::events(self.send(context, options)?).await?;
 		// A consumer can also dispatch from a rolling snapshot or terminal block.
 		for event in events.iter().take_while(|e| e["type"] != "toolcall_start") {
 			for field in ["partial", "message", "error"] {

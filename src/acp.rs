@@ -33,14 +33,14 @@ enum ScratchBacking {
 
 pub struct Scratch {
 	backing: ScratchBacking,
-	_lease:  File,
+	lease:   File,
 }
 
 impl Drop for Scratch {
 	fn drop(&mut self) {
 		if let ScratchBacking::Stable { path, .. } = &self.backing {
-			let _ = clear_dir_fd(&self._lease);
-			if let (Ok(expected), Ok(current)) = (self._lease.metadata(), path.symlink_metadata())
+			let _ = clear_dir_fd(&self.lease);
+			if let (Ok(expected), Ok(current)) = (self.lease.metadata(), path.symlink_metadata())
 				&& current.is_dir()
 				&& current.dev() == expected.dev()
 				&& current.ino() == expected.ino()
@@ -129,7 +129,7 @@ impl Scratch {
 		let lease = File::open(dir.path())?;
 		lease.try_lock()?;
 		File::create_new(dir.path().join(".pi-native-agy"))?;
-		Ok(Self { backing: ScratchBacking::Temp(dir), _lease: lease })
+		Ok(Self { backing: ScratchBacking::Temp(dir), lease })
 	}
 
 	/// Deterministic worker directory derived from a checkpoint tag so
@@ -188,7 +188,7 @@ impl Scratch {
 					| rustix::fs::OFlags::CLOEXEC,
 				rustix::fs::Mode::from_raw_mode(0o600),
 			)?;
-			return Ok(Self { backing: ScratchBacking::Stable { path, tag }, _lease: lease });
+			return Ok(Self { backing: ScratchBacking::Stable { path, tag }, lease });
 		}
 		Self::new()
 	}
@@ -200,7 +200,7 @@ impl Scratch {
 		}
 	}
 
-	pub fn stable_tag(&self) -> Option<[u8; 32]> {
+	pub const fn stable_tag(&self) -> Option<[u8; 32]> {
 		match &self.backing {
 			ScratchBacking::Temp(_) => None,
 			ScratchBacking::Stable { tag, .. } => Some(*tag),
@@ -455,10 +455,10 @@ impl Worker {
 			} else {
 				self.rpc("session/new", params).await?
 			};
-			self.session = created["sessionId"]
+			created["sessionId"]
 				.as_str()
 				.context("Missing ACP sessionId")?
-				.to_owned();
+				.clone_into(&mut self.session);
 			if let Some(id) = parent {
 				ensure!(
 					self.session != id && uuid::Uuid::parse_str(&self.session).is_ok(),
@@ -583,7 +583,7 @@ impl Worker {
 					levels.sort_by_key(|s| EFFORTS.iter().position(|v| v == s));
 					let default = current
 						.as_deref()
-						.or(model["thinking"]["defaultLevel"].as_str())
+						.or_else(|| model["thinking"]["defaultLevel"].as_str())
 						.filter(|s| levels.iter().any(|v| v == s))
 						.unwrap_or(&levels[0]);
 					row["thinking"]["defaultLevel"] = json!(default);
@@ -637,7 +637,7 @@ fn select_model(models: &Value, model: &str, effort: &str) -> Option<String> {
 	Some(chosen.to_owned())
 }
 
-pub const PARKED_TTL: Duration = Duration::from_secs(30 * 60);
+pub const PARKED_TTL: Duration = Duration::from_mins(30);
 pub const DEFAULT_IDLE_TTL_SECS: u64 = 60 * 60;
 const MAX_IDLE_TTL_SECS: u64 = 365 * 24 * 60 * 60;
 const CAPACITY: usize = 12;
@@ -652,15 +652,15 @@ pub enum SessionClass {
 }
 
 impl SessionClass {
-	pub fn scoped(self) -> bool {
+	pub const fn scoped(self) -> bool {
 		matches!(self, Self::Primary | Self::Subagent)
 	}
 
-	pub fn primary(self) -> bool {
+	pub const fn primary(self) -> bool {
 		matches!(self, Self::Primary)
 	}
 
-	pub fn preserves_idle_ttl(self) -> bool {
+	pub const fn preserves_idle_ttl(self) -> bool {
 		!matches!(self, Self::Anonymous)
 	}
 }
@@ -679,13 +679,13 @@ impl EvictionMeta {
 	// Reclaim borrowed slots before cutting into the other class's share.
 	// Terminal yields yield to active waiting parents, and completed subagents
 	// yield to primary completed sessions.
-	fn class_priority(self, crowded_parked: bool) -> (bool, bool, bool, bool) {
+	const fn class_priority(self, crowded_parked: bool) -> (bool, bool, bool, bool) {
 		(self.scoped, self.parked != crowded_parked, !self.yielded, self.parked || self.primary)
 	}
 
 	// Within the lowest evictable class, evict smaller-context / shorter-history
 	// sessions before large warm sessions (ties broken FIFO by VecDeque order).
-	fn eviction_key(self, crowded_parked: bool) -> (bool, bool, bool, bool, u64, usize) {
+	const fn eviction_key(self, crowded_parked: bool) -> (bool, bool, bool, bool, u64, usize) {
 		let (scoped, share, active, primary) = self.class_priority(crowded_parked);
 		(scoped, share, active, primary, self.context_tokens, self.prefix_len)
 	}
@@ -817,8 +817,8 @@ impl ActiveTracker {
 			}
 			tokio::select! {
 				 biased;
-				 _ = &mut cancelled => return,
-				 _ = tokio::time::sleep(remaining) => return,
+				 () = &mut cancelled => return,
+				 () = tokio::time::sleep(remaining) => return,
 				 _ = done.wait_for(|&settled| settled) => {}
 			}
 		}
@@ -1024,7 +1024,7 @@ impl Pool {
 		Some(q.remove(i)?.worker)
 	}
 
-	fn worker_ttl(&self, class: SessionClass, parked: bool, mcp_in_flight: bool) -> Duration {
+	const fn worker_ttl(&self, class: SessionClass, parked: bool, mcp_in_flight: bool) -> Duration {
 		worker_ttl_for(self.idle_ttl, class, parked, mcp_in_flight)
 	}
 
@@ -1083,7 +1083,7 @@ impl Pool {
 		q.push_back(entry);
 	}
 
-	pub fn sandboxed(&self) -> bool {
+	pub const fn sandboxed(&self) -> bool {
 		self.launcher.sandboxed()
 	}
 
@@ -1158,7 +1158,7 @@ impl Pool {
 	}
 }
 
-fn worker_ttl_for(
+const fn worker_ttl_for(
 	idle_ttl: Duration,
 	class: SessionClass,
 	parked: bool,
@@ -1383,7 +1383,7 @@ mod tests {
 		assert!(!SessionClass::Anonymous.scoped());
 		assert!(!SessionClass::Anonymous.preserves_idle_ttl());
 
-		let custom = Duration::from_secs(2400);
+		let custom = Duration::from_mins(40);
 		assert_eq!(worker_ttl_for(custom, SessionClass::SideConversation, false, false), custom);
 		assert_eq!(worker_ttl_for(custom, SessionClass::SideConversation, true, false), PARKED_TTL);
 		assert_eq!(

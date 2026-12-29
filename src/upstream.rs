@@ -1,6 +1,9 @@
 //! Low-level wire regression harness. This module is not compiled in release
 //! builds. It can only address a loopback fixture and has no credentials.
-use std::time::{Duration, SystemTime};
+use std::{
+	fmt::Write as _,
+	time::{Duration, SystemTime},
+};
 
 use anyhow::{Context, Result, ensure};
 use axum::body::Bytes;
@@ -25,14 +28,13 @@ pub async fn fixture(
 	explicit_effort: bool,
 ) -> Result<(Client, Route)> {
 	let key = Sha256::digest(serde_json::to_vec(&(session, model, effort))?).into();
-	let worker = match pool.take(key, |_| true) {
-		Some(w) => w,
-		None => {
-			let mut w = Worker::launch(pool, None, String::new())?;
-			tokio::time::timeout(Duration::from_secs(60), w.configure(model, effort, explicit_effort))
-				.await??;
-			w
-		},
+	let worker = if let Some(w) = pool.take(key, |_| true) {
+		w
+	} else {
+		let mut w = Worker::launch(pool, None, String::new())?;
+		tokio::time::timeout(Duration::from_secs(60), w.configure(model, effort, explicit_effort))
+			.await??;
+		w
 	};
 	body["labels"] = serde_json::json!({"cascade_id":worker.session});
 	if !session.is_empty() {
@@ -92,7 +94,7 @@ pub fn error(status: StatusCode, data: &Value, delay: Option<u64>) -> anyhow::Er
 		msg.to_owned()
 	};
 	if let Some(ms) = delay.max(detail) {
-		text.push_str(&format!(" retry-after-ms={ms}"));
+		let _ = write!(text, " retry-after-ms={ms}");
 	}
 	anyhow::anyhow!("agy {code}: {text}").context(status)
 }

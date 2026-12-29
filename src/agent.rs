@@ -106,7 +106,7 @@ impl From<Tip> for State {
 }
 
 impl State {
-	pub fn parked(&self) -> bool {
+	pub const fn parked(&self) -> bool {
 		self.pending.is_some()
 	}
 
@@ -143,11 +143,11 @@ impl State {
 		self.occupied.unwrap_or(0)
 	}
 
-	pub fn prefix_len(&self) -> usize {
+	pub const fn prefix_len(&self) -> usize {
 		self.prefix.len()
 	}
 
-	pub fn unanswered_user(&self) -> bool {
+	pub const fn unanswered_user(&self) -> bool {
 		self.unanswered_user
 	}
 
@@ -889,8 +889,8 @@ impl Worker {
 			let line = tokio::select! {
 				 // Read ready ACP announcements before an already-queued MCP call.
 				 biased;
-				 _ = turn.cancelled() => return Ok(DriveOutcome::Cancelled),
-				 _ = sleep_until(idle) => {
+				 () = turn.cancelled() => return Ok(DriveOutcome::Cancelled),
+				 () = sleep_until(idle) => {
 					  return Err(DriveError::InFlight(
 							anyhow::anyhow!("Timed out waiting for agy")
 								 .context(StatusCode::GATEWAY_TIMEOUT),
@@ -912,7 +912,7 @@ impl Worker {
 					  let cancel = turn.cancel_handle();
 					  let parked = tokio::select! {
 							biased;
-							_ = cancel.closed() => return Err(DriveError::Fatal(anyhow::anyhow!("Client disconnected during tool dispatch"))),
+							() = cancel.closed() => return Err(DriveError::Fatal(anyhow::anyhow!("Client disconnected during tool dispatch"))),
 							result = self.park(tool, Hold::Mcp(call), &mut output, turn) => result.map_err(DriveError::Fatal)?,
 					  };
 					  if parked {
@@ -920,7 +920,7 @@ impl Worker {
 					  }
 					  continue;
 				 }
-				 _ = sleep_until(probe), if !self.state.answered.is_empty() && self.state.announced.is_empty() => {
+				 () = sleep_until(probe), if !self.state.answered.is_empty() && self.state.announced.is_empty() => {
 					  // The transcript can land before the corresponding ACP
 					  // frame. Require the same stalled step on two probes.
 					  let observed = self.unannounced_call().await;
@@ -1189,7 +1189,7 @@ impl CloneSetup<'_> {
 		&self,
 		store: &checkpoint::Store,
 		dir: PathBuf,
-		matches: &impl Fn(&State) -> bool,
+		matches: &(impl Fn(&State) -> bool + Sync),
 	) -> Option<Worker> {
 		let (scratch, tip) = store.restore_fork(dir, self.fork_key).await?;
 		if !matches(&State::from(tip.clone())) {
@@ -1375,6 +1375,7 @@ pub async fn run(
 	// Declared before `worker` so Rust drops `worker` (releasing any Lease lock
 	// or finishing `pool.put`) before notifying waiters blocked in
 	// `wait_cancelling`.
+	#[expect(clippy::collection_is_never_read, reason = "guard, held until this function returns")]
 	let mut _active = None;
 	// Keeping a warm worker's full MCP menu across toolChoice="none" or a named
 	// choice preserves the prompt prefix without menu churn. The prompt states
@@ -1595,7 +1596,7 @@ pub async fn run(
 		};
 		tokio::select! {
 			 biased;
-			 _ = turn.cancelled() => return Ok(()),
+			 () = turn.cancelled() => return Ok(()),
 			 res = load_worker => res?,
 		}
 	};
@@ -1612,7 +1613,7 @@ pub async fn run(
 		let bridge = worker.bridge.as_mut().context("Missing MCP bridge")?;
 		tokio::select! {
 			 biased;
-			 _ = turn.cancelled() => return Ok(()),
+			 () = turn.cancelled() => return Ok(()),
 			 res = bridge.expand(expanded) => res?,
 		}
 		if let Some(store) = store
@@ -1708,7 +1709,7 @@ pub async fn run(
 		let output = prompt::mcp_reply(reply, worker.dir.path())?;
 		let call = tokio::select! {
 			 biased;
-			 _ = turn.cancelled() => return Ok(()),
+			 () = turn.cancelled() => return Ok(()),
 			 res = worker.obtain_call(&pending.tool, pending.hold) => res?,
 		};
 		let steer = if output.is_some() { &tail[1..] } else { tail };
@@ -1726,7 +1727,7 @@ pub async fn run(
 			let step = timeout(Duration::from_secs(45), worker.steer(blocks, turn));
 			tokio::select! {
 				 biased;
-				 _ = cancel.closed() => return Ok(()),
+				 () = cancel.closed() => return Ok(()),
 				 res = step => res.context("agy steering timed out")??,
 			}
 		}
@@ -1830,7 +1831,7 @@ pub async fn run(
 			}
 			tokio::select! {
 				 biased;
-				 _ = turn.cancelled() => return Ok(()),
+				 () = turn.cancelled() => return Ok(()),
 				 res = worker.begin_prompt(blocks) => res?,
 			}
 			match worker
@@ -2141,7 +2142,7 @@ mod tests {
 
 		// Retry with an aborted/error assistant stub in history is accepted
 		// (request.rs drops it).
-		let mut with_aborted = initial.clone();
+		let mut with_aborted = initial;
 		with_aborted.as_array_mut().unwrap().push(json!({
 			 "role": "assistant",
 			 "content": [{"type": "text", "text": "partial"}],

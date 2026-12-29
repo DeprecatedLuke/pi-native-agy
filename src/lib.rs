@@ -123,7 +123,7 @@ impl Engine {
 		}
 	}
 
-	pub async fn turn(self: Arc<Self>, body: Bytes) -> Response {
+	pub fn turn(self: Arc<Self>, body: Bytes) -> Response {
 		if body.len() > MAX_BODY {
 			return error(StatusCode::PAYLOAD_TOO_LARGE, "Request exceeds 128 MiB");
 		}

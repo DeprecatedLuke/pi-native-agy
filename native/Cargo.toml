@@ -16,5 +16,8 @@ pi-native-agy = { path = ".." }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 tokio-stream = "0.1"
 
+[lints]
+workspace = true
+
 [build-dependencies]
 napi-build = "2"
