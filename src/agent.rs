@@ -633,7 +633,7 @@ impl Worker {
             return true;
         }
         let Some(root) = self.profile.clone() else {
-            return false;
+            return true;
         };
         let Ok(path) = attempts::path(&self.session) else {
             return true;
