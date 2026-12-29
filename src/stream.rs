@@ -499,8 +499,16 @@ pub async fn run(pool: &Pool, model: Value, input: Input, session: String, tx: &
             return tokio::select! {
                 _ = tx.closed() => Ok(()),
                 res = async {
-                    let (client, route) =
-                        upstream::fixture(pool, port, &session, id, input.body, &input.effort).await?;
+                    let (client, route) = upstream::fixture(
+                        pool,
+                        port,
+                        &session,
+                        id,
+                        input.body,
+                        &input.effort,
+                        input.effort_explicit,
+                    )
+                    .await?;
                     turn.generate(&client, route, input.accept_empty).await
                 } => res,
             };

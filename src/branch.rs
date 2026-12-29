@@ -108,6 +108,7 @@ impl Point {
         instructions: &str,
         model: &str,
         effort: &str,
+        explicit_effort: bool,
     ) -> Result<Worker> {
         let dir = self.clone().materialize().await?;
         let mut worker = Worker::spawn(
@@ -117,7 +118,11 @@ impl Point {
             dir,
             Some(self.tip.session.clone()),
         )?;
-        tokio::time::timeout(Duration::from_secs(60), worker.configure(model, effort)).await??;
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            worker.configure(model, effort, explicit_effort),
+        )
+        .await??;
         // A session ID alone is not proof that history was cloned. agy
         // cancels the fork's copy of any outstanding permission (status 6).
         // Check before sending a suffix, while cold fallback is still safe.
@@ -140,6 +145,13 @@ impl Cache {
     pub fn prune(&self) {
         let now = Instant::now();
         self.0.lock().unwrap().retain(|p| p.until > now);
+    }
+
+    pub fn has_live(&self) -> bool {
+        let now = Instant::now();
+        let mut points = self.0.lock().unwrap();
+        points.retain(|p| p.until > now);
+        !points.is_empty()
     }
 
     pub fn get(&self, key: Fingerprint) -> Option<Arc<Point>> {

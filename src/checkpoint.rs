@@ -18,7 +18,7 @@ use std::{
 };
 use uuid::Uuid;
 
-#[derive(clap::Args)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, clap::Args)]
 pub struct Options {
     /// Persist completed conversation tips in this private directory. Off by default.
     #[arg(long)]
@@ -60,6 +60,8 @@ pub struct Tip {
 #[derive(Serialize, Deserialize)]
 struct Manifest {
     owner: String,
+    #[serde(default)]
+    cwd_tag: Option<Fingerprint>,
     tip: Tip,
     native: Fingerprint,
     files: Option<(Fingerprint, Fingerprint)>,
@@ -319,7 +321,12 @@ impl Store {
             session.to_string() == manifest.tip.session && !manifest.tip.prefix.is_empty(),
             "Invalid checkpoint"
         );
-        let scratch = Scratch::new()?;
+        // Outside the sandbox, restore into the directory the session was created in.
+        let scratch = if self.sandboxed {
+            Scratch::new()?
+        } else {
+            Scratch::stable(manifest.cwd_tag.unwrap_or_else(|| cwd_tag(dir)))?
+        };
         let private = self.is_isolated();
         let root = if private {
             scratch.path().to_owned()
@@ -352,7 +359,15 @@ impl Store {
     }
 }
 
+fn cwd_tag(dir: &Path) -> Fingerprint {
+    Sha256::digest(dir.as_os_str().as_encoded_bytes()).into()
+}
+
 impl Lease {
+    pub fn cwd_tag(&self) -> Fingerprint {
+        cwd_tag(&self.dir)
+    }
+
     fn owner(&self) -> String {
         self.dir.file_name().unwrap().to_string_lossy().into_owned()
     }
@@ -374,15 +389,16 @@ impl Lease {
         Ok((dir, manifest.tip))
     }
 
-    pub async fn save(self: &Arc<Self>, source: Source, tip: Tip) {
+    pub async fn save(self: &Arc<Self>, source: Source, tip: Tip, cwd_tag: Option<Fingerprint>) {
         let lease = self.clone();
-        let result = tokio::task::spawn_blocking(move || lease.snapshot(source, tip)).await;
+        let result =
+            tokio::task::spawn_blocking(move || lease.snapshot(source, tip, cwd_tag)).await;
         if let Ok(Err(err)) = result {
             eprintln!("pi-native-agy: could not save conversation: {err}");
         }
     }
 
-    fn snapshot(&self, source: Source, tip: Tip) -> Result<()> {
+    fn snapshot(&self, source: Source, tip: Tip, cwd_tag: Option<Fingerprint>) -> Result<()> {
         let tmp = tempfile::Builder::new()
             .prefix("saving-")
             .tempdir_in(&self.dir)?;
@@ -410,6 +426,7 @@ impl Lease {
         };
         let manifest = Manifest {
             owner: self.owner(),
+            cwd_tag,
             tip,
             native,
             files,
@@ -500,7 +517,7 @@ mod tests {
 
             // Persist a valid tip while holding the lease.
             let lease = store.acquire(key).await.expect("acquire lease");
-            lease.save(source, tip.clone()).await;
+            lease.save(source, tip.clone(), None).await;
 
             // peek_key succeeds even while the lease is held.
             let peeked = store.peek_key(key).await.expect("peek saved tip");
@@ -548,6 +565,53 @@ mod tests {
                 assert_eq!(reloaded.session, tip.session);
             }
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unsandboxed_checkpoint_restore_uses_deterministic_cwd() -> Result<()> {
+        let state_dir = tempfile::tempdir()?;
+        let (_root, source, tip) = fixture_source(3, 15, 3)?;
+        let store = Store::new(
+            Options {
+                state_dir: Some(state_dir.path().to_owned()),
+                state_ttl_secs: 3600,
+                state_max_bytes: 64 * 1024 * 1024,
+            },
+            false,
+            true,
+            None,
+        )?
+        .expect("store enabled");
+        let key = [0x99u8; 32];
+        let filtered_key = [0x77u8; 32];
+        let filtered_lease = store.acquire(filtered_key).await.expect("filtered lease");
+        let filtered_tag = filtered_lease.cwd_tag();
+        let expected_path = {
+            let initial = Scratch::stable(filtered_tag)?;
+            assert_eq!(initial.stable_tag(), Some(filtered_tag));
+            initial.path().to_owned()
+        };
+        drop(filtered_lease);
+
+        // Simulate cold forced toolChoice expanding to full_key before save:
+        // the persisted cwd_tag keeps restore on the original session/new cwd.
+        let lease = store.acquire(key).await.expect("expanded full lease");
+        assert_ne!(lease.cwd_tag(), filtered_tag);
+        lease.save(source, tip, Some(filtered_tag)).await;
+        drop(lease);
+
+        let lease1 = store.acquire(key).await.expect("first restore lease");
+        let (scratch1, _tip1) = lease1.load().await.expect("first restore");
+        assert_eq!(scratch1.path(), expected_path);
+        drop(scratch1);
+        drop(lease1);
+
+        let lease2 = store.acquire(key).await.expect("second restore lease");
+        let (scratch2, _tip2) = lease2.load().await.expect("second restore");
+        assert_eq!(scratch2.path(), expected_path);
+        drop(scratch2);
+        drop(lease2);
         Ok(())
     }
 }

@@ -163,6 +163,22 @@ impl Fixture {
         Self::with_cloud(cloud, app, "--acp-fixture-port", args).await
     }
 
+    async fn start_with_sandbox(
+        sandbox: bool,
+        mut args: Vec<OsString>,
+        reply: impl Fn(usize) -> Response + Send + 'static,
+    ) -> Result<Self> {
+        args.push(format!("--sandbox={}", usize::from(sandbox)).into());
+        let cloud = Cloud {
+            flags: &[AGENT, MCP],
+            requests: Vec::new(),
+            oauth_token: None,
+            reply: Box::new(reply),
+        };
+        let app = Router::new().fallback(post(cloud_code));
+        Self::with_cloud(cloud, app, "--acp-fixture-port", args).await
+    }
+
     fn oauth_token(&self) -> Result<String> {
         self.cloud
             .lock()
@@ -4410,4 +4426,263 @@ esac
         }
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn mcp_permuted_schema_arrays_reuse_warm_worker_without_replay() -> Result<()> {
+    let g = Fixture::start(|n| match n {
+        1 => text_response("First turn done."),
+        _ => text_response("Second turn done."),
+    })
+    .await?;
+    let schema_a = json!({
+        "type": "object",
+        "required": ["mode", "key"],
+        "properties": {
+            "key": {"type": "string"},
+            "mode": {"type": "string", "enum": ["fast", "full"]},
+            "filter": {
+                "anyOf": [
+                    {"type": "string"},
+                    {"type": "integer"}
+                ]
+            },
+            "selector": {
+                "oneOf": [
+                    {"type": "boolean"},
+                    {"type": "number"}
+                ]
+            }
+        }
+    });
+    let schema_b = json!({
+        "type": "object",
+        "required": ["key", "mode", "key"],
+        "properties": {
+            "selector": {
+                "oneOf": [
+                    {"type": "number"},
+                    {"type": "boolean"}
+                ]
+            },
+            "filter": {
+                "anyOf": [
+                    {"type": "integer"},
+                    {"type": "string"}
+                ]
+            },
+            "mode": {"enum": ["full", "fast"], "type": "string"},
+            "key": {"type": "string"}
+        }
+    });
+    let mut context = json!({
+        "tools": [{"name": "query", "description": "Query records.", "parameters": schema_a}],
+        "messages": [{"role": "user", "content": "First question."}]
+    });
+    let first = g.turn(&context, "stop").await?;
+    context["tools"][0]["parameters"] = schema_b;
+    context["messages"].as_array_mut().unwrap().extend([
+        first,
+        json!({"role": "user", "content": "Second question."}),
+    ]);
+    let second = g.turn(&context, "stop").await?;
+    assert_eq!(second["content"][0]["text"], "Second turn done.");
+    let requests = g.finish_session()?;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(prompt(&requests[1]), Some("Second question."));
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_warm_forced_tool_choice_reuses_full_menu_and_rejects_disallowed_tool() -> Result<()> {
+    let g = Fixture::start(|n| match n {
+        1 => text_response("Ready."),
+        2 => lookup("call-forced", "STOP"),
+        3 => text_response("Lookup complete."),
+        4 => finished(
+            "STOP",
+            &[json!({"functionCall":{
+                "id": "call-read",
+                "name": "mcp_ide-tools_read_file",
+                "args": {"AbsolutePath": "/repo/a.rs", "toolSummary": "Read file"}
+            }})],
+        ),
+        5 => text_response("Read complete."),
+        // Disobey forced toolChoice=lookup by attempting read_file.
+        6 => finished(
+            "STOP",
+            &[json!({"functionCall":{
+                "id": "call-disallowed",
+                "name": "mcp_ide-tools_read_file",
+                "args": {"AbsolutePath": "/repo/secret.rs", "toolSummary": "Disallowed read"}
+            }})],
+        ),
+        _ => text_response("Unexpected."),
+    })
+    .await?;
+
+    let read = client_tool("read", json!({"path": {"type": "string"}}), &["path"]);
+    let mut context = lookup_context();
+    context["tools"].as_array_mut().unwrap().push(read);
+    context["messages"] = json!([{"role": "user", "content": "Warm up under auto."}]);
+
+    let auto = json!({"toolChoice": "auto"});
+    let force_lookup = json!({"toolChoice": {"type": "tool", "name": "lookup"}});
+
+    // Turn 1 (auto): establishes warm full-menu worker.
+    let t1 = g.turn_with_options(&context, "stop", auto.clone()).await?;
+    assert_eq!(t1["content"][0]["text"], "Ready.");
+
+    // Turn 2 (forced lookup): reuses the warm full-menu worker without replay or menu filtering.
+    context["messages"]
+        .as_array_mut()
+        .unwrap()
+        .extend([t1, json!({"role": "user", "content": "Force lookup xyz."})]);
+    let t2 = g
+        .turn_with_options(&context, "toolUse", force_lookup.clone())
+        .await?;
+    answer_tool(
+        &mut context,
+        t2,
+        "lookup",
+        &json!({"key": "xyz"}),
+        "shipment 42",
+    )?;
+
+    // Turn 3 (auto): resumes the parked full-menu worker seamlessly.
+    let t3 = g.turn_with_options(&context, "stop", auto.clone()).await?;
+    assert_eq!(t3["content"][0]["text"], "Lookup complete.");
+
+    // Turn 4 (auto): full menu is still available without notifications/tools/list_changed.
+    context["messages"]
+        .as_array_mut()
+        .unwrap()
+        .extend([t3, json!({"role": "user", "content": "Now read a.rs."})]);
+    let t4 = g
+        .turn_with_options(&context, "toolUse", auto.clone())
+        .await?;
+    answer_tool(
+        &mut context,
+        t4,
+        "read",
+        &json!({"path": "/repo/a.rs"}),
+        "fn main() {}",
+    )?;
+    let t5 = g.turn_with_options(&context, "stop", auto).await?;
+    assert_eq!(t5["content"][0]["text"], "Read complete.");
+
+    // Turn 5 (forced lookup): unauthorized tool attempt is rejected pre-dispatch.
+    context["messages"].as_array_mut().unwrap().extend([
+        t5,
+        json!({"role": "user", "content": "Force lookup again."}),
+    ]);
+    let err = g.turn_with_options(&context, "error", force_lookup).await?;
+    assert_eq!(err["content"], json!([]), "disallowed tool reached omp");
+
+    let requests = g.finish_session()?;
+    assert_eq!(requests.len(), 6);
+    let initial_decls: Vec<_> = client_declarations(&requests[0])
+        .map(|d| d["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(initial_decls.contains(&"mcp_ide-tools_lookup".to_owned()));
+    assert!(initial_decls.contains(&"mcp_ide-tools_read_file".to_owned()));
+    for (idx, req) in requests.iter().enumerate() {
+        let decls: Vec<_> = client_declarations(req)
+            .map(|d| d["name"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(decls, initial_decls, "tool menu drifted at request {idx}");
+    }
+    let forced_prompt = prompt(&requests[1]).context("missing forced turn prompt")?;
+    assert!(forced_prompt.contains("Force lookup xyz."));
+    assert!(forced_prompt.contains("mcp_ide-tools_lookup"));
+    assert!(!forced_prompt.contains("Warm up under auto."));
+    assert_eq!(prompt(&requests[3]), Some("Now read a.rs."));
+    Ok(())
+}
+
+#[tokio::test]
+async fn unspecified_effort_and_explicit_default_effort_reuse_warm_worker() -> Result<()> {
+    let g = Fixture::start(|n| match n {
+        1 => text_response("Answer 1."),
+        2 => text_response("Answer 2."),
+        _ => text_response("Answer 3."),
+    })
+    .await?;
+    async fn send_turn(g: &Fixture, context: &Value, options: Value) -> Result<Value> {
+        let mut events = common::events(g.send(context, options).await?).await?;
+        let done = events.pop().context("missing done event")?;
+        anyhow::ensure!(done["type"] == "done" && done["reason"] == "stop", "{done}");
+        Ok(done["message"].clone())
+    }
+
+    let mut context = json!({"messages": [{"role": "user", "content": "Turn one."}]});
+    let a1 = send_turn(&g, &context, json!({"sessionId": "effort-norm"})).await?;
+    context["messages"]
+        .as_array_mut()
+        .unwrap()
+        .extend([a1, json!({"role": "user", "content": "Turn two."})]);
+    let a2 = send_turn(
+        &g,
+        &context,
+        json!({"sessionId": "effort-norm", "reasoning": "high"}),
+    )
+    .await?;
+    context["messages"]
+        .as_array_mut()
+        .unwrap()
+        .extend([a2, json!({"role": "user", "content": "Turn three."})]);
+    let a3 = send_turn(&g, &context, json!({"sessionId": "effort-norm"})).await?;
+    assert_eq!(a3["content"][0]["text"], "Answer 3.");
+
+    let requests = g.finish_session()?;
+    assert_eq!(requests.len(), 3);
+    assert_eq!(prompt(&requests[1]), Some("Turn two."));
+    assert_eq!(prompt(&requests[2]), Some("Turn three."));
+    Ok(())
+}
+
+#[tokio::test]
+async fn unsandboxed_checkpoint_restore_preserves_stable_session_and_cwd() -> Result<()> {
+    let state = tempfile::tempdir()?;
+    let state_args = || vec!["--state-dir".into(), state.path().into()];
+    let mut context = json!({"messages": [{"role": "user", "content": "Start unsandboxed tip."}]});
+
+    let g1 = Fixture::start_with_sandbox(false, state_args(), |_| text_response("Turn 1 saved."))
+        .await?;
+    let a1 = g1
+        .turn_with_options(&context, "stop", json!({"sessionId": "unsandboxed-cwd"}))
+        .await?;
+    let req1 = g1.finish().pop().context("missing request 1")?;
+
+    context["messages"].as_array_mut().unwrap().extend([
+        a1,
+        json!({"role": "user", "content": "Restore unsandboxed tip."}),
+    ]);
+    let g2 =
+        Fixture::start_with_sandbox(false, state_args(), |_| text_response("Turn 2 restored."))
+            .await?;
+    let a2 = g2
+        .turn_with_options(&context, "stop", json!({"sessionId": "unsandboxed-cwd"}))
+        .await?;
+    assert_eq!(a2["content"][0]["text"], "Turn 2 restored.");
+    let req2 = g2.finish().pop().context("missing request 2")?;
+
+    assert_eq!(req1["labels"]["cascade_id"], req2["labels"]["cascade_id"]);
+    assert_eq!(
+        user_inputs(&req2),
+        ["Start unsandboxed tip.", "Restore unsandboxed tip."]
+    );
+    let extract_worker_dir = |req: &Value| -> Option<String> {
+        let text = req.to_string();
+        let start = text.find("/s-")?;
+        let tail = &text[start + 1..];
+        let end = tail
+            .find(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+            .unwrap_or(tail.len());
+        Some(tail[..end].to_owned())
+    };
+    if let (Some(d1), Some(d2)) = (extract_worker_dir(&req1), extract_worker_dir(&req2)) {
+        assert_eq!(d1, d2, "unsandboxed ACP cwd drifted across restore");
+    }
+    Ok(())
 }

@@ -24,40 +24,106 @@ use tokio::{
     time::{Instant, timeout},
 };
 
+enum ScratchBacking {
+    Temp(TempDir),
+    Stable { path: PathBuf, tag: [u8; 32] },
+}
+
 pub struct Scratch {
-    dir: TempDir,
+    backing: ScratchBacking,
     _lease: File,
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if let ScratchBacking::Stable { path, .. } = &self.backing {
+            let _ = clear_dir_fd(&self._lease);
+            if let (Ok(expected), Ok(current)) = (self._lease.metadata(), path.symlink_metadata())
+                && current.is_dir()
+                && current.dev() == expected.dev()
+                && current.ino() == expected.ino()
+            {
+                let _ = fs::remove_dir(path);
+            }
+        }
+    }
+}
+
+fn clear_dir_fd(dir_fd: &impl std::os::fd::AsFd) -> Result<()> {
+    use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, openat, statat, unlinkat};
+    let iter_fd = openat(
+        dir_fd,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let mut names = Vec::new();
+    for entry in Dir::read_from(&iter_fd)? {
+        let entry = entry?;
+        let name = entry.file_name().to_owned();
+        let bytes = name.as_bytes();
+        if bytes != b"." && bytes != b".." {
+            names.push(name);
+        }
+    }
+    for name in names {
+        let stat = match statat(dir_fd, &name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(rustix::io::Errno::NOENT) => continue,
+            Err(err) => return Err(err.into()),
+        };
+        if FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
+            let child = openat(
+                dir_fd,
+                &name,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?;
+            clear_dir_fd(&child)?;
+            unlinkat(dir_fd, &name, AtFlags::REMOVEDIR)?;
+        } else {
+            unlinkat(dir_fd, &name, AtFlags::empty())?;
+        }
+    }
+    Ok(())
+}
+
+fn scratch_root() -> Result<(u32, PathBuf)> {
+    let uid = rustix::process::geteuid().as_raw();
+    let root = std::env::temp_dir().join(format!("pna-{uid}"));
+    crate::conversation::private_dir(&root)?;
+    let meta = root.symlink_metadata()?;
+    ensure!(
+        meta.uid() == uid && meta.mode() & 0o077 == 0,
+        "Expected a private worker directory at {}",
+        root.display()
+    );
+    // RPC clients can terminate Bun without running exit handlers. Only
+    // recover marked workers whose owner no longer holds the directory lock.
+    static SWEEP: Once = Once::new();
+    SWEEP.call_once(|| {
+        if let Ok(entries) = fs::read_dir(&root) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let name = entry.file_name();
+                let bytes = name.as_encoded_bytes();
+                if (bytes.starts_with(b"w-") || bytes.starts_with(b"s-"))
+                    && entry.file_type().is_ok_and(|ty| ty.is_dir())
+                    && path.join(".pi-native-agy").is_file()
+                    && let Ok(lease) = File::open(&path)
+                    && lease.try_lock().is_ok()
+                {
+                    let _ = fs::remove_dir_all(path);
+                }
+            }
+        }
+    });
+    Ok((uid, root))
 }
 
 impl Scratch {
     pub fn new() -> Result<Self> {
-        let uid = rustix::process::geteuid().as_raw();
-        let root = std::env::temp_dir().join(format!("pna-{uid}"));
-        crate::conversation::private_dir(&root)?;
-        let meta = root.symlink_metadata()?;
-        ensure!(
-            meta.uid() == uid && meta.mode() & 0o077 == 0,
-            "Expected a private worker directory at {}",
-            root.display()
-        );
-        // RPC clients can terminate Bun without running exit handlers. Only
-        // recover marked workers whose owner no longer holds the directory lock.
-        static SWEEP: Once = Once::new();
-        SWEEP.call_once(|| {
-            if let Ok(entries) = fs::read_dir(&root) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if entry.file_name().as_encoded_bytes().starts_with(b"w-")
-                        && entry.file_type().is_ok_and(|ty| ty.is_dir())
-                        && path.join(".pi-native-agy").is_file()
-                        && let Ok(lease) = File::open(&path)
-                        && lease.try_lock().is_ok()
-                    {
-                        let _ = fs::remove_dir_all(path);
-                    }
-                }
-            }
-        });
+        let (_, root) = scratch_root()?;
         let dir = tempfile::Builder::new()
             .prefix("w-")
             .permissions(fs::Permissions::from_mode(0o700))
@@ -65,11 +131,88 @@ impl Scratch {
         let lease = File::open(dir.path())?;
         lease.try_lock()?;
         File::create_new(dir.path().join(".pi-native-agy"))?;
-        Ok(Self { dir, _lease: lease })
+        Ok(Self {
+            backing: ScratchBacking::Temp(dir),
+            _lease: lease,
+        })
+    }
+
+    /// Deterministic worker directory derived from a checkpoint tag so
+    /// unsandboxed ACP `session/new` and `session/load` keep a stable `cwd`.
+    /// Falls back to a fresh random directory if another live worker already
+    /// holds the lock on this slot.
+    pub fn stable(tag: [u8; 32]) -> Result<Self> {
+        let (uid, root) = scratch_root()?;
+        let suffix = u64::from_be_bytes(tag[..8].try_into().unwrap());
+        let path = root.join(format!("s-{suffix:016x}"));
+        for _ in 0..2 {
+            match fs::create_dir(&path) {
+                Ok(()) => fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => (),
+                Err(err) => return Err(err.into()),
+            }
+            let Ok(meta) = path.symlink_metadata() else {
+                continue;
+            };
+            if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
+                return Self::new();
+            }
+            let Ok(lease_fd) = rustix::fs::openat(
+                rustix::fs::CWD,
+                &path,
+                rustix::fs::OFlags::RDONLY
+                    | rustix::fs::OFlags::DIRECTORY
+                    | rustix::fs::OFlags::NOFOLLOW
+                    | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            ) else {
+                continue;
+            };
+            let lease = File::from(lease_fd);
+            if lease.try_lock().is_err() {
+                return Self::new();
+            }
+            let lease_meta = lease.metadata()?;
+            let Ok(current) = path.symlink_metadata() else {
+                continue;
+            };
+            if !current.is_dir()
+                || current.dev() != lease_meta.dev()
+                || current.ino() != lease_meta.ino()
+            {
+                continue;
+            }
+            clear_dir_fd(&lease)?;
+            rustix::fs::openat(
+                &lease,
+                ".pi-native-agy",
+                rustix::fs::OFlags::WRONLY
+                    | rustix::fs::OFlags::CREATE
+                    | rustix::fs::OFlags::EXCL
+                    | rustix::fs::OFlags::NOFOLLOW
+                    | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::from_raw_mode(0o600),
+            )?;
+            return Ok(Self {
+                backing: ScratchBacking::Stable { path, tag },
+                _lease: lease,
+            });
+        }
+        Self::new()
     }
 
     pub fn path(&self) -> &Path {
-        self.dir.path()
+        match &self.backing {
+            ScratchBacking::Temp(dir) => dir.path(),
+            ScratchBacking::Stable { path, .. } => path.as_path(),
+        }
+    }
+
+    pub fn stable_tag(&self) -> Option<[u8; 32]> {
+        match &self.backing {
+            ScratchBacking::Temp(_) => None,
+            ScratchBacking::Stable { tag, .. } => Some(*tag),
+        }
     }
 }
 
@@ -358,21 +501,39 @@ impl Worker {
         Ok(session)
     }
 
-    pub async fn configure(&mut self, model: &str, effort: &str) -> Result<()> {
+    pub async fn configure(
+        &mut self,
+        model: &str,
+        effort: &str,
+        explicit_effort: bool,
+    ) -> Result<()> {
         let session = self.initialize().await?;
         let models = option(&session, "model").unwrap();
-        let value = select_model(models, model, effort)
+        let effective = if !explicit_effort && select_model(models, model, effort).is_none() {
+            ""
+        } else {
+            effort
+        };
+        let value = select_model(models, model, effective)
             .with_context(|| format!("agy does not offer {model} at {effort} for this login"))?;
         let session = self.select(session, &value).await?;
         // A suffixed model already represents the exact effort. Do not turn
         // an explicit off into low, or accept an ignored level as a success.
-        if value == model && !effort.is_empty() {
-            let levels = option(&session, "thought_level").with_context(|| {
-                format!("agy does not expose adjustable effort for {model} (requested {effort})")
-            })?;
-            let level = choices(levels)
-                .find(|v| normalize_level(v) == normalize_level(effort))
-                .with_context(|| format!("agy does not offer {model} at {effort}"))?;
+        if value == model && !effective.is_empty() {
+            let Some(levels) = option(&session, "thought_level") else {
+                if !explicit_effort {
+                    return Ok(());
+                }
+                bail!("agy does not expose adjustable effort for {model} (requested {effort})");
+            };
+            let Some(level) =
+                choices(levels).find(|v| normalize_level(v) == normalize_level(effective))
+            else {
+                if !explicit_effort {
+                    return Ok(());
+                }
+                bail!("agy does not offer {model} at {effort}");
+            };
             if levels["currentValue"] != level {
                 let updated = self
                     .rpc(
@@ -446,7 +607,7 @@ fn option<'a>(result: &'a Value, name: &str) -> Option<&'a Value> {
 
 const EFFORTS: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
-fn normalize_level(s: &str) -> &str {
+pub(crate) fn normalize_level(s: &str) -> &str {
     match s {
         "none" => "off",
         "extra" => "xhigh",
@@ -935,6 +1096,20 @@ impl Pool {
         }
         q.push_back(entry);
     }
+
+    pub fn sandboxed(&self) -> bool {
+        self.launcher.sandboxed()
+    }
+
+    pub fn has_warm_workers(&self) -> bool {
+        let mut q = self.idle.lock().unwrap();
+        q.retain_mut(Idle::live);
+        if !q.is_empty() {
+            return true;
+        }
+        drop(q);
+        self.branches.has_live()
+    }
 }
 
 fn worker_ttl_for(
@@ -967,6 +1142,72 @@ fn idle_deadline(now: Instant, ttl: Duration) -> Instant {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stable_scratch_reuses_deterministic_path_and_falls_back_when_locked() -> Result<()> {
+        let tag = [0x42u8; 32];
+        let first = Scratch::stable(tag)?;
+        let first_path = first.path().to_owned();
+        assert!(
+            first_path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("s-")
+        );
+        fs::write(first_path.join("stale-file"), b"old")?;
+
+        // Concurrent worker for the same tag falls back cleanly without blocking or failing.
+        let concurrent = Scratch::stable(tag)?;
+        assert_ne!(concurrent.path(), first_path);
+        assert!(
+            concurrent
+                .path()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("w-")
+        );
+        drop(concurrent);
+        drop(first);
+        assert!(
+            !first_path.exists(),
+            "stable scratch should clean up on drop"
+        );
+
+        // Restoring after release reuses the exact same deterministic path cleanly.
+        let restored = Scratch::stable(tag)?;
+        assert_eq!(restored.path(), first_path);
+        assert!(!restored.path().join("stale-file").exists());
+        assert!(restored.path().join(".pi-native-agy").is_file());
+        drop(restored);
+        assert!(!first_path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn stable_scratch_drop_does_not_follow_replaced_symlink() -> Result<()> {
+        let tag = [0x43u8; 32];
+        let target = tempfile::tempdir()?;
+        let sentinel = target.path().join("keep-me.txt");
+        fs::write(&sentinel, b"must survive")?;
+
+        let scratch = Scratch::stable(tag)?;
+        let scratch_path = scratch.path().to_owned();
+        let moved = scratch_path.with_extension("moved");
+        fs::rename(&scratch_path, &moved)?;
+        std::os::unix::fs::symlink(target.path(), &scratch_path)?;
+
+        drop(scratch);
+
+        assert!(
+            sentinel.is_file(),
+            "Drop must never delete files through a symlink replacing the scratch path"
+        );
+        let _ = fs::remove_file(&scratch_path);
+        let _ = fs::remove_dir_all(&moved);
+        Ok(())
+    }
 
     fn completed(primary: bool, context_tokens: u64, prefix_len: usize) -> EvictionMeta {
         EvictionMeta {

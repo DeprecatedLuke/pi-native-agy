@@ -16,6 +16,7 @@ pub struct ResultStamp {
 pub struct Input {
     pub body: Value,
     pub effort: String,
+    pub effort_explicit: bool,
     pub hide_thinking: bool,
     pub accept_empty: bool,
     pub markup_defused: bool,
@@ -29,12 +30,19 @@ pub fn signature(value: &Value) -> Option<&str> {
         .filter(|s| !s.is_empty() && STANDARD.decode(s).is_ok())
 }
 
-fn effort(opts: &Value) -> String {
+fn effort(opts: &Value, model: &Value) -> (String, bool) {
     if opts["disableReasoning"] == true || opts["forceReasoningOff"] == true {
-        "off".to_owned()
-    } else {
-        opts["reasoning"].as_str().unwrap_or_default().to_owned()
+        return ("off".to_owned(), true);
     }
+    let raw = opts["reasoning"].as_str().unwrap_or_default().trim();
+    if !raw.is_empty() {
+        return (crate::acp::normalize_level(raw).to_owned(), true);
+    }
+    let default = model["thinking"]["defaultLevel"]
+        .as_str()
+        .unwrap_or_default()
+        .trim();
+    (crate::acp::normalize_level(default).to_owned(), false)
 }
 
 fn image(part: &Value) -> Result<Value> {
@@ -441,13 +449,79 @@ pub fn build(context: &Value, opts: &Value, model: &Value, wire_fixture: bool) -
         }
     }
     tools(&mut body, context, &opts["toolChoice"])?;
+    let (effort, effort_explicit) = effort(opts, model);
     Ok(Input {
         body,
         results,
         turn_media,
-        effort: effort(opts),
+        effort,
+        effort_explicit,
         hide_thinking: opts["hideThinkingSummary"] == true,
         accept_empty: opts["acceptEmptyResponse"] == true,
         markup_defused: context["markupDefused"] == true,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn models() -> Vec<Value> {
+        serde_json::from_str(include_str!("../models.json")).unwrap()
+    }
+
+    fn model_by_id(id: &str) -> Value {
+        models()
+            .into_iter()
+            .find(|m| m["id"] == id)
+            .expect("model present in models.json")
+    }
+
+    #[test]
+    fn unspecified_effort_normalizes_to_model_default_level() {
+        let ctx = json!({"messages": [{"role": "user", "content": "hi"}]});
+        let neon = model_by_id("gemini-4-neon");
+        let unspecified = build(&ctx, &json!({}), &neon, false).unwrap();
+        let explicit = build(&ctx, &json!({"reasoning": "high"}), &neon, false).unwrap();
+        assert_eq!(unspecified.effort, "high");
+        assert!(!unspecified.effort_explicit);
+        assert_eq!(explicit.effort, "high");
+        assert!(explicit.effort_explicit);
+        assert_eq!(unspecified.effort, explicit.effort);
+
+        let opus = model_by_id("claude-opus-5-5");
+        let opus_default = build(&ctx, &json!({}), &opus, false).unwrap();
+        let opus_explicit = build(&ctx, &json!({"reasoning": "medium"}), &opus, false).unwrap();
+        assert_eq!(opus_default.effort, "medium");
+        assert_eq!(opus_default.effort, opus_explicit.effort);
+
+        let non_reasoning = model_by_id("gpt-oss-120b-medium");
+        let non_default = build(&ctx, &json!({}), &non_reasoning, false).unwrap();
+        assert_eq!(non_default.effort, "");
+        assert!(!non_default.effort_explicit);
+    }
+
+    #[test]
+    fn effort_aliases_normalize_consistently() {
+        let ctx = json!({"messages": [{"role": "user", "content": "hi"}]});
+        let neon = model_by_id("gemini-4-neon");
+        assert_eq!(
+            build(&ctx, &json!({"reasoning": "none"}), &neon, false)
+                .unwrap()
+                .effort,
+            "off"
+        );
+        assert_eq!(
+            build(&ctx, &json!({"disableReasoning": true}), &neon, false)
+                .unwrap()
+                .effort,
+            "off"
+        );
+        assert_eq!(
+            build(&ctx, &json!({"reasoning": "extra"}), &neon, false)
+                .unwrap()
+                .effort,
+            "xhigh"
+        );
+    }
 }

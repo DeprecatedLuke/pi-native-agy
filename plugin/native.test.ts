@@ -255,6 +255,72 @@ if (!Bun.isMainThread) {
   const turn3 = await runNativeTurn(mainEngine, [user1, turn1, user2, turn2, user3], sessionId);
   mainEngine.close();
   console.log(JSON.stringify({ turn1, turn2, turn3 }));
+} else if (process.argv[1] === import.meta.path && process.argv[2] === "transient-workers") {
+  if (process.env.PI_NATIVE_AGY_BIN !== join(process.env.HOME!, "fake-acp.js")) {
+    throw new Error("Missing isolated ACP fixture");
+  }
+  const root = join(import.meta.dir, "../target");
+  const release = join(root, "release/pi-native-agy.node");
+  const addonPath = process.env.PI_NATIVE_AGY_ADDON
+    ? resolve(process.env.PI_NATIVE_AGY_ADDON)
+    : existsSync(release)
+      ? release
+      : join(root, "debug/pi-native-agy.node");
+  const helper = join(dirname(addonPath), "pi-native-agy-mcp");
+  const baseEnv = {
+    HOME: process.env.HOME!,
+    PATH: process.env.PATH!,
+    TMPDIR: process.env.TMPDIR!,
+  };
+  const sessionId = "transient-worker-subagent";
+  const runInWorker = async (
+    args: string[],
+    env: Record<string, string>,
+    messages: unknown[],
+  ): Promise<AssistantReply> => {
+    const worker = new Worker(import.meta.path);
+    const { promise: closed, resolve: resolveClosed } = Promise.withResolvers<void>();
+    worker.addEventListener("close", () => resolveClosed(), { once: true });
+    const {
+      promise,
+      resolve: resolveReply,
+      reject: rejectReply,
+    } = Promise.withResolvers<AssistantReply>();
+    worker.addEventListener("error", (event) => rejectReply(new Error(event.message)));
+    worker.addEventListener(
+      "message",
+      (event: MessageEvent<{ ok: boolean; reply?: AssistantReply; error?: string }>) => {
+        if (event.data.ok && event.data.reply) resolveReply(event.data.reply);
+        else rejectReply(new Error(event.data.error ?? "Worker turn failed"));
+      },
+    );
+    const job: WorkerJob = { addonPath, helper, args, env, sessionId, messages };
+    worker.postMessage(job);
+    try {
+      return await promise;
+    } finally {
+      worker.terminate();
+      await closed;
+    }
+  };
+
+  // Main thread never calls createEngine (e.g. main session uses a non-agy model).
+  // Worker 1 creates the Engine, completes Turn 1, closes its handle, and exits.
+  const user1 = { role: "user", content: "worker one turn", timestamp: 0 };
+  const turn1 = await runInWorker(
+    [`--agy=${process.env.PI_NATIVE_AGY_BIN}`, "--sandbox=0"],
+    { ...baseEnv, PI_NATIVE_AGY_DEBUG: "off" },
+    [user1],
+  );
+  // Worker 2 uses equivalent boolean spellings (--sandbox=false and unset DEBUG)
+  // and must reuse the retained warm Engine and ACP worker without replay.
+  const user2 = { role: "user", content: "worker two turn", timestamp: 1 };
+  const turn2 = await runInWorker(
+    [`--agy=${process.env.PI_NATIVE_AGY_BIN}`, "--sandbox=false"],
+    { TMPDIR: baseEnv.TMPDIR, PATH: baseEnv.PATH, HOME: baseEnv.HOME },
+    [user1, turn1, user2],
+  );
+  console.log(JSON.stringify({ turn1, turn2 }));
 } else if (process.argv[1] === import.meta.path && process.argv[2] === "accounts") {
   if (process.env.PI_NATIVE_AGY_BIN !== join(process.env.HOME!, "fake-acp.js")) {
     throw new Error("Missing isolated ACP fixture");
@@ -468,6 +534,44 @@ if (!Bun.isMainThread) {
       // The fake CLI writes its launches to its own HOME.
       for (const name of names) expect(existsSync(join(accounts, name, "parents"))).toBe(true);
       expect(existsSync(join(home, "parents"))).toBe(false);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  test("transient Bun Workers retain warm Engine across thread exit and normalize boolean EngineKey flags", () => {
+    const home = mkdtempSync("/tmp/agy-addon-transient-");
+    try {
+      const binary = join(home, "fake-acp.js");
+      writeFileSync(binary, acp, { mode: 0o700 });
+      const child = Bun.spawnSync(
+        [process.execPath, "--no-env-file", import.meta.path, "transient-workers"],
+        {
+          cwd: import.meta.dir,
+          env: {
+            HOME: home,
+            TMPDIR: home,
+            PATH: home,
+            PI_NATIVE_AGY_BIN: binary,
+            PI_NATIVE_AGY_ADDON: process.env.PI_NATIVE_AGY_ADDON,
+          },
+          timeout: 15_000,
+          killSignal: "SIGKILL",
+        },
+      );
+      expect(child.exitedDueToTimeout, "Transient worker host timed out").not.toBe(true);
+      expect(child.exitCode, child.stderr.toString()).toBe(0);
+      const parents = readFileSync(join(home, "parents"), "utf8").trim().split("\n");
+      expect(parents).toEqual([String(child.pid)]);
+      const output = JSON.parse(child.stdout.toString()) as {
+        turn1: AssistantReply;
+        turn2: AssistantReply;
+      };
+      const turn1Text = output.turn1.content.map((block) => block.text ?? "").join("");
+      const turn2Text = output.turn2.content.map((block) => block.text ?? "").join("");
+      expect(turn1Text).toBe("received: worker one turn");
+      expect(turn2Text).toBe("received: worker two turn");
+      expect(turn2Text).not.toContain("Conversation history supplied by the client");
     } finally {
       rmSync(home, { recursive: true, force: true });
     }

@@ -20,13 +20,18 @@ pub async fn fixture(
     model: &str,
     mut body: Value,
     effort: &str,
+    explicit_effort: bool,
 ) -> Result<(Client, Route)> {
     let key = Sha256::digest(serde_json::to_vec(&(session, model, effort))?).into();
     let worker = match pool.take(key, |_| true) {
         Some(w) => w,
         None => {
             let mut w = Worker::launch(pool, None, String::new())?;
-            tokio::time::timeout(Duration::from_secs(60), w.configure(model, effort)).await??;
+            tokio::time::timeout(
+                Duration::from_secs(60),
+                w.configure(model, effort, explicit_effort),
+            )
+            .await??;
             w
         }
     };

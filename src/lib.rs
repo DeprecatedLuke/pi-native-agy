@@ -31,7 +31,7 @@ use tokio_stream::wrappers::ReceiverStream;
 
 const MAX_BODY: usize = 128 * 1024 * 1024;
 
-#[derive(Parser)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Parser)]
 pub struct Config {
     #[arg(long, default_value = "agy")]
     agy: PathBuf,
@@ -85,6 +85,10 @@ impl Engine {
             pool: acp::Pool::new(config, helper, env)?,
             models: serde_json::from_str(include_str!("../models.json"))?,
         }))
+    }
+
+    pub fn has_warm_workers(&self) -> bool {
+        self.pool.has_warm_workers()
     }
 
     pub async fn models(&self) -> Response {
