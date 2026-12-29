@@ -388,29 +388,53 @@ fn canonicalize_schema_inner(value: &mut Value) {
                 }
             }
             // Keyword maps whose keys are user property/definition names, not schema keywords.
-            "properties" | "patternProperties" | "$defs" | "definitions" | "dependentSchemas" => {
+            "properties" | "patternProperties" | "$defs" | "definitions" | "dependentSchemas"
+            | "dependencies" => {
                 if let Value::Object(subschemas) = child {
                     for sub in subschemas.values_mut() {
                         canonicalize_schema_inner(sub);
                     }
                 }
             }
-            _ => match child {
-                Value::Object(_) => canonicalize_schema_inner(child),
-                Value::Array(items) => {
-                    for item in items.iter_mut() {
-                        canonicalize_schema_inner(item);
-                    }
+            "allOf" | "prefixItems" | "items" if child.is_array() => {
+                for item in child.as_array_mut().unwrap() {
+                    canonicalize_schema_inner(item);
                 }
-                _ => (),
-            },
+            }
+            "items" | "additionalItems" | "additionalProperties" | "unevaluatedItems"
+            | "unevaluatedProperties" | "contains" | "propertyNames" | "contentSchema" | "not"
+            | "if" | "then" | "else" => canonicalize_schema_inner(child),
+            // Unknown annotations can contain literal data, not subschemas.
+            _ => (),
         }
+    }
+}
+
+// A JSON Pointer into an array makes its indices observable. Preserve the
+// whole schema's array order in that case, including percent-escaped pointers.
+fn references_index(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => map.iter().any(|(key, child)| {
+            (matches!(key.as_str(), "$ref" | "$dynamicRef" | "$recursiveRef")
+                && child
+                    .as_str()
+                    .and_then(|s| s.split_once('#'))
+                    .is_some_and(|(_, fragment)| {
+                        fragment.contains('%')
+                            || fragment.split('/').any(|s| s.parse::<usize>().is_ok())
+                    }))
+                || references_index(child)
+        }),
+        Value::Array(items) => items.iter().any(references_index),
+        _ => false,
     }
 }
 
 pub(crate) fn canonicalize_schema(value: &mut Value) {
     value.sort_all_objects();
-    canonicalize_schema_inner(value);
+    if !references_index(value) {
+        canonicalize_schema_inner(value);
+    }
 }
 
 #[cfg(test)]
@@ -424,6 +448,28 @@ mod tests {
             "description": "test tool",
             "parametersJsonSchema": schema
         })
+    }
+
+    #[test]
+    fn canonicalization_preserves_pointer_targets_and_literal_annotations() {
+        let schema = json!({
+            "$defs": {"choice": {"anyOf": [{"type":"string"}, {"type":"number"}]}},
+            "properties": {"enum": {"$ref":"#/$defs/choice/anyOf/0"}}
+        });
+        let tool = decl("select", schema.clone());
+        let menu = bridge([&tool].into_iter());
+        assert_eq!(menu[0].schema, schema);
+
+        let mut annotated = json!({
+            "x-data": {"required":["z", "a"], "enum":[2, 1]},
+            "properties": {"enum":{"required":["z", "a"]}}
+        });
+        canonicalize_schema(&mut annotated);
+        assert_eq!(
+            annotated["x-data"],
+            json!({"required":["z", "a"], "enum":[2, 1]})
+        );
+        assert_eq!(annotated["properties"]["enum"]["required"], json!(["a", "z"]));
     }
 
     #[test]
