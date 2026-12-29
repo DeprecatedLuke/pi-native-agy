@@ -141,11 +141,9 @@ impl Engine {
         drop(req);
         let (tx, rx) = mpsc::channel(8);
         tokio::spawn(async move {
-            // Cancelling the native request drops its body and checked-out worker.
-            tokio::select! {
-                _ = tx.closed() => (),
-                _ = stream::run(&self.pool, model, input, affinity, &tx) => (),
-            }
+            // Cooperative cancellation: let stream::run / agent::run detect
+            // tx.closed(), send session/cancel, and salvage an uncorrupted worker.
+            stream::run(&self.pool, model, input, affinity, &tx).await;
         });
         Sse::new(ReceiverStream::new(rx)).into_response()
     }

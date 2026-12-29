@@ -20,7 +20,7 @@ use {
     uuid::Uuid,
 };
 
-type Sender = mpsc::Sender<Result<Event, Infallible>>;
+pub(crate) type Sender = mpsc::Sender<Result<Event, Infallible>>;
 #[cfg(all(debug_assertions, feature = "fixtures"))]
 const MAX_SEGMENTS: usize = 32;
 const FLUSH_INTERVAL: Duration = Duration::from_millis(50);
@@ -62,6 +62,24 @@ pub struct Turn<'a> {
 }
 
 impl Turn<'_> {
+    pub fn is_cancelled(&self) -> bool {
+        self.tx.is_closed()
+    }
+
+    pub async fn cancelled(&self) {
+        self.tx.closed().await
+    }
+
+    pub fn has_published(&self) -> bool {
+        self.message["content"]
+            .as_array()
+            .is_some_and(|blocks| !blocks.is_empty())
+    }
+
+    pub(crate) fn cancel_handle(&self) -> Sender {
+        self.tx.clone()
+    }
+
     async fn emit(&self, fields: Value) -> Result<()> {
         let terminal = matches!(fields["type"].as_str(), Some("done" | "error"));
         let event = WireEvent {
@@ -478,13 +496,21 @@ pub async fn run(pool: &Pool, model: Value, input: Input, session: String, tx: &
         let id = model["id"].as_str().context("Missing catalog ID")?;
         #[cfg(all(debug_assertions, feature = "fixtures"))]
         if let Some(port) = pool.wire_port {
-            let (client, route) =
-                upstream::fixture(pool, port, &session, id, input.body, &input.effort).await?;
-            return turn.generate(&client, route, input.accept_empty).await;
+            return tokio::select! {
+                _ = tx.closed() => Ok(()),
+                res = async {
+                    let (client, route) =
+                        upstream::fixture(pool, port, &session, id, input.body, &input.effort).await?;
+                    turn.generate(&client, route, input.accept_empty).await
+                } => res,
+            };
         }
         crate::agent::run(pool, &session, id, input, &mut turn).await
     }
     .await;
+    if tx.is_closed() {
+        return;
+    }
     turn.message["duration"] = json!(turn.started.elapsed().as_millis());
     if let Err(err) = generated {
         let _ = turn.close_block().await;

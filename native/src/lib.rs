@@ -160,8 +160,9 @@ impl NativeRequest {
 
     #[napi]
     pub fn cancel(&self) {
-        // Aborting drops the body even when JS isn't polling it. The shared
-        // engine then drops, rather than caches, an in-flight ACP worker.
+        // Aborting drops the response body immediately even when JS isn't polling it,
+        // closing the SSE channel so Engine::turn cooperatively sends session/cancel
+        // and salvages an uncorrupted ACP worker back to the shared pool.
         self.task.abort();
     }
 }
