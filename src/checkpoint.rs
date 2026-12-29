@@ -69,7 +69,7 @@ pub struct StopSnapshot {
 impl StopSnapshot {
     pub fn capture(fork_key: Fingerprint, source: &Source, tip: Tip) -> Result<Self> {
         let session = Uuid::parse_str(&tip.session)?;
-        let dir = clone_to_scratch(source, &tip)?;
+        let dir = copy_to_scratch(source, &tip)?;
         Ok(Self {
             fork_key,
             tip,
@@ -122,7 +122,130 @@ impl CloneSource {
     }
 }
 
+fn quote_identifier(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+// Agy embeds trajectory IDs in protobuf cells; equal-length UUID replacement preserves lengths.
+fn replace_bytes(data: &[u8], old: &[u8], new: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut rest = data;
+    while let Some(at) = rest.windows(old.len()).position(|window| window == old) {
+        out.extend_from_slice(&rest[..at]);
+        out.extend_from_slice(new);
+        rest = &rest[at + old.len()..];
+    }
+    out.extend_from_slice(rest);
+    out
+}
+
+fn fork_trajectory(db_path: &Path) -> Result<(String, String)> {
+    let mut db = rusqlite::Connection::open(db_path)?;
+    let old_id: String = db.query_row(
+        "SELECT trajectory_id FROM trajectory_meta LIMIT 1",
+        [],
+        |row| row.get(0),
+    )?;
+    let new_id = Uuid::new_v4().to_string();
+    ensure!(
+        old_id.len() == new_id.len() && old_id != new_id,
+        "Invalid fork trajectory ID"
+    );
+    let tx = db.transaction()?;
+    let tables = {
+        let mut stmt = tx.prepare(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+        )?;
+        stmt.query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let old_bytes = old_id.as_bytes();
+    let new_bytes = new_id.as_bytes();
+    let mut rewritten = 0usize;
+    for table in tables {
+        let quoted_table = quote_identifier(&table);
+        let columns = {
+            let mut stmt = tx.prepare(&format!("PRAGMA table_info({quoted_table})"))?;
+            stmt.query_map([], |row| row.get::<_, String>(1))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for column in columns {
+            if table == "trajectory_meta" && column == "cascade_id" {
+                continue;
+            }
+            let quoted_column = quote_identifier(&column);
+            let select = format!(
+                "SELECT rowid, {quoted_column} FROM {quoted_table} \
+                 WHERE instr(CAST({quoted_column} AS BLOB), ?1) > 0"
+            );
+            let matches = {
+                let mut stmt = tx.prepare(&select)?;
+                stmt.query_map([old_bytes], |row| {
+                    let rowid: i64 = row.get(0)?;
+                    let value = row.get_ref(1)?;
+                    let (bytes, is_text) = match value {
+                        rusqlite::types::ValueRef::Text(bytes) => (bytes.to_vec(), true),
+                        rusqlite::types::ValueRef::Blob(bytes) => (bytes.to_vec(), false),
+                        _ => return Ok(None),
+                    };
+                    Ok(Some((rowid, bytes, is_text)))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+            };
+            for (rowid, bytes, is_text) in matches {
+                let replaced = replace_bytes(&bytes, old_bytes, new_bytes);
+                let value = if is_text {
+                    rusqlite::types::Value::Text(String::from_utf8(replaced)?)
+                } else {
+                    rusqlite::types::Value::Blob(replaced)
+                };
+                tx.execute(
+                    &format!("UPDATE {quoted_table} SET {quoted_column}=?1 WHERE rowid=?2"),
+                    rusqlite::params![value, rowid],
+                )?;
+                rewritten += 1;
+            }
+        }
+    }
+    ensure!(
+        rewritten > 0,
+        "Trajectory ID was not present in the clone DB"
+    );
+    let actual: String = tx.query_row(
+        "SELECT trajectory_id FROM trajectory_meta LIMIT 1",
+        [],
+        |row| row.get(0),
+    )?;
+    ensure!(actual == new_id, "Fork trajectory ID was not updated");
+    tx.commit()?;
+    Ok((old_id, new_id))
+}
+
+// agy numbers its request IDs per trajectory. A parallel copy of a conversation
+// needs its own trajectory, or its next request repeats one of the original's.
+fn rewrite_clone_files(db_path: &Path, transcript_path: &Path) -> Result<()> {
+    let (old_id, new_id) = fork_trajectory(db_path)?;
+    let transcript = fs::read(transcript_path)?;
+    let updated = replace_bytes(&transcript, old_id.as_bytes(), new_id.as_bytes());
+    if updated != transcript {
+        fs::write(transcript_path, updated)?;
+    }
+    Ok(())
+}
+
 pub fn clone_to_scratch(source: &Source, tip: &Tip) -> Result<Scratch> {
+    let dir = copy_to_scratch(source, tip)?;
+    rewrite_clone_files(
+        &dir.path().join(source.db_path()),
+        &dir.path().join(attempts::path(&tip.session)?),
+    )?;
+    Ok(dir)
+}
+
+fn copy_to_scratch(source: &Source, tip: &Tip) -> Result<Scratch> {
     let session = Uuid::parse_str(&tip.session)?;
     ensure!(
         session == source.session && session.to_string() == tip.session && !tip.prefix.is_empty(),
@@ -383,6 +506,16 @@ impl Store {
             {
                 return None;
             }
+            // Without the lease the saved conversation can resume alongside this copy.
+            if lease.is_none() {
+                rewrite_clone_files(
+                    &source.root.join(source.db_path()),
+                    &source
+                        .root
+                        .join(attempts::path(&manifest.tip.session).ok()?),
+                )
+                .ok()?;
+            }
             Some((scratch, manifest.tip, lease))
         })
         .await
@@ -531,6 +664,10 @@ impl Store {
                 source.read(|db| native_tip(db, manifest.tip.confirmed_step))? == manifest.native,
                 "Checkpoint no longer matches the CLI tip"
             );
+            rewrite_clone_files(
+                &source.root.join(source.db_path()),
+                &source.root.join(attempts::path(&manifest.tip.session)?),
+            )?;
             Ok::<_, anyhow::Error>((scratch, manifest.tip))
         })
         .await
@@ -659,14 +796,15 @@ mod tests {
         let db_path = root.path().join(source.db_path());
         fs::create_dir_all(db_path.parent().unwrap())?;
         let db = Connection::open(&db_path)?;
+        let trajectory = Uuid::new_v4().to_string();
         db.execute_batch(
-            "CREATE TABLE trajectory_meta (cascade_id TEXT);
+            "CREATE TABLE trajectory_meta (trajectory_id TEXT, cascade_id TEXT);
              CREATE TABLE steps (idx INTEGER, step_type INTEGER, status INTEGER, step_payload BLOB);
              CREATE TABLE gen_metadata (idx INTEGER, data BLOB);",
         )?;
         db.execute(
-            "INSERT INTO trajectory_meta (cascade_id) VALUES (?1)",
-            [session.to_string()],
+            "INSERT INTO trajectory_meta (trajectory_id, cascade_id) VALUES (?1, ?2)",
+            rusqlite::params![trajectory, session.to_string()],
         )?;
         db.execute(
             "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?1, ?2, ?3, ?4)",

@@ -4138,6 +4138,8 @@ async fn warm_fork_from_live_idle_worker_preserves_session_id_and_parent_indepen
         2 => text_response("Parent turn 1 done."),
         3 => text_response("Side answer 1."),
         4 => text_response("Side answer 2."),
+        5 => text_response("Nested side answer."),
+        6 => text_response("Second side answer."),
         _ => text_response("Parent turn 2 done."),
     })
     .await?;
@@ -4173,6 +4175,7 @@ async fn warm_fork_from_live_idle_worker_preserves_session_id_and_parent_indepen
         .turn_with_options(&side_ctx, "stop", side_opts.clone())
         .await?;
     assert_eq!(side_1["content"][0]["text"], "Side answer 1.");
+    assert_eq!(billed(&side_1), [200, 4800, 13, 5013]);
 
     side_ctx["messages"].as_array_mut().unwrap().extend([
         side_1,
@@ -4180,6 +4183,36 @@ async fn warm_fork_from_live_idle_worker_preserves_session_id_and_parent_indepen
     ]);
     let side_2 = g.turn_with_options(&side_ctx, "stop", side_opts).await?;
     assert_eq!(side_2["content"][0]["text"], "Side answer 2.");
+    assert_eq!(billed(&side_2), [200, 4800, 13, 5013]);
+    let mut nested_side_ctx = side_ctx.clone();
+    nested_side_ctx["messages"].as_array_mut().unwrap().extend([
+        side_2,
+        json!({"role": "user", "content": "Nested side question?"}),
+    ]);
+    let nested_side = g
+        .turn_with_options(
+            &nested_side_ctx,
+            "stop",
+            json!({"sessionId": "parent-main:side:conversation:3"}),
+        )
+        .await?;
+    assert_eq!(nested_side["content"][0]["text"], "Nested side answer.");
+    assert_eq!(billed(&nested_side), [200, 4800, 13, 5013]);
+
+    let mut second_side_ctx = parent_ctx.clone();
+    second_side_ctx["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "user", "content": "Second side question?"}));
+    let second_side = g
+        .turn_with_options(
+            &second_side_ctx,
+            "stop",
+            json!({"sessionId": "parent-main:side:conversation:2"}),
+        )
+        .await?;
+    assert_eq!(second_side["content"][0]["text"], "Second side answer.");
+    assert_eq!(billed(&second_side), [200, 4800, 13, 5013]);
 
     parent_ctx["messages"]
         .as_array_mut()
@@ -4189,9 +4222,10 @@ async fn warm_fork_from_live_idle_worker_preserves_session_id_and_parent_indepen
         .turn_with_options(&parent_ctx, "stop", parent_opts)
         .await?;
     assert_eq!(parent_2["content"][0]["text"], "Parent turn 2 done.");
+    assert_eq!(billed(&parent_2), [200, 4800, 13, 5013]);
 
     let requests = g.finish();
-    assert_eq!(requests.len(), 5);
+    assert_eq!(requests.len(), 7);
     let cascade = requests[0]["labels"]["cascade_id"].as_str().unwrap();
     let gemini_session = requests[0]["sessionId"].as_str().unwrap();
     assert!(gemini_session.parse::<i64>().is_ok(), "{gemini_session}");
@@ -4199,6 +4233,73 @@ async fn warm_fork_from_live_idle_worker_preserves_session_id_and_parent_indepen
         assert_eq!(req["labels"]["cascade_id"], cascade, "req {i} cascade_id");
         assert_eq!(req["sessionId"], gemini_session, "req {i} sessionId");
     }
+    let request_ids = requests
+        .iter()
+        .map(|req| req["labels"]["request_id"].as_str().unwrap())
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(
+        request_ids.len(),
+        requests.len(),
+        "generation request ID collided"
+    );
+    assert_ne!(
+        requests[0]["labels"]["trajectory_id"],
+        requests[2]["labels"]["trajectory_id"]
+    );
+    assert_ne!(
+        requests[0]["labels"]["trajectory_id"],
+        requests[4]["labels"]["trajectory_id"]
+    );
+    assert_ne!(
+        requests[2]["labels"]["trajectory_id"],
+        requests[4]["labels"]["trajectory_id"]
+    );
+    assert_ne!(
+        requests[0]["labels"]["trajectory_id"],
+        requests[5]["labels"]["trajectory_id"]
+    );
+    assert_ne!(
+        requests[2]["labels"]["trajectory_id"],
+        requests[5]["labels"]["trajectory_id"]
+    );
+    assert_ne!(
+        requests[4]["labels"]["trajectory_id"],
+        requests[5]["labels"]["trajectory_id"]
+    );
+    assert_eq!(
+        requests[2]["labels"]["trajectory_id"], requests[3]["labels"]["trajectory_id"],
+        "clone continuation changed its trajectory"
+    );
+    for (i, req) in requests.iter().enumerate() {
+        assert_eq!(req["tools"], requests[0]["tools"], "req {i} tools");
+        assert_eq!(
+            req["systemInstruction"], requests[0]["systemInstruction"],
+            "req {i} system instruction"
+        );
+    }
+    for idx in [2, 5] {
+        assert!(
+            requests[idx]["contents"]
+                .as_array()
+                .unwrap()
+                .starts_with(requests[0]["contents"].as_array().unwrap()),
+            "clone request {idx} changed the parent contents prefix"
+        );
+    }
+    assert!(
+        requests[3]["contents"]
+            .as_array()
+            .unwrap()
+            .starts_with(requests[2]["contents"].as_array().unwrap()),
+        "clone-of-clone changed its parent's contents prefix"
+    );
+    assert!(
+        requests[4]["contents"]
+            .as_array()
+            .unwrap()
+            .starts_with(requests[3]["contents"].as_array().unwrap()),
+        "clone-of-clone changed its parent's contents prefix"
+    );
 
     // Fork Turn 1 cloned the DB and loaded the same cascade without replaying history.
     let fork_req1 = &requests[2];
@@ -4228,13 +4329,19 @@ async fn warm_fork_from_live_idle_worker_preserves_session_id_and_parent_indepen
     );
 
     // Parent Turn 2 continued independently on its own worker with zero fork leakage.
-    let parent_req2 = &requests[4];
+    let parent_req2 = &requests[6];
     assert_eq!(
         user_inputs(parent_req2),
         ["Look up xyz.", "Parent follow-up?"]
     );
     let parent_contents = parent_req2["contents"].to_string();
-    for leaked in ["Side question", "Side answer", "Side follow-up"] {
+    for leaked in [
+        "Side question",
+        "Side answer",
+        "Side follow-up",
+        "Second side",
+        "Nested side",
+    ] {
         assert!(
             !parent_contents.contains(leaked),
             "fork leaked into parent: {leaked}"
@@ -4667,6 +4774,18 @@ async fn warm_fork_from_saved_checkpoint_works_across_restart_and_while_parent_h
     assert_eq!(restart_ans["content"][0]["text"], "Post-restart fork ok.");
     let restart_reqs = post_restart.finish();
     assert_eq!(restart_reqs.len(), 1);
+    let parent_request_ids = parent_reqs
+        .iter()
+        .map(|req| req["labels"]["request_id"].as_str().unwrap())
+        .collect::<std::collections::HashSet<_>>();
+    assert!(
+        !parent_request_ids.contains(cross_reqs[0]["labels"]["request_id"].as_str().unwrap()),
+        "disk clone reused a parent generation request ID"
+    );
+    assert!(
+        !parent_request_ids.contains(restart_reqs[0]["labels"]["request_id"].as_str().unwrap()),
+        "post-restart clone reused a parent generation request ID"
+    );
 
     let cascade = parent_reqs[0]["labels"]["cascade_id"].as_str().unwrap();
     let gemini_session = parent_reqs[0]["sessionId"].as_str().unwrap();

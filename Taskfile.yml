@@ -109,7 +109,7 @@ tasks:
     desc: Run the Rust integration suites without the sandbox and the omp plugin tests.
     deps: [build]
     cmds:
-      - PI_NATIVE_AGY_UNSAFE=1 cargo test --workspace --locked --features pi-native-agy/fixtures {{.CLI_ARGS}}
+      - PI_NATIVE_AGY_UNSAFE=1 cargo test --locked --features fixtures {{.CLI_ARGS}}
       # Task's env block lets an inherited release path override the build under test.
       - PI_NATIVE_AGY_ADDON="$PWD/target/debug/pi-native-agy.node" bun --no-env-file test --cwd plugin
   test:sandbox:

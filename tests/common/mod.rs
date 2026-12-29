@@ -56,6 +56,9 @@ impl<C: Send + 'static> Native<C> {
     ) -> Result<Self> {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
         args.push(format!("{port_option}={}", listener.local_addr()?.port()).into());
+        if let Some(agy) = std::env::var_os("PI_NATIVE_AGY_BIN") {
+            args.extend(["--agy".into(), agy]);
+        }
         let home = tempfile::tempdir()?;
         let path = home.path().to_str().context("invalid fixture HOME")?;
         let env = HashMap::from([
