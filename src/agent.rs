@@ -930,7 +930,7 @@ pub async fn run(
         let steer = if output.is_some() { &tail[1..] } else { tail };
         if !steer.is_empty() {
             for blocks in prompt::prompts(steer, "")? {
-                timeout(Duration::from_secs(15), worker.steer(blocks, turn))
+                timeout(Duration::from_secs(45), worker.steer(blocks, turn))
                     .await
                     .context("agy steering timed out")??;
             }
