@@ -14,10 +14,44 @@ interface Engine {
 }
 interface Addon {
   createEngine(helper: string, args: string[], env: Record<string, string>): Promise<Engine>;
+  shutdownEngines?(): void;
+}
+
+const SANDBOX_TRUTHY = ["1", "true", "t", "yes", "y", "on"];
+const SANDBOX_FALSY = ["0", "false", "f", "no", "n", "off"];
+
+export function engineArgs(
+  source: Record<string, string | undefined> = process.env,
+  home?: string,
+): string[] {
+  const args: string[] = [];
+  for (const [name, option] of Object.entries({
+    BIN: "agy",
+    SANDBOX: "sandbox",
+    DIAG_DIR: "diag-dir",
+    IDLE_TTL_SECS: "idle-ttl-secs",
+    STATE_DIR: "state-dir",
+    STATE_TTL_SECS: "state-ttl-secs",
+    STATE_MAX_BYTES: "state-max-bytes",
+  })) {
+    const raw = source[`PI_NATIVE_AGY_${name}`];
+    if (raw === undefined) continue;
+    let value = raw;
+    if (name === "SANDBOX") {
+      const normalized = raw.trim().toLowerCase();
+      if (SANDBOX_TRUTHY.includes(normalized)) value = "1";
+      else if (SANDBOX_FALSY.includes(normalized)) value = "0";
+    }
+    // Checkpoints refer to conversations in one home's profile.
+    if (value && home && name === "STATE_DIR") value = join(value, basename(home));
+    args.push(`--${option}=${value}`);
+  }
+  return args;
 }
 
 // One engine per agy home; the empty key is the process's own login.
 const engines = new Map<string, Promise<Engine>>();
+let shutdownHooked = false;
 
 /** agy's environment, for the login in `home` or the process's own. */
 export function agyEnv(home?: string): Record<string, string> {
@@ -62,24 +96,13 @@ async function load(home?: string): Promise<Engine> {
   if (!existsSync(file))
     throw new Error("Missing pi-native-agy addon. Run task release from the repository root.");
   const addon: Addon = createRequire(import.meta.url)(file);
-  const args: string[] = [];
-  for (const [name, option] of Object.entries({
-    BIN: "agy",
-    SANDBOX: "sandbox",
-    DIAG_DIR: "diag-dir",
-    IDLE_TTL_SECS: "idle-ttl-secs",
-    STATE_DIR: "state-dir",
-    STATE_TTL_SECS: "state-ttl-secs",
-    STATE_MAX_BYTES: "state-max-bytes",
-  })) {
-    let value = process.env[`PI_NATIVE_AGY_${name}`];
-    // Checkpoints refer to conversations in one home's profile.
-    if (value && home && name === "STATE_DIR") value = join(value, basename(home));
-    if (value !== undefined) args.push(`--${option}=${value}`);
-  }
   const helper = join(dirname(file), "pi-native-agy-mcp");
-  const engine = await addon.createEngine(helper, args, agyEnv(home));
+  const engine = await addon.createEngine(helper, engineArgs(process.env, home), agyEnv(home));
   process.once("exit", () => engine.close());
+  if (!shutdownHooked && (typeof Bun === "undefined" || Bun.isMainThread)) {
+    shutdownHooked = true;
+    process.once("exit", () => addon.shutdownEngines?.());
+  }
   return engine;
 }
 

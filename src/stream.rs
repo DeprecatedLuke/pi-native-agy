@@ -478,8 +478,16 @@ pub async fn run(pool: &Pool, model: Value, input: Input, session: String, tx: &
         let id = model["id"].as_str().context("Missing catalog ID")?;
         #[cfg(all(debug_assertions, feature = "fixtures"))]
         if let Some(port) = pool.wire_port {
-            let (client, route) =
-                upstream::fixture(pool, port, &session, id, input.body, &input.effort).await?;
+            let (client, route) = upstream::fixture(
+                pool,
+                port,
+                &session,
+                id,
+                input.body,
+                &input.effort,
+                input.effort_explicit,
+            )
+            .await?;
             return turn.generate(&client, route, input.accept_empty).await;
         }
         crate::agent::run(pool, &session, id, input, &mut turn).await

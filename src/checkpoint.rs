@@ -18,7 +18,7 @@ use std::{
 };
 use uuid::Uuid;
 
-#[derive(clap::Args)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, clap::Args)]
 pub struct Options {
     /// Persist completed conversation tips in this private directory. Off by default.
     #[arg(long)]
@@ -60,6 +60,8 @@ pub struct Tip {
 #[derive(Serialize, Deserialize)]
 struct Manifest {
     owner: String,
+    #[serde(default)]
+    cwd_tag: Option<Fingerprint>,
     tip: Tip,
     native: Fingerprint,
     files: Option<(Fingerprint, Fingerprint)>,
@@ -218,6 +220,10 @@ impl Lease {
         self.dir.file_name().unwrap().to_string_lossy().into_owned()
     }
 
+    pub fn cwd_tag(&self) -> Fingerprint {
+        Sha256::digest(self.dir.as_os_str().as_encoded_bytes()).into()
+    }
+
     pub async fn load(self: &Arc<Self>) -> Option<(Scratch, Tip)> {
         let lease = self.clone();
         tokio::task::spawn_blocking(move || lease.restore())
@@ -241,7 +247,13 @@ impl Lease {
             session.to_string() == manifest.tip.session && !manifest.tip.prefix.is_empty(),
             "Invalid checkpoint"
         );
-        let dir = Scratch::new()?;
+        let dir = match (
+            self.store.sandboxed,
+            manifest.cwd_tag.or(Some(self.cwd_tag())),
+        ) {
+            (false, Some(tag)) => Scratch::stable(tag)?,
+            _ => Scratch::new()?,
+        };
         let private = self.store.sandboxed || self.store.fixture;
         let root = if private {
             dir.path().to_owned()
@@ -277,15 +289,16 @@ impl Lease {
         Ok((dir, manifest.tip))
     }
 
-    pub async fn save(self: &Arc<Self>, source: Source, tip: Tip) {
+    pub async fn save(self: &Arc<Self>, source: Source, tip: Tip, cwd_tag: Option<Fingerprint>) {
         let lease = self.clone();
-        let result = tokio::task::spawn_blocking(move || lease.snapshot(source, tip)).await;
+        let result =
+            tokio::task::spawn_blocking(move || lease.snapshot(source, tip, cwd_tag)).await;
         if let Ok(Err(err)) = result {
             eprintln!("pi-native-agy: could not save conversation: {err}");
         }
     }
 
-    fn snapshot(&self, source: Source, tip: Tip) -> Result<()> {
+    fn snapshot(&self, source: Source, tip: Tip, cwd_tag: Option<Fingerprint>) -> Result<()> {
         let tmp = tempfile::Builder::new()
             .prefix("saving-")
             .tempdir_in(&self.dir)?;
@@ -313,6 +326,7 @@ impl Lease {
         };
         let manifest = Manifest {
             owner: self.owner(),
+            cwd_tag,
             tip,
             native,
             files,
@@ -327,5 +341,104 @@ impl Lease {
         }
         fs::rename(tmp.path(), &dest)?;
         self.store.prune(Some(&self.dir))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    fn fixture_source(
+        step_idx: u32,
+        step_type: u32,
+        status: u32,
+    ) -> Result<(tempfile::TempDir, Source, Tip)> {
+        let root = tempfile::tempdir()?;
+        let session = Uuid::new_v4();
+        let source = Source {
+            root: root.path().to_owned(),
+            session,
+            sandboxed: false,
+        };
+        let db_path = root.path().join(source.db_path());
+        fs::create_dir_all(db_path.parent().unwrap())?;
+        let db = Connection::open(&db_path)?;
+        db.execute_batch(
+            "CREATE TABLE trajectory_meta (cascade_id TEXT);
+             CREATE TABLE steps (idx INTEGER, step_type INTEGER, status INTEGER, step_payload BLOB);
+             CREATE TABLE gen_metadata (idx INTEGER, data BLOB);",
+        )?;
+        db.execute(
+            "INSERT INTO trajectory_meta (cascade_id) VALUES (?1)",
+            [session.to_string()],
+        )?;
+        db.execute(
+            "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![step_idx, step_type, status, b"planner-response".as_slice()],
+        )?;
+        drop(db);
+        let log_path = root.path().join(attempts::path(&session.to_string())?);
+        fs::create_dir_all(log_path.parent().unwrap())?;
+        fs::write(
+            &log_path,
+            "{\"type\":\"PLANNER_RESPONSE\",\"step_index\":2}\n",
+        )?;
+        let tip = Tip {
+            session: session.to_string(),
+            prefix: vec![[7u8; 32]],
+            results: Vec::new(),
+            turn_media: HashMap::new(),
+            result_media: HashMap::new(),
+            confirmed_step: u64::from(step_idx),
+        };
+        Ok((root, source, tip))
+    }
+
+    #[tokio::test]
+    async fn unsandboxed_checkpoint_restore_uses_deterministic_cwd() -> Result<()> {
+        let state_dir = tempfile::tempdir()?;
+        let (_root, source, tip) = fixture_source(3, 15, 3)?;
+        let store = Store::new(
+            Options {
+                state_dir: Some(state_dir.path().to_owned()),
+                state_ttl_secs: 3600,
+                state_max_bytes: 64 * 1024 * 1024,
+            },
+            false,
+            true,
+            None,
+        )?
+        .expect("store enabled");
+        let key = [0x99u8; 32];
+        let filtered_key = [0x77u8; 32];
+        let filtered_lease = store.acquire(filtered_key).await.expect("filtered lease");
+        let filtered_tag = filtered_lease.cwd_tag();
+        let expected_path = {
+            let initial = Scratch::stable(filtered_tag)?;
+            assert_eq!(initial.stable_tag(), Some(filtered_tag));
+            initial.path().to_owned()
+        };
+        drop(filtered_lease);
+
+        // Simulate cold forced toolChoice expanding to full_key before save:
+        // the persisted cwd_tag keeps restore on the original session/new cwd.
+        let lease = store.acquire(key).await.expect("expanded full lease");
+        assert_ne!(lease.cwd_tag(), filtered_tag);
+        lease.save(source, tip, Some(filtered_tag)).await;
+        drop(lease);
+
+        let lease1 = store.acquire(key).await.expect("first restore lease");
+        let (scratch1, _tip1) = lease1.load().await.expect("first restore");
+        assert_eq!(scratch1.path(), expected_path);
+        drop(scratch1);
+        drop(lease1);
+
+        let lease2 = store.acquire(key).await.expect("second restore lease");
+        let (scratch2, _tip2) = lease2.load().await.expect("second restore");
+        assert_eq!(scratch2.path(), expected_path);
+        drop(scratch2);
+        drop(lease2);
+        Ok(())
     }
 }

@@ -274,3 +274,23 @@ test("CLI-discovered Claude sends issues as one object without weakening local v
     expect(isJsonSchemaValueValid(tool.parameters, { op: "close", title: "Bug" })).toBe(false);
   });
 });
+
+test("engineArgs forwards options in deterministic order, normalizes boolean flags, and scopes state-dir per home", () => {
+  expect(addon.engineArgs({})).toEqual([]);
+  expect(
+    addon.engineArgs({
+      PI_NATIVE_AGY_STATE_TTL_SECS: "3600",
+      PI_NATIVE_AGY_IDLE_TTL_SECS: "2400",
+      PI_NATIVE_AGY_SANDBOX: "1",
+    }),
+  ).toEqual(["--sandbox=1", "--idle-ttl-secs=2400", "--state-ttl-secs=3600"]);
+  for (const value of ["1", "true", "TRUE", "yes", "y", "t", "on", " true "]) {
+    expect(addon.engineArgs({ PI_NATIVE_AGY_SANDBOX: value })).toEqual(["--sandbox=1"]);
+  }
+  for (const value of ["0", "false", "FALSE", "no", "n", "f", "off", " 0 "]) {
+    expect(addon.engineArgs({ PI_NATIVE_AGY_SANDBOX: value })).toEqual(["--sandbox=0"]);
+  }
+  expect(
+    addon.engineArgs({ PI_NATIVE_AGY_STATE_DIR: "/tmp/state" }, "/accounts/a@example.com"),
+  ).toEqual(["--state-dir=/tmp/state/a@example.com"]);
+});

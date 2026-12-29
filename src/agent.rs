@@ -1,5 +1,5 @@
 use crate::{
-    acp::{Pool, Worker},
+    acp::{Pool, Scratch, Worker},
     attempts,
     checkpoint::Tip,
     conversation::Source,
@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail, ensure};
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     time::Duration,
 };
 use tokio::time::{Instant, sleep_until, timeout};
@@ -63,6 +63,7 @@ pub struct State {
     pending: Option<Pending>,
     automatic: Option<Fingerprint>,
     text_only: bool,
+    allowed_tools: Option<HashSet<String>>,
     announced: VecDeque<Announcement>,
     answered: HashMap<String, (Fingerprint, Value)>,
     occupied: Option<u64>,
@@ -556,6 +557,13 @@ impl Worker {
             !self.state.text_only,
             "agy attempted a tool with toolChoice=none"
         );
+        if let Some(allowed) = &self.state.allowed_tools {
+            ensure!(
+                allowed.contains(&announcement.name),
+                "agy attempted disallowed tool {} with forced toolChoice",
+                announcement.name
+            );
+        }
         if let Some((key, answer)) = self.state.answered.get(&announcement.id) {
             ensure!(
                 *key == prompt::digest(&(&announcement.name, &announcement.args))?,
@@ -795,28 +803,25 @@ pub async fn run(
     );
     // A forced choice applies to one generation, not the lifetime of the
     // worker. The exposed inventory, not the one-shot hint, determines reuse.
-    let mut hint = String::new();
-    if required {
-        hint.push_str("\nInvoke a client tool before answering. Available client tools: ");
-        for t in &tools {
-            hint.push_str(mcp::TOOL_PREFIX);
-            hint.push_str(&t.name);
-            hint.push(' ');
-        }
-    }
     let identity = |owner: &str, menu: &[tools::Tool]| {
         prompt::digest(&(owner, model, &input.effort, &instructions, menu))
     };
     let mut key = identity(session, &tools)?;
-    // A named choice temporarily hides the other tools. Permit only the
-    // original full inventory to resume it, never a remapped alias.
-    let mut automatic = None;
-    if allowed.is_some() {
-        let full = tools::bridge(declarations.clone());
-        if full.len() > tools.len() && tools.iter().all(|t| full.contains(t)) {
-            automatic = Some(identity(session, &full)?);
-        }
-    }
+    // A named choice or text-only turn temporarily narrows the allowed tools.
+    // Permit reusing or expanding against the full inventory only when every
+    // filtered tool keeps its exact full-menu identity (never a remapped alias).
+    let full_tools = (text_only || allowed.is_some())
+        .then(|| tools::bridge(declarations))
+        .filter(|full| {
+            !full.is_empty()
+                && (text_only
+                    || (full.len() > tools.len() && tools.iter().all(|t| full.contains(t))))
+        });
+    let full_key = match &full_tools {
+        Some(full) => Some(identity(session, full)?),
+        None => None,
+    };
+    let mut automatic = if allowed.is_some() { full_key } else { None };
     let accepts = |state: &State| {
         state.accepts(
             &history,
@@ -827,22 +832,24 @@ pub async fn run(
         )
     };
     let store = pool.store.as_ref().filter(|_| is_scoped_session(session));
-    // A handoff is a text-only turn over a completed conversation. Keeping
-    // its existing MCP menu preserves the warm prefix. Enforce "none" at
-    // park() before granting permission or publishing any tool to omp.
-    let full = text_only.then(|| tools::bridge(declarations));
-    let handoff = if let Some(menu) = &full
+    // Keeping a warm worker's existing full MCP menu across toolChoice="none"
+    // or named forced toolChoice preserves the prompt prefix without menu
+    // churn. Enforce the restriction via prompt constraint + park() rejection.
+    let mut reused_full = false;
+    let mut forked_parked = false;
+    let warm_full = if let Some(fk) = full_key
         && !session.is_empty()
     {
-        let full_key = identity(session, menu)?;
-        pool.take(full_key, |w| !w.state.parked() && accepts(&w.state))
+        pool.take(fk, |w| !w.state.parked() && accepts(&w.state))
             .inspect(|_| {
-                key = full_key;
+                key = fk;
+                automatic = None;
+                reused_full = true;
             })
     } else {
         None
     };
-    let mut worker = if let Some(w) = handoff.or_else(|| pool.take(key, |w| accepts(&w.state))) {
+    let mut worker = if let Some(w) = warm_full.or_else(|| pool.take(key, |w| accepts(&w.state))) {
         w
     } else {
         let mut loaded = None;
@@ -850,35 +857,82 @@ pub async fn run(
         // A fork gets a fresh ACP identity and bridge, not the parent's
         // permission channel or its in-flight generation.
         let parent = session.split_once(":side:").map_or(session, |(id, _)| id);
-        let menu = full.as_deref().unwrap_or(&tools);
-        if !parent.is_empty()
-            && let Some(point) = pool.branches.get(identity(parent, menu)?)
-        {
-            let state = State::from(point.tip.clone());
-            if state.matches_prefix(
-                &history,
-                entries,
-                input.markup_defused,
-                &input.results,
-                &input.turn_media,
-            ) && let Ok(mut w) = point
-                .fork(pool, menu, &instructions, model, &input.effort)
-                .await
-            {
-                if point.parked {
-                    hint.push_str("\nThe fork closed the pending tool locally. Use the client-supplied result above, not the fork's cancellation notice.");
+        if !parent.is_empty() {
+            let mut branch_menus: Vec<(&[tools::Tool], bool)> = Vec::with_capacity(2);
+            if let Some(full) = &full_tools {
+                branch_menus.push((full, true));
+            }
+            branch_menus.push((&tools, false));
+            for (menu, is_full) in branch_menus {
+                let Some(point) = pool.branches.get(identity(parent, menu)?) else {
+                    continue;
+                };
+                let state = State::from(point.tip.clone());
+                if state.matches_prefix(
+                    &history,
+                    entries,
+                    input.markup_defused,
+                    &input.results,
+                    &input.turn_media,
+                ) && let Ok(mut w) = point
+                    .fork(
+                        pool,
+                        menu,
+                        &instructions,
+                        model,
+                        &input.effort,
+                        input.effort_explicit,
+                    )
+                    .await
+                {
+                    forked_parked = point.parked;
+                    key = identity(session, menu)?;
+                    if is_full {
+                        automatic = None;
+                        reused_full = true;
+                    }
+                    w.state = state;
+                    loaded = Some(w);
+                    break;
                 }
-                key = identity(session, menu)?;
-                w.state = state;
-                loaded = Some(w);
             }
         }
-        // A text-only branch may have restored the full menu. Acquire the
-        // matching lease, not one for the empty cold-start inventory.
-        let lease = match store {
-            Some(store) => store.acquire(key).await,
-            None => None,
-        };
+        let mut lease = None;
+        if loaded.is_none()
+            && let Some(fk) = full_key
+            && let Some(full) = &full_tools
+            && let Some(store) = store
+            && let Some(full_lease) = store.acquire(fk).await
+            && let Some((dir, tip)) = full_lease.load().await
+        {
+            let session_id = tip.session.clone();
+            let state = State::from(tip);
+            if accepts(&state) {
+                let mut w = Worker::spawn(pool, Some(full), instructions.clone(), dir, None)?;
+                w.session = session_id;
+                w.state = state;
+                // Never retry a generation, only a failed load before prompting.
+                if let Ok(Ok(())) = timeout(
+                    Duration::from_secs(60),
+                    w.configure(model, &input.effort, input.effort_explicit),
+                )
+                .await
+                {
+                    key = fk;
+                    automatic = None;
+                    reused_full = true;
+                    lease = Some(full_lease);
+                    loaded = Some(w);
+                }
+            }
+        }
+        // A text-only or forced branch may have restored the full menu. Acquire
+        // the matching lease, not one for the filtered cold-start inventory.
+        if lease.is_none()
+            && let Some(store) = store
+        {
+            lease = store.acquire(key).await;
+        }
         if loaded.is_none()
             && let Some(lease) = &lease
             && let Some((dir, tip)) = lease.load().await
@@ -890,8 +944,11 @@ pub async fn run(
                 w.session = session_id;
                 w.state = state;
                 // Never retry a generation, only a failed load before prompting.
-                if let Ok(Ok(())) =
-                    timeout(Duration::from_secs(60), w.configure(model, &input.effort)).await
+                if let Ok(Ok(())) = timeout(
+                    Duration::from_secs(60),
+                    w.configure(model, &input.effort, input.effort_explicit),
+                )
+                .await
                 {
                     loaded = Some(w);
                 }
@@ -900,10 +957,17 @@ pub async fn run(
         let mut worker = if let Some(w) = loaded {
             w
         } else {
-            let mut w = Worker::launch(pool, Some(&tools), instructions)?;
-            timeout(Duration::from_secs(60), w.configure(model, &input.effort))
-                .await
-                .context(StatusCode::GATEWAY_TIMEOUT)??;
+            let dir = match (&lease, pool.sandboxed()) {
+                (Some(lease), false) => Scratch::stable(lease.cwd_tag())?,
+                _ => Scratch::new()?,
+            };
+            let mut w = Worker::spawn(pool, Some(&tools), instructions, dir, None)?;
+            timeout(
+                Duration::from_secs(60),
+                w.configure(model, &input.effort, input.effort_explicit),
+            )
+            .await
+            .context(StatusCode::GATEWAY_TIMEOUT)??;
             w
         };
         worker.lease = lease;
@@ -916,11 +980,43 @@ pub async fn run(
             worker.lease = store.acquire(key).await;
         }
     }
-    if text_only && worker.bridge.as_ref().is_some_and(|b| !b.routes.is_empty()) {
-        hint.push_str("\nRespond with text only. Do not call any tools.");
-    }
     worker.state.automatic = automatic;
     worker.state.text_only = text_only;
+    worker.state.allowed_tools = allowed
+        .is_some()
+        .then(|| tools.iter().map(|t| t.name.clone()).collect());
+    let mut hint = String::new();
+    if text_only && worker.bridge.as_ref().is_some_and(|b| !b.routes.is_empty()) {
+        hint.push_str("\nRespond with text only. Do not call any tools.");
+    } else if required {
+        if reused_full && allowed.is_some() {
+            if tools.len() == 1 {
+                hint.push_str("\nInvoke a client tool before answering. Call only ");
+                hint.push_str(mcp::TOOL_PREFIX);
+                hint.push_str(&tools[0].name);
+                hint.push_str(". Do not call any other tool.");
+            } else {
+                hint.push_str(
+                    "\nInvoke a client tool before answering. Call only one of these allowed client tools and do not call any other tool: ",
+                );
+                for t in &tools {
+                    hint.push_str(mcp::TOOL_PREFIX);
+                    hint.push_str(&t.name);
+                    hint.push(' ');
+                }
+            }
+        } else {
+            hint.push_str("\nInvoke a client tool before answering. Available client tools: ");
+            for t in &tools {
+                hint.push_str(mcp::TOOL_PREFIX);
+                hint.push_str(&t.name);
+                hint.push(' ');
+            }
+        }
+    }
+    if forked_parked {
+        hint.push_str("\nThe fork closed the pending tool locally. Use the client-supplied result above, not the fork's cancellation notice.");
+    }
     let tail = &entries[worker.state.prefix.len()..];
     let mut resumed = false;
     if let Some(pending) = worker.state.pending.take() {
@@ -998,7 +1094,9 @@ pub async fn run(
                 confirmed_step: worker.state.confirmed_step.unwrap_or_default(),
             };
             if !parked && let Some(lease) = &worker.lease {
-                lease.save(source.clone(), tip.clone()).await;
+                lease
+                    .save(source.clone(), tip.clone(), worker.dir.stable_tag())
+                    .await;
             }
             let ttl = if parked {
                 crate::acp::PARKED_TTL

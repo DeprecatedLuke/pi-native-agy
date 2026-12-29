@@ -40,10 +40,12 @@ pub fn bridge<'a>(tools: impl Iterator<Item = &'a Value>) -> Vec<Tool> {
         let start = out.len();
         let mut add = |alias: &str, route, description: &str, fields: Value, required: &[&str]| {
             if !reserved.contains(alias) {
+                let mut schema = json!({"type":"object", "properties":fields, "required":required});
+                canonicalize_schema(&mut schema);
                 out.push(Tool {
                     name: alias.to_owned(),
                     description: description.to_owned(),
-                    schema: json!({"type":"object", "properties":fields, "required":required}),
+                    schema,
                     route,
                 });
             }
@@ -166,7 +168,7 @@ pub fn bridge<'a>(tools: impl Iterator<Item = &'a Value>) -> Vec<Tool> {
                 && (has(&["input"]) || has(&["path", "edits"]))
                 && !reserved.contains("edit_file");
             let mut schema = schema.clone();
-            schema.sort_all_objects();
+            canonicalize_schema(&mut schema);
             out.push(Tool {
                 name: if native_edit { "edit_file" } else { name }.to_owned(),
                 description: tool["description"].as_str().unwrap_or_default().to_owned(),
@@ -328,5 +330,298 @@ impl Route {
                 ("web_search", json!({"query":query}))
             }
         })
+    }
+}
+
+fn canonicalize_string_set(value: &mut Value) {
+    if let Value::Array(items) = value
+        && items.iter().all(Value::is_string)
+    {
+        items.sort_unstable_by(|a, b| a.as_str().cmp(&b.as_str()));
+        items.dedup_by(|a, b| a.as_str() == b.as_str());
+    }
+}
+
+fn canonicalize_schema_inner(value: &mut Value) {
+    let Value::Object(map) = value else {
+        return;
+    };
+    for (key, child) in map.iter_mut() {
+        match key.as_str() {
+            // Literal data keywords: object keys are already sorted, but array
+            // order and inner fields must stay semantically untouched.
+            "const" | "default" | "examples" => (),
+            "enum" => {
+                if let Value::Array(items) = child {
+                    items
+                        .sort_by_cached_key(|item| serde_json::to_string(item).unwrap_or_default());
+                    items.dedup();
+                }
+            }
+            "required" => canonicalize_string_set(child),
+            "dependentRequired" => {
+                if let Value::Object(deps) = child {
+                    for dep in deps.values_mut() {
+                        canonicalize_string_set(dep);
+                    }
+                }
+            }
+            "anyOf" => {
+                if let Value::Array(items) = child {
+                    for item in items.iter_mut() {
+                        canonicalize_schema_inner(item);
+                    }
+                    items
+                        .sort_by_cached_key(|item| serde_json::to_string(item).unwrap_or_default());
+                    items.dedup();
+                }
+            }
+            // oneOf duplicates change validation semantics (matching both
+            // duplicates fails oneOf), so sort deterministically without dedup.
+            "oneOf" => {
+                if let Value::Array(items) = child {
+                    for item in items.iter_mut() {
+                        canonicalize_schema_inner(item);
+                    }
+                    items
+                        .sort_by_cached_key(|item| serde_json::to_string(item).unwrap_or_default());
+                }
+            }
+            // Keyword maps whose keys are user property/definition names, not schema keywords.
+            "properties" | "patternProperties" | "$defs" | "definitions" | "dependentSchemas" => {
+                if let Value::Object(subschemas) = child {
+                    for sub in subschemas.values_mut() {
+                        canonicalize_schema_inner(sub);
+                    }
+                }
+            }
+            _ => match child {
+                Value::Object(_) => canonicalize_schema_inner(child),
+                Value::Array(items) => {
+                    for item in items.iter_mut() {
+                        canonicalize_schema_inner(item);
+                    }
+                }
+                _ => (),
+            },
+        }
+    }
+}
+
+pub(crate) fn canonicalize_schema(value: &mut Value) {
+    value.sort_all_objects();
+    canonicalize_schema_inner(value);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prompt;
+
+    fn decl(name: &str, schema: Value) -> Value {
+        json!({
+            "name": name,
+            "description": "test tool",
+            "parametersJsonSchema": schema
+        })
+    }
+
+    #[test]
+    fn permuting_required_enum_any_of_and_one_of_yields_identical_schema_and_key() {
+        let a = decl(
+            "deploy",
+            json!({
+                "type": "object",
+                "required": ["target", "mode", "target"],
+                "properties": {
+                    "mode": {
+                        "type": "string",
+                        "enum": ["prod", "staging", "dev"]
+                    },
+                    "target": {
+                        "anyOf": [
+                            {"type": "string", "enum": ["b", "a"]},
+                            {"type": "object", "required": ["z", "a"], "properties": {"z": {"type": "string"}, "a": {"type": "integer"}}}
+                        ]
+                    },
+                    "selector": {
+                        "oneOf": [
+                            {"type": "integer"},
+                            {"type": "string"}
+                        ]
+                    },
+                    "mixed_enum": {
+                        "enum": [true, "1", 1, null, {"b": 2, "a": 1}]
+                    }
+                }
+            }),
+        );
+        let b = decl(
+            "deploy",
+            json!({
+                "properties": {
+                    "mixed_enum": {
+                        "enum": [{"a": 1, "b": 2}, null, 1, "1", true]
+                    },
+                    "selector": {
+                        "oneOf": [
+                            {"type": "string"},
+                            {"type": "integer"}
+                        ]
+                    },
+                    "target": {
+                        "anyOf": [
+                            {"properties": {"a": {"type": "integer"}, "z": {"type": "string"}}, "required": ["a", "z"], "type": "object"},
+                            {"enum": ["a", "b"], "type": "string"}
+                        ]
+                    },
+                    "mode": {
+                        "enum": ["dev", "prod", "staging"],
+                        "type": "string"
+                    }
+                },
+                "required": ["mode", "target"],
+                "type": "object"
+            }),
+        );
+
+        let menu_a = bridge([&a].into_iter());
+        let menu_b = bridge([&b].into_iter());
+        assert_eq!(menu_a.len(), 1);
+        assert_eq!(menu_a[0].schema, menu_b[0].schema);
+        assert_eq!(
+            serde_json::to_string(&menu_a[0].schema).unwrap(),
+            serde_json::to_string(&menu_b[0].schema).unwrap()
+        );
+        assert_eq!(
+            prompt::digest(&("sess", "gemini-4-neon", "high", "sys", &menu_a)).unwrap(),
+            prompt::digest(&("sess", "gemini-4-neon", "high", "sys", &menu_b)).unwrap()
+        );
+        // Type distinctions inside enum remain intact (1 != "1").
+        let mixed = menu_a[0].schema["properties"]["mixed_enum"]["enum"]
+            .as_array()
+            .unwrap();
+        assert!(mixed.contains(&json!(1)));
+        assert!(mixed.contains(&json!("1")));
+        assert_eq!(mixed.len(), 5);
+        assert_eq!(menu_a[0].schema["required"], json!(["mode", "target"]));
+    }
+
+    #[test]
+    fn order_sensitive_arrays_and_property_names_are_preserved() {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "tuple": {
+                    "type": "array",
+                    "prefixItems": [
+                        {"type": "object", "required": ["b", "a"]},
+                        {"type": "string"}
+                    ]
+                },
+                "default_obj": {
+                    "type": "object",
+                    "default": {"required": ["z", "a"], "enum": [2, 1]}
+                },
+                "examples_field": {
+                    "type": "array",
+                    "examples": [[3, 1, 2]]
+                },
+                "required": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "default": ["b", "a"]
+                }
+            }
+        });
+        canonicalize_schema(&mut schema);
+        // prefixItems keeps its positional order, while inner subschemas are canonicalized.
+        assert_eq!(
+            schema["properties"]["tuple"]["prefixItems"][0]["required"],
+            json!(["a", "b"])
+        );
+        assert_eq!(
+            schema["properties"]["tuple"]["prefixItems"][1]["type"],
+            json!("string")
+        );
+        // Literal data inside default / examples is never reordered.
+        assert_eq!(
+            schema["properties"]["default_obj"]["default"]["required"],
+            json!(["z", "a"])
+        );
+        assert_eq!(
+            schema["properties"]["default_obj"]["default"]["enum"],
+            json!([2, 1])
+        );
+        assert_eq!(
+            schema["properties"]["examples_field"]["examples"],
+            json!([[3, 1, 2]])
+        );
+        assert_eq!(
+            schema["properties"]["required"]["default"],
+            json!(["b", "a"])
+        );
+    }
+
+    #[test]
+    fn enum_and_any_of_deduplicate_while_one_of_keeps_duplicates() {
+        let mut dup = json!({
+            "type": "object",
+            "properties": {
+                "kind": { "enum": ["b", "a", "b", 1, "1", 1] },
+                "either": {
+                    "anyOf": [
+                        { "type": "string" },
+                        { "type": "number" },
+                        { "type": "string" }
+                    ]
+                },
+                "exclusive": {
+                    "oneOf": [
+                        { "type": "string" },
+                        { "type": "string" }
+                    ]
+                }
+            }
+        });
+        let mut clean = json!({
+            "type": "object",
+            "properties": {
+                "kind": { "enum": [1, "1", "a", "b"] },
+                "either": {
+                    "anyOf": [
+                        { "type": "number" },
+                        { "type": "string" }
+                    ]
+                },
+                "exclusive": {
+                    "oneOf": [
+                        { "type": "string" },
+                        { "type": "string" }
+                    ]
+                }
+            }
+        });
+        canonicalize_schema(&mut dup);
+        canonicalize_schema(&mut clean);
+        assert_eq!(dup, clean);
+        assert_eq!(
+            dup["properties"]["kind"]["enum"].as_array().unwrap().len(),
+            4
+        );
+        assert_eq!(
+            dup["properties"]["either"]["anyOf"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            dup["properties"]["exclusive"]["oneOf"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
     }
 }
