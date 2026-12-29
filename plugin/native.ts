@@ -16,6 +16,39 @@ interface Addon {
   createEngine(helper: string, args: string[], env: Record<string, string>): Promise<Engine>;
 }
 
+const SANDBOX_TRUTHY = ["1", "true", "t", "yes", "y", "on"];
+export function assertSandboxEnabled(
+  value: string | undefined = process.env.PI_NATIVE_AGY_SANDBOX,
+): void {
+  if (value !== undefined && !SANDBOX_TRUTHY.includes(value.trim().toLowerCase())) {
+    throw new Error("PI_NATIVE_AGY_SANDBOX cannot be disabled: bubblewrap sandboxing is mandatory");
+  }
+}
+
+export function engineArgs(
+  source: Record<string, string | undefined> = process.env,
+  home?: string,
+): string[] {
+  assertSandboxEnabled(source.PI_NATIVE_AGY_SANDBOX);
+  const args: string[] = [];
+  // Bun's process.env may differ from libc's environment after omp startup.
+  for (const [name, option] of Object.entries({
+    BIN: "agy",
+    DIAG_DIR: "diag-dir",
+    IDLE_TTL_SECS: "idle-ttl-secs",
+    STATE_DIR: "state-dir",
+    STATE_TTL_SECS: "state-ttl-secs",
+    STATE_MAX_BYTES: "state-max-bytes",
+  })) {
+    const value = source[`PI_NATIVE_AGY_${name}`];
+    if (value === undefined) continue;
+    // Checkpoints refer to conversations in one home's profile.
+    const resolved = value && home && name === "STATE_DIR" ? join(value, basename(home)) : value;
+    args.push(`--${option}=${resolved}`);
+  }
+  return args;
+}
+
 // One engine per agy home; the empty key is the process's own login.
 const engines = new Map<string, Promise<Engine>>();
 
@@ -27,10 +60,6 @@ export function agyEnv(home?: string): Record<string, string> {
     "PATH",
     "HOME",
     "TMPDIR",
-    "XDG_CONFIG_HOME",
-    "XDG_DATA_HOME",
-    "XDG_RUNTIME_DIR",
-    "DBUS_SESSION_BUS_ADDRESS",
     "SSH_TTY",
     "HTTPS_PROXY",
     "HTTP_PROXY",
@@ -62,23 +91,8 @@ async function load(home?: string): Promise<Engine> {
   if (!existsSync(file))
     throw new Error("Missing pi-native-agy addon. Run task release from the repository root.");
   const addon: Addon = createRequire(import.meta.url)(file);
-  const args: string[] = [];
-  for (const [name, option] of Object.entries({
-    BIN: "agy",
-    SANDBOX: "sandbox",
-    DIAG_DIR: "diag-dir",
-    IDLE_TTL_SECS: "idle-ttl-secs",
-    STATE_DIR: "state-dir",
-    STATE_TTL_SECS: "state-ttl-secs",
-    STATE_MAX_BYTES: "state-max-bytes",
-  })) {
-    let value = process.env[`PI_NATIVE_AGY_${name}`];
-    // Checkpoints refer to conversations in one home's profile.
-    if (value && home && name === "STATE_DIR") value = join(value, basename(home));
-    if (value !== undefined) args.push(`--${option}=${value}`);
-  }
   const helper = join(dirname(file), "pi-native-agy-mcp");
-  const engine = await addon.createEngine(helper, args, agyEnv(home));
+  const engine = await addon.createEngine(helper, engineArgs(process.env, home), agyEnv(home));
   process.once("exit", () => engine.close());
   return engine;
 }

@@ -31,7 +31,7 @@ use tokio_stream::wrappers::ReceiverStream;
 
 const MAX_BODY: usize = 128 * 1024 * 1024;
 
-#[derive(Parser)]
+#[derive(Debug, PartialEq, Eq, Parser)]
 pub struct Config {
     #[arg(long, default_value = "agy")]
     agy: PathBuf,
@@ -43,12 +43,16 @@ pub struct Config {
     idle_ttl_secs: u64,
     #[command(flatten)]
     state: checkpoint::Options,
-    /// Isolate agy with Linux bubblewrap. Never fall back to an unrestricted process.
+    /// Bubblewrap isolation is mandatory on Linux and cannot be disabled.
     #[arg(
-        long, visible_alias = "bwrap",
-        action = clap::ArgAction::Set, num_args = 0..=1, require_equals = true,
-        default_missing_value = "true", default_value_t = false,
-        value_parser = clap::builder::BoolishValueParser::new()
+        long,
+        visible_alias = "bwrap",
+        action = clap::ArgAction::Set,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        default_value_t = true,
+        value_parser = parse_mandatory_sandbox
     )]
     sandbox: bool,
     /// Test the low-level SSE decoder against a loopback wire fixture.
@@ -59,6 +63,16 @@ pub struct Config {
     #[cfg(all(debug_assertions, feature = "fixtures"))]
     #[arg(long)]
     acp_fixture_port: Option<u16>,
+}
+
+fn parse_mandatory_sandbox(value: &str) -> std::result::Result<bool, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "t" | "yes" | "y" | "on" => Ok(true),
+        _ => Err(
+            "sandboxing is mandatory and cannot be disabled (PI_NATIVE_AGY_SANDBOX=0 is not supported)"
+                .to_owned(),
+        ),
+    }
 }
 
 pub struct Engine {
@@ -160,5 +174,40 @@ impl Engine {
             }
         });
         Sse::new(ReceiverStream::new(rx)).into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_rejects_disabling_sandbox_and_accepts_truthy_forms() {
+        let default = Config::try_parse_from(["pi-native-agy"]).unwrap();
+        for flag in [
+            "--sandbox",
+            "--bwrap",
+            "--sandbox=1",
+            "--sandbox=true",
+            "--bwrap=yes",
+        ] {
+            let parsed = Config::try_parse_from(["pi-native-agy", flag]).unwrap();
+            assert_eq!(parsed, default, "flag {flag} should match default");
+        }
+        for flag in [
+            "--sandbox=0",
+            "--sandbox=false",
+            "--bwrap=0",
+            "--sandbox=no",
+            "--sandbox=off",
+        ] {
+            let err = Config::try_parse_from(["pi-native-agy", flag])
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("sandboxing is mandatory"),
+                "expected mandatory sandbox error for {flag}, got: {err}"
+            );
+        }
     }
 }

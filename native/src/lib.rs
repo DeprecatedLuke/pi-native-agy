@@ -33,6 +33,20 @@ type EngineKey = (String, Vec<String>, Vec<(String, String)>);
 static ENGINES: LazyLock<std::sync::Mutex<HashMap<EngineKey, Weak<Engine>>>> =
     LazyLock::new(Default::default);
 
+fn validate_sandbox_env(env: &HashMap<String, String>) -> Result<()> {
+    if let Some(value) = env.get("PI_NATIVE_AGY_SANDBOX")
+        && !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "t" | "yes" | "y" | "on"
+        )
+    {
+        return Err(Error::from_reason(
+            "sandboxing is mandatory and cannot be disabled (PI_NATIVE_AGY_SANDBOX=0 is not supported)",
+        ));
+    }
+    Ok(())
+}
+
 #[napi]
 pub struct NativeEngine {
     engine: Option<Arc<Engine>>,
@@ -45,6 +59,7 @@ pub async fn create_engine(
     args: Vec<String>,
     env: HashMap<String, String>,
 ) -> Result<NativeEngine> {
+    validate_sandbox_env(&env)?;
     let mut sorted_env: Vec<(String, String)> =
         env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
     sorted_env.sort_unstable();

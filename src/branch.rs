@@ -46,9 +46,6 @@ impl Point {
         until: Instant,
     ) -> Result<Self> {
         let db = source.open()?;
-        // Never retain a reader that would block the CLI's next commit.
-        let mode: String = db.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
-        ensure!(mode == "wal" || source.sandboxed, "Not a WAL conversation");
         let bytes: i64 = db.query_row(
             "SELECT page_count * page_size FROM pragma_page_count, pragma_page_size",
             [],
@@ -87,7 +84,6 @@ impl Point {
             let source = Source {
                 root: dir.path().to_owned(),
                 session: self.tip.session.parse()?,
-                sandboxed: false,
             };
             let path = source.root.join(source.db_path());
             fs::create_dir_all(path.parent().unwrap())?;

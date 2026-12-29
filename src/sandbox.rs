@@ -9,38 +9,29 @@ use tokio::process::Command;
 pub const CWD: &str = "/work";
 pub const BRIDGE: &str = "/app/pi-native-agy";
 
-pub enum Launcher {
-    Direct(PathBuf),
-    #[cfg(target_os = "linux")]
-    Bubblewrap {
-        bwrap: PathBuf,
-        agy: PathBuf,
-    },
+#[cfg(target_os = "linux")]
+pub struct Launcher {
+    bwrap: PathBuf,
+    agy: PathBuf,
 }
 
+#[cfg(not(target_os = "linux"))]
+pub struct Launcher;
+
 impl Launcher {
-    pub fn new(agy: PathBuf, sandboxed: bool, path: Option<&str>) -> Result<Self> {
-        if !sandboxed {
-            let binary = if agy.is_relative() && agy.components().count() > 1 {
-                agy.canonicalize()?
-            } else {
-                agy
-            };
-            return Ok(Self::Direct(binary));
-        }
+    pub fn new(agy: PathBuf, path: Option<&str>) -> Result<Self> {
         #[cfg(not(target_os = "linux"))]
-        anyhow::bail!("The bwrap sandbox requires Linux");
+        {
+            let _ = (agy, path);
+            anyhow::bail!("The bwrap sandbox requires Linux");
+        }
         #[cfg(target_os = "linux")]
-        Ok(Self::Bubblewrap {
+        Ok(Self {
             bwrap: linux::executable(Path::new("bwrap"), path)
                 .context("Sandbox requested but bwrap is not on PATH")?,
             agy: linux::executable(&agy, path)
                 .context("Cannot locate agy; install it or set PI_NATIVE_AGY_BIN")?,
         })
-    }
-
-    pub fn sandboxed(&self) -> bool {
-        !matches!(self, Self::Direct(_))
     }
 
     pub fn command(
@@ -50,34 +41,18 @@ impl Launcher {
         helper: Option<&Path>,
         env: &HashMap<String, String>,
     ) -> Result<Command> {
-        match self {
-            Self::Direct(agy) => {
-                let _ = (profile, helper);
-                // Inherit only the environment selected by the plugin.
-                let mut cmd = Command::new(agy);
-                cmd.env_clear()
-                    .envs(env)
-                    .env("AGY_CLI_DISABLE_AUTO_UPDATE", "1");
-                if let Some(dir) = dir {
-                    cmd.current_dir(dir);
-                } else if let Some(home) = env.get("HOME").map(Path::new).filter(|p| p.is_dir()) {
-                    cmd.current_dir(home);
-                }
-                Ok(cmd)
-            }
-            #[cfg(target_os = "linux")]
-            Self::Bubblewrap { bwrap, agy } => {
-                linux::command(bwrap, agy, dir, profile, helper, env)
-                    .context("Cannot prepare the agy bwrap sandbox")
-            }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (dir, profile, helper, env);
+            anyhow::bail!("The bwrap sandbox requires Linux");
         }
+        #[cfg(target_os = "linux")]
+        linux::command(&self.bwrap, &self.agy, dir, profile, helper, env)
+            .context("Cannot prepare the agy bwrap sandbox")
     }
 }
 
-pub fn open_profile_file(root: &Path, path: &Path, sandboxed: bool) -> Option<File> {
-    if !sandboxed {
-        return File::open(root.join(path)).ok();
-    }
+pub fn open_profile_file(root: &Path, path: &Path) -> Option<File> {
     // The worker can modify its own mounted directories. Never follow a symlink it
     // placed there out into the host filesystem or block on a FIFO.
     #[cfg(target_os = "linux")]
@@ -95,7 +70,10 @@ pub fn open_profile_file(root: &Path, path: &Path, sandboxed: bool) -> Option<Fi
         file.metadata().ok()?.is_file().then_some(file)
     }
     #[cfg(not(target_os = "linux"))]
-    None
+    {
+        let _ = (root, path);
+        None
+    }
 }
 
 #[cfg(target_os = "linux")]

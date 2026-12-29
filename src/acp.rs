@@ -80,7 +80,6 @@ pub struct Worker {
     pub lease: Option<Arc<crate::checkpoint::Lease>>,
     instructions: String,
     pub dir: Scratch,
-    pub sandboxed: bool,
     pub profile: Option<PathBuf>,
     pub session: String,
     fork_from: Option<String>,
@@ -105,10 +104,7 @@ impl Worker {
         dir: Scratch,
         fork_from: Option<String>,
     ) -> Result<Self> {
-        let sandboxed = pool.launcher.sandboxed();
-        let bridge = tools
-            .map(|t| Bridge::install(dir.path(), t, sandboxed, &pool.helper))
-            .transpose()?;
+        let bridge = tools.map(|t| Bridge::install(dir.path(), t)).transpose()?;
         let profile = pool.profile.clone();
         #[cfg(all(debug_assertions, feature = "fixtures"))]
         let fixture = pool.wire_port.or(pool.acp_fixture_port);
@@ -135,14 +131,13 @@ impl Worker {
             profile
         };
         let mut cmd = pool.launcher.command(
-            Some(dir.path()),
+            bridge.as_ref().map(|_| dir.path()),
             profile.as_deref(),
             bridge.as_ref().map(|_| pool.helper.as_path()),
             &pool.env,
         )?;
         cmd.arg("acp")
             .arg("--include-default-customizations=false")
-            .current_dir(dir.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -150,30 +145,8 @@ impl Worker {
         if bridge.is_some() {
             cmd.args(["--agent", "pi-native-agy"]);
         }
-        // Fork only the pinned copy. Pointing session/fork at the live
-        // profile would race later prompts and could include a failed draft.
-        let profile = if !sandboxed && fork_from.is_some() && profile.as_deref() != Some(dir.path())
-        {
-            let login = Path::new("antigravity-cli/antigravity-oauth-token");
-            if let Some(root) = &profile
-                && root.join(login).is_file()
-            {
-                std::os::unix::fs::symlink(root.join(login), dir.path().join(login))?;
-            }
-            cmd.arg("--gemini-dir").arg(dir.path());
-            Some(dir.path().to_owned())
-        } else {
-            profile
-        };
         #[cfg(all(debug_assertions, feature = "fixtures"))]
         if let Some(port) = fixture {
-            if !sandboxed {
-                cmd.arg("--gemini-dir")
-                    .arg(dir.path())
-                    .env_clear()
-                    .env("HOME", dir.path())
-                    .env("PATH", pool.env.get("PATH").context("agy requires PATH")?);
-            }
             let endpoint = format!("http://127.0.0.1:{port}");
             cmd.arg("--cloud_code_endpoint")
                 .arg(&endpoint)
@@ -183,17 +156,10 @@ impl Worker {
                 .env("NO_PROXY", "127.0.0.1,localhost")
                 .env("SSH_TTY", "pi-native-agy");
         }
-        cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "1");
-        let profile = if sandboxed {
-            Some(dir.path().to_owned())
-        } else {
-            profile
-        };
-        let mut process = cmd.spawn().context(if sandboxed {
-            "Cannot start agy in the bwrap sandbox"
-        } else {
-            "Cannot start agy acp; install agy or set PI_NATIVE_AGY_BIN"
-        })?;
+        let profile = Some(dir.path().to_owned());
+        let mut process = cmd
+            .spawn()
+            .context("Cannot start agy in the bwrap sandbox")?;
         let stdin = process.stdin.take().unwrap();
         let lines = BufReader::new(process.stdout.take().unwrap()).lines();
         Ok(Self {
@@ -201,7 +167,6 @@ impl Worker {
             stdin,
             lines,
             dir,
-            sandboxed,
             profile,
             bridge,
             instructions,
@@ -245,12 +210,10 @@ impl Worker {
             }
             if let Some(e) = msg["error"]["message"].as_str() {
                 if msg["error"]["code"] == -32000 {
-                    let reason = if self.sandboxed {
+                    return Err(anyhow::anyhow!(
                         "agy file login required for the sandbox; run SSH_TTY=pi-native-agy agy acp --login"
-                    } else {
-                        "agy authentication required"
-                    };
-                    return Err(anyhow::anyhow!(reason).context(StatusCode::UNAUTHORIZED));
+                    )
+                    .context(StatusCode::UNAUTHORIZED));
                 }
                 bail!("agy {method}: {e}");
             }
@@ -272,16 +235,10 @@ impl Worker {
                 }),
             )
             .await;
-        let init = if self.sandboxed {
-            init.context("agy bwrap sandbox initialization failed; check bubblewrap and unprivileged user namespaces")?
-        } else {
-            init?
-        };
-        let cwd = if self.sandboxed {
-            std::path::Path::new(sandbox::CWD)
-        } else {
-            self.dir.path()
-        };
+        let init = init.context(
+            "agy bwrap sandbox initialization failed; check bubblewrap and unprivileged user namespaces",
+        )?;
+        let cwd = std::path::Path::new(sandbox::CWD);
         let servers = self
             .bridge
             .as_ref()
@@ -526,7 +483,7 @@ impl Pool {
     ) -> Result<Self> {
         let crate::Config {
             agy,
-            sandbox: sandboxed,
+            sandbox: _,
             diag_dir,
             idle_ttl_secs,
             state,
@@ -539,7 +496,7 @@ impl Pool {
             .canonicalize()
             .context("Cannot locate pi-native-agy-mcp; run task release")?;
         let profile = env.get("HOME").map(|home| Path::new(home).join(".gemini"));
-        let launcher = sandbox::Launcher::new(agy, sandboxed, env.get("PATH").map(String::as_str))?;
+        let launcher = sandbox::Launcher::new(agy, env.get("PATH").map(String::as_str))?;
         if let Some(path) = &diag_dir {
             crate::conversation::private_dir(path)?;
         }
@@ -547,7 +504,7 @@ impl Pool {
         let fixture = acp_fixture_port.is_some() || wire_port.is_some();
         #[cfg(not(all(debug_assertions, feature = "fixtures")))]
         let fixture = false;
-        let store = crate::checkpoint::Store::new(state, sandboxed, fixture, profile.clone())?;
+        let store = crate::checkpoint::Store::new(state, fixture)?;
         let idle = Arc::new(Mutex::new(VecDeque::<Idle>::new()));
         let weak = Arc::downgrade(&idle);
         let branches = Arc::new(crate::branch::Cache::default());
@@ -597,18 +554,15 @@ impl Pool {
         const MAX_USAGE_STDOUT: u64 = 256 * 1024;
         const MAX_USAGE_STDERR: u64 = 64 * 1024;
 
-        let sandboxed = self.launcher.sandboxed();
-        if sandboxed {
-            let has_login = self
-                .profile
-                .as_ref()
-                .is_some_and(|p| p.join("antigravity-cli/antigravity-oauth-token").is_file());
-            if !has_login {
-                return Err(anyhow::anyhow!(
-                    "agy file login required for the sandbox; run SSH_TTY=pi-native-agy agy acp --login"
-                )
-                .context(StatusCode::UNAUTHORIZED));
-            }
+        let has_login = self
+            .profile
+            .as_ref()
+            .is_some_and(|p| p.join("antigravity-cli/antigravity-oauth-token").is_file());
+        if !has_login {
+            return Err(anyhow::anyhow!(
+                "agy file login required for the sandbox; run SSH_TTY=pi-native-agy agy acp --login"
+            )
+            .context(StatusCode::UNAUTHORIZED));
         }
 
         async fn read_bounded(mut reader: impl AsyncRead + Unpin, limit: u64) -> Result<Vec<u8>> {
@@ -633,11 +587,9 @@ impl Pool {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .kill_on_drop(true);
-            let mut child = cmd.spawn().context(if sandboxed {
-                "Cannot start agy in the bwrap sandbox"
-            } else {
-                "Cannot start agy; install agy or set PI_NATIVE_AGY_BIN"
-            })?;
+            let mut child = cmd
+                .spawn()
+                .context("Cannot start agy in the bwrap sandbox")?;
             let stdout = child.stdout.take().unwrap();
             let stderr = child.stderr.take().unwrap();
             let (stdout, stderr) = tokio::try_join!(

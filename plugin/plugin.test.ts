@@ -276,6 +276,90 @@ test("CLI-discovered Claude sends issues as one object without weakening local v
   });
 });
 
+test("assertSandboxEnabled allows unset and truthy values and rejects falsy or invalid values", () => {
+  for (const value of [undefined, "1", "true", "t", "yes", "y", "on", " TRUE "]) {
+    expect(() => addon.assertSandboxEnabled(value)).not.toThrow();
+  }
+  for (const value of ["", "0", "false", "f", "off", "no", "n", "FALSE", " 0 ", "maybe"]) {
+    expect(() => addon.assertSandboxEnabled(value)).toThrow(/sandboxing is mandatory/i);
+  }
+});
+
+test("engineArgs forwards options in deterministic order, omits --sandbox, and rejects falsy PI_NATIVE_AGY_SANDBOX", () => {
+  expect(addon.engineArgs({})).toEqual([]);
+  expect(
+    addon.engineArgs({
+      PI_NATIVE_AGY_STATE_TTL_SECS: "3600",
+      PI_NATIVE_AGY_IDLE_TTL_SECS: "2400",
+      PI_NATIVE_AGY_SANDBOX: "1",
+    }),
+  ).toEqual(["--idle-ttl-secs=2400", "--state-ttl-secs=3600"]);
+  for (const value of ["1", "true", "TRUE", "yes", "y", "t", "on", " true "]) {
+    expect(addon.engineArgs({ PI_NATIVE_AGY_SANDBOX: value })).toEqual([]);
+  }
+  for (const value of ["0", "false", "FALSE", "no", "n", "f", "off", " 0 ", ""]) {
+    expect(() => addon.engineArgs({ PI_NATIVE_AGY_SANDBOX: value })).toThrow(
+      /sandboxing is mandatory/i,
+    );
+  }
+});
+
+test("agyEnv omits desktop XDG and DBus variables", () => {
+  const keys = [
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS",
+  ] as const;
+  const previous = keys.map((key) => [key, process.env[key]] as const);
+  try {
+    for (const key of keys) process.env[key] = `/tmp/${key.toLowerCase()}`;
+    const env = addon.agyEnv();
+    for (const key of keys) expect(env).not.toHaveProperty(key);
+  } finally {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
+test("piNativeAgy throws when PI_NATIVE_AGY_SANDBOX is disabled and registers cleanly otherwise", () => {
+  const previous = process.env.PI_NATIVE_AGY_SANDBOX;
+  const createHost = () => {
+    let registered = 0;
+    const host: Pick<ExtensionAPI, "registerProvider" | "on" | "getThinkingLevel" | "setModel"> = {
+      registerProvider() {
+        registered += 1;
+      },
+      on() {},
+      getThinkingLevel: () => undefined,
+      async setModel() {
+        return true;
+      },
+    };
+    return { host: host as ExtensionAPI, count: () => registered };
+  };
+  try {
+    for (const value of [undefined, "1"]) {
+      if (value === undefined) delete process.env.PI_NATIVE_AGY_SANDBOX;
+      else process.env.PI_NATIVE_AGY_SANDBOX = value;
+      const { host, count } = createHost();
+      expect(() => piNativeAgy(host)).not.toThrow();
+      expect(count()).toBe(1);
+    }
+    for (const value of ["0", "false"]) {
+      process.env.PI_NATIVE_AGY_SANDBOX = value;
+      const { host, count } = createHost();
+      expect(() => piNativeAgy(host)).toThrow(/sandboxing is mandatory/i);
+      expect(count()).toBe(0);
+    }
+  } finally {
+    if (previous === undefined) delete process.env.PI_NATIVE_AGY_SANDBOX;
+    else process.env.PI_NATIVE_AGY_SANDBOX = previous;
+  }
+});
+
 test("usage.fetchUsage delegates to nativeRequest('usage'), parses limits, and surfaces errors", async () => {
   const previous = process.env.PI_NATIVE_AGY_ACCOUNTS_DIR;
   delete process.env.PI_NATIVE_AGY_ACCOUNTS_DIR;

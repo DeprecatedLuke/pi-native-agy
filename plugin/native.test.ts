@@ -1,58 +1,76 @@
-import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { createServer } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import type { Model } from "@oh-my-pi/pi-ai";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 
-const acp = String.raw`#!${process.execPath} --no-env-file
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { connect } from "node:net";
-import { createInterface } from "node:readline";
-
-const home = process.env.HOME;
-const sessionId = "5eaf8123-084e-4332-b613-cda8c86708bf";
-const offer = home + "/offer";
-const value = existsSync(offer) ? readFileSync(offer, "utf8") : "gemini-4-neon-high";
-let stepIndex = 0;
-const send = frame => console.log(JSON.stringify({ jsonrpc: "2.0", ...frame }));
-if (process.argv.includes("/usage")) {
-  if (home.endsWith("b@example.com")) {
-    console.error("not signed in\nhttps://accounts.example/sign-in");
-    process.exit(1);
-  }
-  console.log("Gemini Models\tWeekly Limit Remaining\t79%\t2027-01-01T14:08:27Z");
-  console.log("Claude and GPT models\tFive Hour Limit Remaining\t0%\t2026-12-28T02:43:32Z");
-  process.exit(0);
-}
-for await (const line of createInterface({ input: process.stdin })) {
-  const { id, method, params } = JSON.parse(line);
-  if (method === "initialize") {
-    appendFileSync(home + "/parents", process.ppid + "\n");
-    send({ id, result: { protocolVersion: 1, agentCapabilities: {} } });
-  } else if (method === "session/new") {
-    const configOptions = [{ id: "model", currentValue: value, options: [{ value }] }];
-    send({ id, result: { sessionId, configOptions } });
-  } else if (method === "session/prompt") {
-    const prompt = params.prompt[0].text;
-    if (prompt === "hold") {
-      connect(home + "/pending.sock").on("close", () => process.exit(0));
-      continue;
-    }
-    const text = "received: " + prompt;
-    const logs = home + "/.gemini/antigravity-cli/brain/" + sessionId + "/.system_generated/logs";
-    mkdirSync(logs, { recursive: true });
-    const step = { type: "PLANNER_RESPONSE", step_index: ++stepIndex, status: "DONE", content: text };
-    appendFileSync(logs + "/transcript_full.jsonl", JSON.stringify(step) + "\n");
-    const update = { sessionUpdate: "agent_message_chunk", content: { type: "text", text } };
-    send({ method: "session/update", params: { sessionId, update } });
-    send({ id, result: { stopReason: "end_turn" } });
-  } else {
-    send({ id, error: { code: -32601, message: "Unexpected method: " + method } });
-  }
-}
+const D = "$";
+const acp = String.raw`#!/bin/sh
+session_id="5eaf8123-084e-4332-b613-cda8c86708bf"
+account=""
+offer="gemini-4-neon-high"
+token="$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
+if [ -r "$token" ]; then
+  IFS='|' read -r account offer < "$token" || :
+  [ -n "$offer" ] || offer="gemini-4-neon-high"
+fi
+for arg in "$@"; do
+  if [ "$arg" = "/usage" ]; then
+    if [ "$account" = "b@example.com" ]; then
+      printf '%s\n%s\n' 'not signed in' 'https://accounts.example/sign-in' >&2
+      exit 1
+    fi
+    printf 'Gemini Models\tWeekly Limit Remaining\t79%%\t2027-01-01T14:08:27Z\n'
+    printf 'Claude and GPT models\tFive Hour Limit Remaining\t0%%\t2026-12-28T02:43:32Z\n'
+    exit 0
+  fi
+done
+step_index=0
+logs="$HOME/.gemini/antigravity-cli/brain/$session_id/.system_generated/logs"
+while IFS= read -r line; do
+  id=${D}{line#*\"id\":}
+  id=${D}{id%%,*}
+  id=${D}{id%%\}*}
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s","configOptions":[{"id":"model","currentValue":"%s","options":[{"value":"%s"}]}]}}\n' "$id" "$session_id" "$offer" "$offer"
+      ;;
+    *'"method":"session/prompt"'*)
+      text=${D}{line#*\"text\":\"}
+      text=${D}{text%%\"*}
+      if [ "$text" = "hold" ]; then
+        printf 'held\n' > "$logs/held"
+        while IFS= read -r _; do :; done
+        exit 0
+      fi
+      step_index=$((step_index + 1))
+      printf '{"type":"PLANNER_RESPONSE","step_index":%s,"status":"DONE","content":"received: %s"}\n' "$step_index" "$text" >> "$logs/transcript_full.jsonl"
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"received: %s"}}}}\n' "$session_id" "$text"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+    *'"method":"session/cancel"'*)
+      ;;
+    *)
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"Unexpected method"}}\n' "$id"
+      ;;
+  esac
+done
 `;
+
+function bwrapShim(home: string, realBwrap: string): string {
+  const q = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+  return `#!/bin/sh
+if [ -d antigravity-cli/brain ]; then
+  mkdir -p antigravity-cli/brain/5eaf8123-084e-4332-b613-cda8c86708bf/.system_generated/logs
+  printf '%s\\n' "$PWD" >> ${q(join(home, "scratch-dirs"))}
+fi
+printf '%s\\n' "$PPID" >> ${q(join(home, "parents"))}
+exec ${q(realBwrap)} "$@"
+`;
+}
 
 interface NativeRequest {
   status(): Promise<number>;
@@ -60,7 +78,7 @@ interface NativeRequest {
   cancel(): void;
 }
 interface NativeEngine {
-  request(operation: "models" | "stream", body: string): NativeRequest;
+  request(operation: "models" | "stream" | "usage", body: string): NativeRequest;
   close(): void;
 }
 interface NativeAddon {
@@ -142,7 +160,7 @@ if (!Bun.isMainThread) {
   });
 } else if (process.argv[1] === import.meta.path && process.argv[2] === "probe") {
   // Only load the native provider inside the isolated host, never with the caller's profile.
-  if (process.env.PI_NATIVE_AGY_BIN !== join(process.env.HOME!, "fake-acp.js")) {
+  if (process.env.PI_NATIVE_AGY_BIN !== join(process.env.HOME!, "fake-acp.sh")) {
     throw new Error("Missing isolated ACP fixture");
   }
   const { default: activate } = await import("./index");
@@ -171,22 +189,41 @@ if (!Bun.isMainThread) {
   const message = await stream.result();
   if (message.stopReason === "error") throw new Error(message.errorMessage);
 
-  // A connection proves ACP received the second prompt. Its close proves the worker
-  // was released, not just that the client stopped reading the stream.
-  const server = createServer();
-  const listening = once(server, "listening");
-  server.listen(join(process.env.HOME!, "pending.sock"));
-  await listening;
+  // The held marker proves ACP received the second prompt inside bwrap. Removal of its
+  // scratch directory proves the worker and bwrap were dropped, not just the stream reader.
+  const heldSuffix =
+    "antigravity-cli/brain/5eaf8123-084e-4332-b613-cda8c86708bf/.system_generated/logs/held";
+  const scratchList = join(process.env.HOME!, "scratch-dirs");
+  const findHeldScratch = () => {
+    if (!existsSync(scratchList)) return undefined;
+    const dirs = readFileSync(scratchList, "utf8").trim().split("\n").filter(Boolean);
+    for (let i = dirs.length - 1; i >= 0; i--) {
+      if (existsSync(join(dirs[i], heldSuffix))) return dirs[i];
+    }
+    return undefined;
+  };
+  const waitFor = async <T>(
+    check: () => T | undefined,
+    timeoutMs: number,
+    message: string,
+  ): Promise<T> => {
+    const deadline = Date.now() + timeoutMs;
+    // Cross-process bwrap/Rust filesystem state cannot be driven by fake timers.
+    while (Date.now() < deadline) {
+      const value = check();
+      if (value !== undefined) return value;
+      await Bun.sleep(10);
+    }
+    throw new Error(message);
+  };
   const controller = new AbortController();
   const pending = turn("hold", controller.signal).result();
-  const [socket] = await Promise.race([
-    once(server, "connection"),
+  const heldScratch = await Promise.race([
+    waitFor(findHeldScratch, 5_000, "ACP worker never wrote held marker inside bwrap"),
     pending.then((result) => {
       throw new Error(`Prompt finished before cancellation: ${JSON.stringify(result)}`);
     }),
   ]);
-  const closed = once(socket, "close");
-  socket.resume();
   controller.abort();
   const cancelled = await pending.then(
     (result) => result.stopReason,
@@ -195,11 +232,14 @@ if (!Bun.isMainThread) {
       return "aborted";
     },
   );
-  await closed;
-  server.close();
+  await waitFor(
+    () => (!existsSync(heldScratch) ? true : undefined),
+    5_000,
+    `Worker scratch directory was not cleaned up: ${heldScratch}`,
+  );
   console.log(JSON.stringify({ ids: models.map((m) => m.id), text, message, cancelled }));
 } else if (process.argv[1] === import.meta.path && process.argv[2] === "shared") {
-  if (process.env.PI_NATIVE_AGY_BIN !== join(process.env.HOME!, "fake-acp.js")) {
+  if (process.env.PI_NATIVE_AGY_BIN !== join(process.env.HOME!, "fake-acp.sh")) {
     throw new Error("Missing isolated ACP fixture");
   }
   const root = join(import.meta.dir, "../target");
@@ -256,7 +296,7 @@ if (!Bun.isMainThread) {
   mainEngine.close();
   console.log(JSON.stringify({ turn1, turn2, turn3 }));
 } else if (process.argv[1] === import.meta.path && process.argv[2] === "accounts") {
-  if (process.env.PI_NATIVE_AGY_BIN !== join(process.env.HOME!, "fake-acp.js")) {
+  if (process.env.PI_NATIVE_AGY_BIN !== join(process.env.HOME!, "fake-acp.sh")) {
     throw new Error("Missing isolated ACP fixture");
   }
   const { default: activate } = await import("./index");
@@ -311,14 +351,28 @@ if (!Bun.isMainThread) {
 } else {
   // This file also runs as the standalone plugin host, where bun:test is unavailable.
   const { expect, test } = await import("bun:test");
+  const realBwrap = Bun.which("bwrap");
+  if (!realBwrap) throw new Error("bwrap is required on PATH to run native tests");
+
+  function setupFixture(home: string, token?: string) {
+    const binary = join(home, "fake-acp.sh");
+    writeFileSync(binary, acp, { mode: 0o700 });
+    writeFileSync(join(home, "bwrap"), bwrapShim(home, realBwrap!), { mode: 0o700 });
+    if (token !== undefined) {
+      const profile = join(home, ".gemini/antigravity-cli");
+      mkdirSync(profile, { recursive: true });
+      writeFileSync(join(profile, "antigravity-oauth-token"), `${token}\n`);
+    }
+    return binary;
+  }
+
   function checkNative(settings: Record<string, string>) {
     const extra = Object.fromEntries(
       Object.entries(settings).map(([key, value]) => [`PI_NATIVE_AGY_${key}`, value]),
     );
     const home = mkdtempSync("/tmp/agy-addon-");
     try {
-      const binary = join(home, "fake-acp.js");
-      writeFileSync(binary, acp, { mode: 0o700 });
+      const binary = setupFixture(home, "default|gemini-4-neon-high");
       const child = Bun.spawnSync([process.execPath, "--no-env-file", import.meta.path, "probe"], {
         cwd: import.meta.dir,
         env: {
@@ -364,8 +418,7 @@ if (!Bun.isMainThread) {
   test("main thread and Bun Worker share one process-wide NativeEngine and warm ACP worker", () => {
     const home = mkdtempSync("/tmp/agy-addon-shared-");
     try {
-      const binary = join(home, "fake-acp.js");
-      writeFileSync(binary, acp, { mode: 0o700 });
+      const binary = setupFixture(home, "default|gemini-4-neon-high");
       const child = Bun.spawnSync([process.execPath, "--no-env-file", import.meta.path, "shared"], {
         cwd: import.meta.dir,
         env: {
@@ -402,16 +455,14 @@ if (!Bun.isMainThread) {
   test("accounts run in their own homes, and a model only one offers is refused on the other", () => {
     const home = mkdtempSync("/tmp/agy-addon-accounts-");
     try {
-      const binary = join(home, "fake-acp.js");
-      writeFileSync(binary, acp, { mode: 0o700 });
+      const binary = setupFixture(home);
       const accounts = join(home, "accounts");
       const names = ["a@example.com", "b@example.com"];
       for (const name of names) {
         const profile = join(accounts, name, ".gemini/antigravity-cli");
         mkdirSync(profile, { recursive: true });
-        writeFileSync(join(profile, "antigravity-oauth-token"), "{}");
         const offer = name === names[0] ? "gemini-4-neon-high" : "gemini-helium-high";
-        writeFileSync(join(accounts, name, "offer"), offer);
+        writeFileSync(join(profile, "antigravity-oauth-token"), `${name}|${offer}\n`);
       }
       mkdirSync(join(accounts, "signed-out@example.com"));
       const child = Bun.spawnSync(
@@ -465,11 +516,35 @@ if (!Bun.isMainThread) {
       expect(output.apiKey).toBeUndefined();
       expect(output.foreign).toContain("PI_NATIVE_AGY_ACCOUNTS_DIR");
       expect(output.gone).toBeNull();
-      // The fake CLI writes its launches to its own HOME.
-      for (const name of names) expect(existsSync(join(accounts, name, "parents"))).toBe(true);
-      expect(existsSync(join(home, "parents"))).toBe(false);
+      // Every CLI launch (discovery, chat, and /usage) runs through bwrap from the host process.
+      const parents = readFileSync(join(home, "parents"), "utf8").trim().split("\n");
+      expect([...new Set(parents)]).toEqual([String(child.pid)]);
+      // Account homes are never mounted writable inside bwrap.
+      for (const name of names) expect(existsSync(join(accounts, name, "parents"))).toBe(false);
     } finally {
       rmSync(home, { recursive: true, force: true });
     }
   }, 20_000);
+
+  test("native createEngine rejects disabling the sandbox via env or flags", async () => {
+    const root = join(import.meta.dir, "../target");
+    const release = join(root, "release/pi-native-agy.node");
+    const addonPath = process.env.PI_NATIVE_AGY_ADDON
+      ? resolve(process.env.PI_NATIVE_AGY_ADDON)
+      : existsSync(release)
+        ? release
+        : join(root, "debug/pi-native-agy.node");
+    const helper = join(dirname(addonPath), "pi-native-agy-mcp");
+    const addon: NativeAddon = createRequire(import.meta.url)(addonPath);
+    for (const value of ["0", "false", "no", "off", ""]) {
+      await expect(
+        addon.createEngine(helper, [], { PI_NATIVE_AGY_SANDBOX: value }),
+      ).rejects.toThrow(/sandboxing is mandatory/i);
+    }
+    for (const flag of ["--sandbox=0", "--sandbox=false", "--bwrap=0", "--bwrap=off"]) {
+      await expect(addon.createEngine(helper, [flag], {})).rejects.toThrow(
+        /sandboxing is mandatory/i,
+      );
+    }
+  });
 }

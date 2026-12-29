@@ -146,7 +146,6 @@ pub async fn confirm(
 ) -> Result<(u64, Vec<Value>, bool)> {
     let root = worker.profile.clone().context("Missing agy profile")?;
     let file = path(&worker.session)?;
-    let sandboxed = worker.sandboxed;
     // Read only the tail needed for this delivery, not the whole conversation.
     // Allow JSON escaping, large tool arguments and the recovery diagnostics.
     let bytes: usize = blocks
@@ -166,7 +165,7 @@ pub async fn confirm(
             if delay > 0 {
                 std::thread::sleep(Duration::from_millis(delay));
             }
-            let Some(mut f) = sandbox::open_profile_file(&root, &file, sandboxed) else {
+            let Some(mut f) = sandbox::open_profile_file(&root, &file) else {
                 continue;
             };
             let start = f.metadata()?.len().saturating_sub(window);

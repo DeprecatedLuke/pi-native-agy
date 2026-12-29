@@ -29,7 +29,6 @@ pub fn private_dir(path: &Path) -> Result<()> {
 pub struct Source {
     pub root: PathBuf,
     pub session: Uuid,
-    pub sandboxed: bool,
 }
 
 impl Source {
@@ -37,7 +36,6 @@ impl Source {
         Some(Self {
             root: worker.profile.clone()?,
             session: Uuid::parse_str(&worker.session).ok()?,
-            sandboxed: worker.sandboxed,
         })
     }
 
@@ -46,7 +44,7 @@ impl Source {
     }
 
     pub fn copy(&self, relative: &Path, dest: &Path, max: u64) -> Result<u64> {
-        let file = sandbox::open_profile_file(&self.root, relative, self.sandboxed)
+        let file = sandbox::open_profile_file(&self.root, relative)
             .context("Missing regular agy profile file")?;
         let size = file.metadata()?.len();
         ensure!(size <= max, "agy file exceeds storage limit");
@@ -62,23 +60,17 @@ impl Source {
 
     pub fn open(&self) -> Result<Connection> {
         let relative = self.db_path();
-        let scratch;
-        let path = if self.sandboxed {
-            // SQLite opens sidecar files by name. Never point it at a directory
-            // writable by the sandbox. Copy only the DB and WAL through openat2;
-            // SQLite rebuilds its own index and ignores incomplete WAL commits.
-            scratch = tempfile::tempdir()?;
-            let dest = scratch.path().join("session.db");
-            let limit = 256 * 1024 * 1024;
-            let size = self.copy(&relative, &dest, limit)?;
-            let wal = relative.with_extension("db-wal");
-            if fs::symlink_metadata(self.root.join(&wal)).is_ok() {
-                self.copy(&wal, &dest.with_extension("db-wal"), limit - size)?;
-            }
-            dest
-        } else {
-            self.root.join(relative)
-        };
+        // SQLite opens sidecar files by name. Never point it at a directory
+        // writable by the sandbox. Copy only the DB and WAL through openat2;
+        // SQLite rebuilds its own index and ignores incomplete WAL commits.
+        let scratch = tempfile::tempdir()?;
+        let path = scratch.path().join("session.db");
+        let limit = 256 * 1024 * 1024;
+        let size = self.copy(&relative, &path, limit)?;
+        let wal = relative.with_extension("db-wal");
+        if fs::symlink_metadata(self.root.join(&wal)).is_ok() {
+            self.copy(&wal, &path.with_extension("db-wal"), limit - size)?;
+        }
         let db = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,

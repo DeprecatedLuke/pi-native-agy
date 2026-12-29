@@ -4,6 +4,7 @@ import { normalizeSchemaForGoogle, toolWireSchema } from "@oh-my-pi/pi-ai/utils/
 import { accountSource } from "./accounts";
 import { api, provider, providerPolicy, sessionPolicy } from "./catalog";
 import { baseUrl, roster, stream } from "./client";
+import { assertSandboxEnabled } from "./native";
 import { usage } from "./usage";
 
 type Schema = Record<string, unknown>;
@@ -49,6 +50,7 @@ function objectRoot(schema: Schema): Schema {
 }
 
 export default function piNativeAgy(pi: ExtensionAPI) {
+  assertSandboxEnabled();
   function dispatch(model: Model, context: Context, options?: SimpleStreamOptions) {
     // ArkType and Zod tools are executable objects, not JSON Schema. Convert
     // before the pi-native client serializes the context.

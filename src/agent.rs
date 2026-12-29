@@ -449,11 +449,10 @@ impl Worker {
     // inspect only the last unfinished planner batch of this conversation.
     async fn unannounced_call(&self) -> Option<(u64, Fingerprint)> {
         let root = self.profile.clone()?;
-        let sandboxed = self.sandboxed;
         let path = attempts::path(&self.session).ok()?;
         tokio::task::spawn_blocking(move || {
             use std::io::{Read, Seek, SeekFrom};
-            let mut file = crate::sandbox::open_profile_file(&root, &path, sandboxed)?;
+            let mut file = crate::sandbox::open_profile_file(&root, &path)?;
             let start = file.metadata().ok()?.len().saturating_sub(128 * 1024);
             file.seek(SeekFrom::Start(start)).ok()?;
             let mut tail = Vec::new();

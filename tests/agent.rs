@@ -146,13 +146,8 @@ impl Fixture {
 
     async fn start_configured(
         reply: impl Fn(usize) -> Response + Send + 'static,
-        mut args: Vec<OsString>,
+        args: Vec<OsString>,
     ) -> Result<Self> {
-        if let Some(value) = std::env::var_os("PI_NATIVE_AGY_SANDBOX") {
-            let mut option = OsString::from("--sandbox=");
-            option.push(value);
-            args.push(option);
-        }
         let cloud = Cloud {
             flags: &[AGENT, MCP],
             requests: Vec::new(),
@@ -2984,26 +2979,26 @@ exec "$(command -pv bwrap)" "$@"
     }
 
     #[tokio::test]
-    async fn disabled_or_unset_runs_directly_and_exposes_the_probe_markers() -> Result<()> {
-        for setting in [None, Some("--sandbox=0"), Some("--sandbox=false")] {
+    async fn disabling_sandbox_fails_without_invoking_agy() -> Result<()> {
+        for setting in [
+            Some("--sandbox=0"),
+            Some("--sandbox=false"),
+            Some("--bwrap=0"),
+            Some("--bwrap=off"),
+        ] {
             let probe = Probe::new()?;
-            let g = probe.start(setting, true)?;
-            let (status, body) = g.models().await?;
-            assert!(status.is_server_error(), "{setting:?}: {body}");
+            let err = match probe.start(setting, false) {
+                Err(err) => format!("{err:#}"),
+                Ok(_) => anyhow::bail!("{setting:?}: unexpectedly started with sandbox disabled"),
+            };
             assert!(
-                body["error"]["message"].as_str().is_some_and(|s| {
-                    s.contains("visible: home profile checkout bin tmp scratch pid secret")
-                }),
-                "{setting:?}: {body}"
+                !probe.invoked()?,
+                "{setting:?}: ran agy with sandbox disabled"
             );
-            assert!(probe.invoked()?, "{setting:?}: missed a direct launch");
-            let (status, body) = g.usage().await?;
-            assert!(status.is_server_error(), "{setting:?}: {body}");
+            let message = err.to_ascii_lowercase();
             assert!(
-                body["error"]["message"].as_str().is_some_and(|s| {
-                    s.contains("visible: home profile checkout bin tmp scratch pid secret")
-                }),
-                "{setting:?}: {body}"
+                message.contains("sandbox") && message.contains("mandatory"),
+                "{setting:?}: {err}"
             );
         }
         Ok(())
@@ -3013,7 +3008,7 @@ exec "$(command -pv bwrap)" "$@"
     async fn usage_requires_file_login_without_invoking_agy() -> Result<()> {
         let probe = Probe::new()?;
         fs::remove_file(&probe.login)?;
-        let g = probe.start(Some("--sandbox"), false)?;
+        let g = probe.start(None, false)?;
         let (status, body) = g.usage().await?;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
         assert!(
@@ -3027,18 +3022,19 @@ exec "$(command -pv bwrap)" "$@"
     }
 
     #[tokio::test]
-    async fn direct_usage_succeeds_without_file_login_and_maps_errors() -> Result<()> {
+    #[ignore = "requires working bubblewrap"]
+    async fn sandbox_usage_maps_auth_and_backend_errors() -> Result<()> {
         let root = tempfile::tempdir_in("/tmp")?;
         let dir = root.path();
-        let home = dir.join("home");
-        fs::create_dir_all(&home)?;
-        let mode = dir.join("mode");
+        let profile = dir.join("home/.gemini/antigravity-cli");
+        fs::create_dir_all(&profile)?;
+        let token = profile.join("antigravity-oauth-token");
         let agy = dir.join("agy");
-        let script = format!(
-            r#"#!/bin/sh
+        let script = r#"#!/bin/sh
 set -eu
-[ "${{1:-}}" = "-p" ] && [ "${{2:-}}" = "/usage" ]
-case "$(cat '{}')" in
+[ "${1:-}" = "-p" ] && [ "${2:-}" = "/usage" ]
+IFS= read -r mode < "$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
+case "$mode" in
     ok)
         printf 'Gemini Models\tWeekly Limit Remaining\t79%%\t2027-01-01T14:08:27Z\n'
         ;;
@@ -3051,18 +3047,19 @@ case "$(cat '{}')" in
         exit 2
         ;;
 esac
-"#,
-            mode.display()
-        );
+"#;
         fs::write(&agy, script)?;
         fs::set_permissions(&agy, fs::Permissions::from_mode(0o700))?;
         let env = HashMap::from([
-            ("HOME".into(), home.display().to_string()),
-            ("PATH".into(), "/usr/bin:/bin".into()),
+            ("HOME".into(), dir.join("home").display().to_string()),
+            (
+                "PATH".into(),
+                std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()),
+            ),
         ]);
         let g = Native::new((), vec!["--agy".into(), agy.into_os_string()], env)?;
 
-        fs::write(&mode, "ok")?;
+        fs::write(&token, "ok\n")?;
         let (status, body) = g.usage().await?;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert!(
@@ -3072,14 +3069,14 @@ esac
             "{body}"
         );
 
-        fs::write(&mode, "auth")?;
+        fs::write(&token, "auth\n")?;
         let (status, body) = g.usage().await?;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
         let msg = body["error"]["message"].as_str().unwrap_or("");
         assert!(msg.contains("not signed in"), "{body}");
         assert!(!msg.contains("https://"), "{body}");
 
-        fs::write(&mode, "err")?;
+        fs::write(&token, "err\n")?;
         let (status, body) = g.usage().await?;
         assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
         let msg = body["error"]["message"].as_str().unwrap_or("");
@@ -3091,26 +3088,32 @@ esac
     #[tokio::test]
     async fn missing_bwrap_rejects_the_request_without_invoking_agy() -> Result<()> {
         let probe = Probe::new()?;
-        for setting in ["--sandbox", "--bwrap", "--sandbox=1", "--sandbox=true"] {
-            let error = match probe.start(Some(setting), true) {
+        for setting in [
+            None,
+            Some("--sandbox"),
+            Some("--bwrap"),
+            Some("--sandbox=1"),
+            Some("--sandbox=true"),
+        ] {
+            let error = match probe.start(setting, true) {
                 Err(err) => format!("{err:#}"),
                 Ok(g) => {
                     let (status, body) = g.models().await?;
-                    assert!(status.is_server_error(), "{setting}: {body}");
+                    assert!(status.is_server_error(), "{setting:?}: {body}");
                     body["error"]["message"]
                         .as_str()
                         .context("missing sandbox error")?
                         .to_owned()
                 }
             };
-            assert!(!probe.invoked()?, "{setting}: ran agy without bwrap");
+            assert!(!probe.invoked()?, "{setting:?}: ran agy without bwrap");
             let message = error.to_ascii_lowercase();
             assert!(
                 !message.contains("unexpected argument")
                     && ["bwrap", "bubblewrap", "sandbox"]
                         .into_iter()
                         .any(|name| message.contains(name)),
-                "{setting}: {error}"
+                "{setting:?}: {error}"
             );
         }
         Ok(())
@@ -3119,31 +3122,35 @@ esac
     #[tokio::test]
     #[ignore = "requires working bubblewrap"]
     async fn sandbox_isolates_discovery_and_prompt_workers() -> Result<()> {
-        for setting in ["--sandbox", "--sandbox=1"] {
+        for setting in [None, Some("--sandbox"), Some("--sandbox=1")] {
             let probe = Probe::new()?;
-            let g = probe.start(Some(setting), false)?;
+            let g = probe.start(setting, false)?;
             let (status, body) = g.models().await?;
-            assert_eq!(status, StatusCode::OK, "{setting}: {body}");
+            assert_eq!(status, StatusCode::OK, "{setting:?}: {body}");
             assert_eq!(
                 body["models"][0]["id"], "gemini-4-neon",
-                "{setting}: {body}"
+                "{setting:?}: {body}"
             );
             assert_eq!(body["models"][0]["thinking"]["efforts"], json!(["high"]));
             assert_eq!(
                 fs::read_to_string(&probe.login)?,
                 LOGIN,
-                "{setting}: discovery"
+                "{setting:?}: discovery"
             );
 
             let (status, body) = g.usage().await?;
-            assert_eq!(status, StatusCode::OK, "{setting}: {body}");
+            assert_eq!(status, StatusCode::OK, "{setting:?}: {body}");
             assert!(
                 body["output"]
                     .as_str()
                     .is_some_and(|s| s.contains("Gemini Models\tWeekly Limit Remaining\t79%")),
-                "{setting}: {body}"
+                "{setting:?}: {body}"
             );
-            assert_eq!(fs::read_to_string(&probe.login)?, LOGIN, "{setting}: usage");
+            assert_eq!(
+                fs::read_to_string(&probe.login)?,
+                LOGIN,
+                "{setting:?}: usage"
+            );
 
             // The shell reports a length-limited answer. The real-CLI tests
             // above exercise full MCP initialization and end_turn.
@@ -3154,7 +3161,7 @@ esac
             assert_eq!(
                 fs::read_to_string(&probe.login)?,
                 LOGIN,
-                "{setting}: prompt"
+                "{setting:?}: prompt"
             );
         }
         Ok(())

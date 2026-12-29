@@ -75,7 +75,7 @@ The live handoff keeps the tool inventory but enforces `toolChoice: "none"` befo
 | --- | --- |
 | `PI_NATIVE_AGY_BIN` | Path to the Antigravity CLI if `agy` is not on `PATH`. |
 | `PI_NATIVE_AGY_ACCOUNTS_DIR` | Directory with one agy home per account. See [several accounts](#several-accounts). |
-| `PI_NATIVE_AGY_SANDBOX` | `1` or `true` to run agy in bubblewrap on Linux. Off by default. |
+| `PI_NATIVE_AGY_SANDBOX` | Bubblewrap isolation is mandatory on Linux and always enabled. Setting a falsy or unrecognized value (such as `0` or `false`) fails startup loudly. |
 | `PI_NATIVE_AGY_ADDON` | Path to `pi-native-agy.node` with `pi-native-agy-mcp` beside it. Defaults to `target/release/`, then `target/debug/`. |
 | `PI_NATIVE_AGY_IDLE_TTL_SECS` | Idle lifetime of completed main and subagent conversations, default `3600` (range `0` to `86400`). Does not extend MCP timeouts. |
 | `PI_NATIVE_AGY_STATE_DIR` | Absolute directory for completed conversation checkpoints. Off by default. |
@@ -108,21 +108,15 @@ omp --model antigravity-cli/gemini-4-neon --thinking high
 
 Resume the same omp session. The engine checks the saved history and the latest completed agy step before `session/load`. Missing, changed, expired or corrupt state falls back to a new conversation and client replay. Pending tool calls and `:side:` requests are not checkpointed.
 
-Outside the sandbox, a checkpoint contains a manifest that references agy's existing profile. A recovered fork uses a temporary profile and stays process-local in this mode. In sandbox mode, the checkpoint also contains the conversation database and transcript, which can include source code and tool output. Only that conversation is copied into the new worker. Checkpoints never include the CLI login file. The retention settings apply to checkpoints, not the native profile or diagnostic logs.
+Each checkpoint contains a manifest together with the conversation database and transcript, which can include source code and tool output. Only that conversation is copied into the new worker. Checkpoints never include the CLI login file. The retention settings apply to checkpoints, not the native profile or diagnostic logs.
 
-### Optional filesystem sandbox
+### Mandatory filesystem sandbox
 
-Install `bubblewrap` and enable unprivileged user namespaces. Start a new session with:
+Install `bubblewrap` and enable unprivileged user namespaces on Linux. Bubblewrap isolation is always enabled and cannot be disabled; setting `PI_NATIVE_AGY_SANDBOX=0` (or `--sandbox=0` / `--bwrap=0`) fails startup. If bubblewrap cannot start, the request fails rather than running agy directly.
 
-```sh
-PI_NATIVE_AGY_SANDBOX=1 omp --model antigravity-cli/gemini-4-neon --thinking high
-```
+Discovery, chat, and `/usage` workers each get a private home, `/tmp`, `/work` and process list. The checkout, host home, desktop keyring and other agy sessions are not mounted. The CLI keeps network access, read-only runtime files, DNS and TLS configuration. Only omp executes workspace tools, via the worker's private MCP socket. Bubblewrap does not restrict omp itself.
 
-If bubblewrap cannot start, the request fails rather than running agy directly.
-
-Both discovery and chat workers get a private home, `/tmp`, `/work` and process list. The checkout, host home, desktop keyring and other agy sessions are not mounted. The CLI keeps network access, read-only runtime files, DNS and TLS configuration. Only omp executes workspace tools, via the worker's private MCP socket. Bubblewrap does not restrict omp itself.
-
-The sandbox uses a temporary copy of `~/.gemini/antigravity-cli/antigravity-oauth-token`. If your login is only in the desktop keyring, run `SSH_TTY=pi-native-agy agy acp --login` once outside the sandbox. The CLI and its own tools can see the copy. Changes to the login are discarded on exit, even with restart recovery enabled.
+The sandbox uses a temporary copy of `~/.gemini/antigravity-cli/antigravity-oauth-token`. File login is required for all operations, including `/usage`. If your login is only in the desktop keyring, run `SSH_TTY=pi-native-agy agy acp --login` once outside the sandbox. The CLI and its own tools can see the copy. Changes to the login are discarded on exit, even with restart recovery enabled.
 
 ## Development
 
@@ -138,6 +132,6 @@ task release
 - `task setup` uses `plugin/bun.lock` unless it finds a prepared omp checkout at `~/p/can1357/oh-my-pi-squared`. Set `OMP_ROOT` to the absolute path of another checkout to use its packages and tooling.
 - `task check` runs rustfmt, Clippy, TypeScript and oxfmt. `task fmt` applies formatting.
 - `task test` runs the [Rust integration suites](tests/) and Bun plugin tests. The Rust tests call the engine directly. They require `agy` on `PATH` but use an isolated profile and a loopback model fixture, not a live account.
-- `task test:sandbox` runs the real CLI suite in bubblewrap and checks that both discovery and chat workers are isolated. It requires working Linux user namespaces and `bwrap` on `PATH`.
+- `task test:sandbox` runs the real CLI suite in bubblewrap and checks that discovery, chat, and `/usage` workers are isolated. It requires working Linux user namespaces and `bwrap` on `PATH`.
 - `task catalog` regenerates [models.json](models.json) from the installed omp catalog. It refuses to drop model IDs unless you run `task catalog ALLOW_MODEL_REMOVAL=1`. Review price changes and rebuild after regeneration.
 - `task release` rebuilds the addon and its stdio helper for an existing link. Restart omp to load the new addon.

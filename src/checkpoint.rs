@@ -4,7 +4,7 @@ use crate::{
     conversation::{Source, private_dir},
     prompt::{Fingerprint, MediaShape, digest},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -18,7 +18,7 @@ use std::{
 };
 use uuid::Uuid;
 
-#[derive(clap::Args)]
+#[derive(Debug, PartialEq, Eq, clap::Args)]
 pub struct Options {
     /// Persist completed conversation tips in this private directory. Off by default.
     #[arg(long)]
@@ -34,9 +34,7 @@ pub struct Store {
     root: PathBuf,
     ttl: Duration,
     limit: u64,
-    sandboxed: bool,
     fixture: bool,
-    profile: Option<PathBuf>,
 }
 
 pub struct Lease {
@@ -62,7 +60,7 @@ struct Manifest {
     owner: String,
     tip: Tip,
     native: Fingerprint,
-    files: Option<(Fingerprint, Fingerprint)>,
+    files: (Fingerprint, Fingerprint),
 }
 
 fn checksum(path: &Path) -> Result<Fingerprint> {
@@ -75,8 +73,7 @@ fn checksum(path: &Path) -> Result<Fingerprint> {
     Ok(hash.finalize().into())
 }
 
-// A native direct profile may have advanced independently after our last
-// completed turn. Never overwrite it with a snapshot, or resume an aborted tail.
+// Verify the conversation database ends at the expected completed planner tip.
 fn native_tip(db: &rusqlite::Connection, expected: u64) -> Result<Fingerprint> {
     let (idx, kind, status, payload): (u32, u32, u32, Vec<u8>) = db.query_row(
         "SELECT idx, step_type, status, step_payload FROM steps ORDER BY idx DESC LIMIT 1",
@@ -95,12 +92,7 @@ fn native_tip(db: &rusqlite::Connection, expected: u64) -> Result<Fingerprint> {
 }
 
 impl Store {
-    pub fn new(
-        opts: Options,
-        sandboxed: bool,
-        fixture: bool,
-        profile: Option<PathBuf>,
-    ) -> Result<Option<Self>> {
+    pub fn new(opts: Options, fixture: bool) -> Result<Option<Self>> {
         let Some(root) = opts.state_dir else {
             return Ok(None);
         };
@@ -115,9 +107,7 @@ impl Store {
             root,
             ttl: Duration::from_secs(opts.state_ttl_secs),
             limit: opts.state_max_bytes,
-            sandboxed,
             fixture,
-            profile,
         };
         store.prune(None)?;
         Ok(Some(store))
@@ -190,7 +180,7 @@ impl Store {
     pub async fn acquire(&self, key: Fingerprint) -> Option<Arc<Lease>> {
         let store = self.clone();
         tokio::task::spawn_blocking(move || {
-            let identity = digest(&(key, store.sandboxed, store.fixture)).ok()?;
+            let identity = digest(&(key, true, store.fixture)).ok()?;
             let dir = store.root.join(
                 identity
                     .iter()
@@ -242,33 +232,24 @@ impl Lease {
             "Invalid checkpoint"
         );
         let dir = Scratch::new()?;
-        let private = self.store.sandboxed || self.store.fixture;
-        let root = if private {
-            dir.path().to_owned()
-        } else {
-            self.store.profile.clone().context("Missing agy home")?
-        };
         let source = Source {
-            root,
+            root: dir.path().to_owned(),
             session,
-            sandboxed: false,
         };
-        if private {
-            let (db, log) = manifest.files.context("Missing private conversation")?;
-            for (name, target, expected) in [
-                ("conversation.db", source.db_path(), db),
-                (
-                    "transcript.jsonl",
-                    attempts::path(&manifest.tip.session)?,
-                    log,
-                ),
-            ] {
-                let path = saved.join(name);
-                ensure!(checksum(&path)? == expected, "Corrupt checkpoint");
-                let dest = dir.path().join(target);
-                fs::create_dir_all(dest.parent().unwrap())?;
-                fs::copy(path, dest)?;
-            }
+        let (db, log) = manifest.files;
+        for (name, target, expected) in [
+            ("conversation.db", source.db_path(), db),
+            (
+                "transcript.jsonl",
+                attempts::path(&manifest.tip.session)?,
+                log,
+            ),
+        ] {
+            let path = saved.join(name);
+            ensure!(checksum(&path)? == expected, "Corrupt checkpoint");
+            let dest = dir.path().join(target);
+            fs::create_dir_all(dest.parent().unwrap())?;
+            fs::copy(path, dest)?;
         }
         ensure!(
             source.read(|db| native_tip(db, manifest.tip.confirmed_step))? == manifest.native,
@@ -291,26 +272,14 @@ impl Lease {
             .tempdir_in(&self.dir)?;
         let db_path = tmp.path().join("conversation.db");
         let log_path = tmp.path().join("transcript.jsonl");
-        let private = self.store.sandboxed || self.store.fixture;
-        // A transient fork lives outside the direct profile. Never opt a
-        // metadata-only store into saving conversation contents implicitly.
-        if !private && self.store.profile.as_ref() != Some(&source.root) {
-            return Ok(());
-        }
         let native = source.read(|db| {
             let stamp = native_tip(db, tip.confirmed_step)?;
-            if private {
-                db.backup(rusqlite::MAIN_DB, &db_path, None)?;
-            }
+            db.backup(rusqlite::MAIN_DB, &db_path, None)?;
             Ok(stamp)
         })?;
-        let files = if private {
-            let remaining = self.store.limit.saturating_sub(db_path.metadata()?.len());
-            source.copy(&attempts::path(&tip.session)?, &log_path, remaining)?;
-            Some((checksum(&db_path)?, checksum(&log_path)?))
-        } else {
-            None
-        };
+        let remaining = self.store.limit.saturating_sub(db_path.metadata()?.len());
+        source.copy(&attempts::path(&tip.session)?, &log_path, remaining)?;
+        let files = (checksum(&db_path)?, checksum(&log_path)?);
         let manifest = Manifest {
             owner: self.owner(),
             tip,

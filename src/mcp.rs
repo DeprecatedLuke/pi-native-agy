@@ -88,12 +88,7 @@ impl Drop for Bridge {
 }
 
 impl Bridge {
-    pub fn install(
-        dir: &Path,
-        definitions: &[Tool],
-        sandboxed: bool,
-        helper: &Path,
-    ) -> Result<Self> {
+    pub fn install(dir: &Path, definitions: &[Tool]) -> Result<Self> {
         let path = dir.join("client.sock");
         let listener = UnixListener::bind(&path).context("Cannot open private MCP socket")?;
         let routes = definitions
@@ -104,19 +99,8 @@ impl Bridge {
             "---\nname: pi-native-agy\ndescription: Workspace agent for the pi-native client\nmainAgent: true\nsubagent: false\ntools: []\nexcludeDefaultComponents: true\ninheritCustomizations: false\n",
         );
         // A native addon lives in Bun, so its host executable is not an MCP bridge.
-        let (program, socket) = if sandboxed {
-            (
-                Path::new(crate::sandbox::BRIDGE).to_owned(),
-                Path::new(crate::sandbox::CWD).join("client.sock"),
-            )
-        } else {
-            // agy persists MCP commands across session/load. Resolve both paths
-            // relative to the new worker's private cwd after a restart.
-            if !definitions.is_empty() {
-                std::os::unix::fs::symlink(helper, dir.join("bridge"))?;
-            }
-            ("./bridge".into(), "client.sock".into())
-        };
+        let program = Path::new(crate::sandbox::BRIDGE);
+        let socket = Path::new(crate::sandbox::CWD).join("client.sock");
         // session/new preloads the server before the first model request, even
         // when agy loads agent customizations in the background. 1.5 also
         // requires the same name in the agent's own allowlist.
