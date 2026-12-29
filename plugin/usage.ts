@@ -1,7 +1,7 @@
 import type { UsageLimit, UsageProvider, UsageWindow } from "@oh-my-pi/pi-ai";
 import { accountHome } from "./accounts";
 import { provider } from "./catalog";
-import { agyEnv } from "./native";
+import { nativeRequest } from "./native";
 
 const hour = 3_600_000;
 const slug = (text: string) => text.toLowerCase().replace(/[^a-z0-9]+/g, "-");
@@ -37,25 +37,20 @@ function parseLimits(output: string): UsageLimit[] {
 export const usage: UsageProvider = {
   id: provider,
   async fetchUsage({ credential, signal }) {
-    const env = agyEnv(accountHome(credential.accessToken ?? credential.apiKey));
+    const home = accountHome(credential.accessToken ?? credential.apiKey);
     const timeout = AbortSignal.timeout(60_000);
-    const child = Bun.spawn([process.env.PI_NATIVE_AGY_BIN || "agy", "-p", "/usage"], {
-      cwd: env.HOME,
-      env,
-      stdin: "ignore",
-      stdout: "pipe",
-      stderr: "pipe",
-      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-    });
-    const [stdout, stderr, code] = await Promise.all([
-      new Response(child.stdout).text(),
-      new Response(child.stderr).text(),
-      child.exited,
-    ]);
-    const limits = parseLimits(stdout);
-    if (code !== 0 || !limits.length) {
-      // Only the first line: agy can print a sign-in URL after it.
-      throw new Error(`agy /usage failed (${code}): ${stderr.trim().split("\n")[0].slice(0, 200)}`);
+    const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    const response = await nativeRequest("usage", undefined, combined, home);
+    const body = (await response.json().catch(() => null)) as {
+      output?: string;
+      error?: { message?: string };
+    } | null;
+    if (!response.ok) {
+      throw new Error(body?.error?.message || `agy /usage failed (${response.status})`);
+    }
+    const limits = parseLimits(body?.output ?? "");
+    if (!limits.length) {
+      throw new Error("agy /usage returned no quota limits");
     }
     const { email, accountId } = credential;
     return { provider, fetchedAt: Date.now(), limits, metadata: { email, accountId } };

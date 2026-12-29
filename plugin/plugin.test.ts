@@ -12,6 +12,7 @@ import type {
 import { __resetInstallIdCacheForTests } from "@oh-my-pi/pi-utils";
 import piNativeAgy from "./index";
 import * as addon from "./native";
+import { usage } from "./usage";
 
 type Provider = Parameters<ExtensionAPI["registerProvider"]>[1];
 type StartSession = (model: Model, registered?: Model) => Promise<Model>;
@@ -273,4 +274,90 @@ test("CLI-discovered Claude sends issues as one object without weakening local v
     expect(tool.parameters).toEqual(original);
     expect(isJsonSchemaValueValid(tool.parameters, { op: "close", title: "Bug" })).toBe(false);
   });
+});
+
+test("usage.fetchUsage delegates to nativeRequest('usage'), parses limits, and surfaces errors", async () => {
+  const previous = process.env.PI_NATIVE_AGY_ACCOUNTS_DIR;
+  delete process.env.PI_NATIVE_AGY_ACCOUNTS_DIR;
+  const calls: Array<{
+    operation: string;
+    init: RequestInit | undefined;
+    signal: AbortSignal | undefined;
+    home: string | undefined;
+  }> = [];
+  const native = spyOn(addon, "nativeRequest");
+  try {
+    native.mockImplementation(async (operation, init, signal, home) => {
+      calls.push({ operation, init, signal, home });
+      return new Response(
+        JSON.stringify({
+          output:
+            "Gemini Models\tWeekly Limit Remaining\t79%\t2027-01-01T14:08:27Z\n" +
+            "Claude and GPT models\tFive Hour Limit Remaining\t0%\t2026-12-28T02:43:32Z\n",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    });
+
+    const report = await usage.fetchUsage(
+      {
+        provider,
+        credential: { type: "oauth", email: "user@example.com", accountId: "acct-1" },
+      },
+      { fetch },
+    );
+    expect(calls).toHaveLength(1);
+    expect(calls[0].operation).toBe("usage");
+    expect(calls[0].init).toBeUndefined();
+    expect(calls[0].signal).toBeInstanceOf(AbortSignal);
+    expect(calls[0].home).toBeUndefined();
+    expect(report).toMatchObject({
+      provider,
+      metadata: { email: "user@example.com", accountId: "acct-1" },
+      limits: [
+        {
+          id: "antigravity-cli:gemini-models:7d",
+          window: { resetsAt: Date.parse("2027-01-01T14:08:27Z") },
+          amount: { remainingFraction: 0.79 },
+          status: "ok",
+        },
+        {
+          id: "antigravity-cli:claude-and-gpt-models:5h",
+          amount: { usedFraction: 1 },
+          status: "exhausted",
+        },
+      ],
+    });
+
+    native.mockImplementation(
+      async () =>
+        new Response(
+          JSON.stringify({
+            error: {
+              message:
+                "agy file login required for the sandbox; run SSH_TTY=pi-native-agy agy acp --login",
+            },
+          }),
+          { status: 401, headers: { "Content-Type": "application/json" } },
+        ),
+    );
+    await expect(
+      usage.fetchUsage({ provider, credential: { type: "oauth" } }, { fetch }),
+    ).rejects.toThrow("agy file login required for the sandbox");
+
+    native.mockImplementation(
+      async () =>
+        new Response(JSON.stringify({ output: "no quota rows here\n" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+    );
+    await expect(
+      usage.fetchUsage({ provider, credential: { type: "oauth" } }, { fetch }),
+    ).rejects.toThrow("agy /usage returned no quota limits");
+  } finally {
+    native.mockRestore();
+    if (previous === undefined) delete process.env.PI_NATIVE_AGY_ACCOUNTS_DIR;
+    else process.env.PI_NATIVE_AGY_ACCOUNTS_DIR = previous;
+  }
 });

@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { basename, dirname, join, resolve } from "node:path";
 
-type Operation = "models" | "stream";
+type Operation = "models" | "stream" | "usage";
 interface NativeRequest {
   status(): Promise<number>;
   read(): Promise<Uint8Array | null>;

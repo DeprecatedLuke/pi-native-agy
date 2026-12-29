@@ -96,6 +96,7 @@ impl NativeEngine {
             let response = match method.as_str() {
                 "models" => engine.models().await,
                 "stream" => engine.turn(body.into()).await,
+                "usage" => engine.usage().await,
                 _ => return,
             };
             if head.send(response.status().as_u16()).is_err() {
