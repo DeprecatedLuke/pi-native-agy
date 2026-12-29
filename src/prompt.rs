@@ -337,7 +337,6 @@ pub fn assistant(message: &Value) -> Result<Option<Fingerprint>> {
 // applying its 192,000-byte limit. Keep headroom even for split instructions.
 const PROMPT_BYTES: usize = 180_000;
 const INLINE_BYTES: usize = 8 * 1024;
-const VERBATIM_BYTES: usize = 46 * 1024;
 
 fn image(part: &Value) -> Result<Value> {
     let inline = &part["inlineData"];
@@ -390,12 +389,24 @@ pub fn mcp_reply(reply: &Value, dir: &Path) -> Result<Option<Value>> {
         .unwrap_or(&result["output"])
         .as_str()
         .context("Missing tool output")?;
-    // Retain the existing lossless chunked path for very large results
-    // and use it as a fallback when the host cannot keep a recovery file.
+    let mut attachments = Vec::new();
+    for part in reply["parts"].as_array().into_iter().flatten() {
+        let block = image(part)?;
+        // agy offloads MCP image blocks above ~10 KiB and strips inlineData;
+        // deliver larger images via ACP prompt blocks instead.
+        if block["data"]
+            .as_str()
+            .is_some_and(|data| data.len() > INLINE_BYTES)
+        {
+            return Ok(None);
+        }
+        attachments.push(block);
+    }
+    // Keep text tool results of any size on the MCP excerpt path so agy does
+    // not escalate them to synthetic USER_INPUT turns. Fall back to steering
+    // only when the host cannot persist the recovery file.
     let preview;
-    let text = if text.len() > VERBATIM_BYTES {
-        return Ok(None);
-    } else if text.len() > INLINE_BYTES {
+    let text = if text.len() > INLINE_BYTES {
         let Some(short) = excerpt(dir, text) else {
             return Ok(None);
         };
@@ -404,10 +415,9 @@ pub fn mcp_reply(reply: &Value, dir: &Path) -> Result<Option<Value>> {
     } else {
         text
     };
-    let mut blocks = vec![json!({"type":"text","text":text})];
-    for part in reply["parts"].as_array().into_iter().flatten() {
-        blocks.push(image(part)?);
-    }
+    let mut blocks = Vec::with_capacity(1 + attachments.len());
+    blocks.push(json!({"type":"text","text":text}));
+    blocks.extend(attachments);
     Ok(Some(
         json!({"content":blocks,"isError":result.get("error").is_some()}),
     ))
@@ -618,6 +628,70 @@ mod tests {
 
     fn txt(text: &str) -> Value {
         json!({"text": text})
+    }
+
+    #[test]
+    fn mcp_reply_excerpts_text_over_46k_preserving_local_pointer() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut original = "東京".repeat(12_000);
+        original.push_str("[raw output: local://42.log]");
+        original.push_str(&"大阪".repeat(12_000));
+        assert!(original.len() > 100 * 1024);
+        let reply = json!({"response": {"output": original}});
+        let out = mcp_reply(&reply, dir.path())?.context("expected MCP excerpt")?;
+        assert_eq!(out["isError"], false);
+        let blocks = out["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 1);
+        let text = blocks[0]["text"].as_str().unwrap();
+        assert!(text.len() <= INLINE_BYTES, "{} bytes", text.len());
+        assert!(text.contains("local://42.log"));
+        let (_, rest) = text
+            .split_once(" bytes; full output: ")
+            .context("missing host path")?;
+        let (path, _) = rest.split_once(" ...]").context("incomplete pointer")?;
+        assert_eq!(std::fs::read_to_string(path)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_reply_falls_back_when_excerpt_dir_is_unwritable() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let missing = dir.path().join("does-not-exist");
+        let small = json!({"response": {"output": "ok"}});
+        assert!(mcp_reply(&small, &missing)?.is_some());
+        let large = json!({"response": {"output": "x".repeat(60 * 1024)}});
+        assert!(mcp_reply(&large, &missing)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_reply_steers_oversized_inline_image_without_leaking_spill_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let reply = json!({
+            "response": {"output": "x".repeat(60 * 1024)},
+            "parts": [img(&"A".repeat(INLINE_BYTES + 1))]
+        });
+        assert!(mcp_reply(&reply, dir.path())?.is_none());
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_reply_keeps_small_inline_image_with_excerpted_text() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let original = "x".repeat(60 * 1024);
+        let reply = json!({
+            "response": {"output": original},
+            "parts": [img("small-png")]
+        });
+        let out = mcp_reply(&reply, dir.path())?.context("expected MCP excerpt")?;
+        let blocks = out["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert!(blocks[0]["text"].as_str().unwrap().len() <= INLINE_BYTES);
+        assert_eq!(blocks[1]["type"], "image");
+        assert_eq!(blocks[1]["data"], "small-png");
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
     }
 
     #[test]

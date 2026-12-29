@@ -2671,15 +2671,34 @@ async fn large_utf8_prompt_arrives_intact_and_only_the_final_answer_streams() ->
 }
 
 #[tokio::test]
-async fn oversized_lookup_result_continues_in_full_on_the_same_cascade() -> Result<()> {
+async fn oversized_lookup_result_stays_on_mcp_excerpt_without_steering() -> Result<()> {
     let g = Fixture::start(|n| match n {
         1 => lookup("call-a", "STOP"),
-        _ => text_response(format!("chunk {n}")),
+        _ => text_response("Oversized log received."),
     })
     .await?;
     let text = large_input();
     let context = with_lookup_result(&g, &text).await?;
-    check_chunks(g, context, &text).await
+    let answer = g.turn(&context, "stop").await?;
+    assert_eq!(answer["content"][0]["text"], "Oversized log received.");
+    // Verify the host spill file while the worker still owns its temporary directory.
+    let request = g.cloud.lock().unwrap().requests[1].clone();
+    let reply = batch_response(&request, "call-a", "mcp_ide-tools_lookup");
+    let output = reply["output"].as_str().context("missing MCP excerpt")?;
+    check_excerpt(output, &text, None)?;
+    assert!(output.starts_with("〔始〕") && output.ends_with("〔終〕"));
+    assert_eq!(
+        user_inputs(&request),
+        ["Look up xyz."],
+        "unexpected steering prompt"
+    );
+    let contents = request["contents"].to_string();
+    assert!(!contents.contains("〔中〕"), "steered full 240 KiB log");
+    for marker in ["<truncated ", "output was truncated", "/output.txt"] {
+        assert!(!contents.contains(marker), "agy spill: {marker}");
+    }
+    g.finish_pair()?;
+    Ok(())
 }
 
 async fn answer_lookup_batch<'a>(
@@ -2764,6 +2783,11 @@ async fn mcp_medium_results_keep_utf8_and_recovery_pointers_without_steering() -
             sized_log(32, "[raw output: local://72.log]"),
             Some("local://72.log"),
         ),
+        (
+            "hundred",
+            sized_log(100, "over-46k middle [raw output: local://99.log]"),
+            Some("local://99.log"),
+        ),
         ("exact", sized_log(8, "unchanged sibling"), None),
     ];
     let keys = logs.each_ref().map(|(key, ..)| *key);
@@ -2795,6 +2819,7 @@ async fn mcp_medium_results_keep_utf8_and_recovery_pointers_without_steering() -
     );
     let contents = request["contents"].to_string();
     assert!(!contents.contains("private middle"), "steered full log");
+    assert!(!contents.contains("over-46k middle"), "steered >46 KiB log");
     for marker in ["<truncated ", "output was truncated", "/output.txt"] {
         assert!(!contents.contains(marker), "agy spill: {marker}");
     }
@@ -2821,22 +2846,246 @@ async fn mcp_oversized_first_result_preserves_its_batch_sibling_and_tail() -> Re
         answer_lookup_batch(&g, &["xyz", "abc"], |_| outputs.next().unwrap()),
     )
     .await;
-    let requests = g.finish_session()?;
     let answer = completed.context("stalled on oversized result in a batch")??;
     assert_eq!(answer["content"][0]["text"], "Both records received.");
-    // Either MCP output or an ACP text continuation can carry the oversized result.
-    let received: String = parts(requests.last().unwrap())
-        .filter_map(|p| {
-            p["text"]
-                .as_str()
-                .or_else(|| p["functionResponse"]["response"]["output"].as_str())
-        })
+    // Verify host spill file while the worker still owns its temporary directory.
+    let request = g.cloud.lock().unwrap().requests[1].clone();
+    assert_eq!(
+        user_inputs(&request),
+        ["Look up xyz."],
+        "unexpected steering prompt for 55 KiB text result"
+    );
+    let first = batch_response(&request, "call-a", "mcp_ide-tools_lookup")["output"]
+        .as_str()
+        .context("missing first batch excerpt")?;
+    assert!(first.len() <= 8192, "{} inline bytes", first.len());
+    assert!(first.ends_with(TAIL), "lost tail in 55 KiB excerpt");
+    let (_, rest) = first
+        .split_once(" bytes; full output: ")
+        .context("missing recovery pointer")?;
+    let (path, _) = rest.split_once(" ...]").context("incomplete pointer")?;
+    assert!(Path::new(path).is_absolute(), "{path}");
+    assert!(
+        fs::read(path)? == large.as_bytes(),
+        "bad 55 KiB spill: {path}"
+    );
+    let second = batch_response(&request, "call-b", "mcp_ide-tools_lookup")["output"]
+        .as_str()
+        .context("missing sibling output")?;
+    assert_eq!(second, SIBLING, "missing or altered sibling result");
+    g.finish_pair()?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn non_excerptable_lookup_result_steers_in_full_on_the_same_cascade() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RestorePermissions(PathBuf);
+    impl Drop for RestorePermissions {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let g = Fixture::start(|n| match n {
+        1 => lookup("call-a", "STOP"),
+        2 => finished("STOP", &[keyed_lookup("call-b", "second")]),
+        _ => text_response(format!("chunk {n}")),
+    })
+    .await?;
+    // Turn 1: get an excerpted result so we can locate worker.dir.
+    let first_log = sized_log(12, "discover dir");
+    let mut context = with_lookup_result(&g, &first_log).await?;
+    let second_call = g.turn(&context, "toolUse").await?;
+    let worker_dir = {
+        let req = g.cloud.lock().unwrap().requests[1].clone();
+        let out = batch_response(&req, "call-a", "mcp_ide-tools_lookup")["output"]
+            .as_str()
+            .context("missing initial excerpt")?
+            .to_owned();
+        let (_, rest) = out
+            .split_once(" bytes; full output: ")
+            .context("missing spill path")?;
+        let (path, _) = rest.split_once(" ...]").context("incomplete spill path")?;
+        Path::new(path)
+            .parent()
+            .context("missing worker dir")?
+            .to_path_buf()
+    };
+    // Make worker.dir read-only so excerpt() cannot create result-*.log.
+    // Subdirectories (antigravity-cli/) remain writable for agy.
+    let _restore = RestorePermissions(worker_dir.clone());
+    fs::set_permissions(&worker_dir, fs::Permissions::from_mode(0o500))?;
+    let id = second_call["content"][0]["id"]
+        .as_str()
+        .context("missing second lookup id")?
+        .to_owned();
+    let text = large_input();
+    context["messages"]
+        .as_array_mut()
+        .unwrap()
+        .extend([second_call, tool_result(&id, "lookup", &text)]);
+    let answer = g.turn(&context, "stop").await?;
+    drop(_restore);
+    let requests = g.finish_session()?;
+    assert!(
+        requests.len() >= 3,
+        "expected steering fallback continuation, got {} requests",
+        requests.len()
+    );
+    assert_eq!(
+        answer["content"],
+        json!([{"type":"text","text":format!("chunk {}", requests.len())}])
+    );
+    let last = requests.last().unwrap();
+    let steered_chunks = user_inputs(last)
+        .into_iter()
+        .filter(|s| s.starts_with("Client input "))
+        .count();
+    assert!(
+        steered_chunks >= 2,
+        "expected multi-chunk steering, got {steered_chunks} chunks"
+    );
+    let mcp_placeholder = batch_response(last, "call-b", "mcp_ide-tools_lookup")["output"]
+        .as_str()
+        .context("missing call-b placeholder")?;
+    assert!(
+        mcp_placeholder.contains("Full tool result supplied separately in the client input"),
+        "unexpected MCP output: {mcp_placeholder}"
+    );
+    let received: String = user_inputs(last)
+        .into_iter()
+        .map(|s| s.trim_matches(|ch: char| ch.is_ascii()))
         .collect();
     assert!(
-        received.contains(&large),
-        "missing or truncated 55 KiB result"
+        received == text,
+        "steered UTF-8 mismatch: {} of {} bytes",
+        received.len(),
+        text.len()
     );
-    assert!(received.contains(SIBLING), "missing sibling result");
+    Ok(())
+}
+
+#[tokio::test]
+async fn oversized_tool_image_steers_via_acp_on_the_same_cascade() -> Result<()> {
+    use base64::Engine;
+    const PNG_A: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC";
+    let raw = base64::engine::general_purpose::STANDARD.decode(PNG_A)?;
+    let mut crc = 0xffff_ffffu32;
+    let pad = 64 * 1024usize;
+    let mut chunk = Vec::with_capacity(4 + pad);
+    chunk.extend_from_slice(b"tEXt");
+    chunk.extend_from_slice(b"k\0");
+    chunk.resize(4 + pad, b'x');
+    for &b in &chunk {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    let mut png = raw[..raw.len() - 12].to_vec();
+    png.extend_from_slice(&(pad as u32).to_be_bytes());
+    png.extend_from_slice(&chunk);
+    png.extend_from_slice(&(!crc).to_be_bytes());
+    png.extend_from_slice(&raw[raw.len() - 12..]);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(png);
+
+    let g = Fixture::start(|n| match n {
+        1 => lookup("call-a", "STOP"),
+        _ => text_response("Image received."),
+    })
+    .await?;
+    let mut context = lookup_context();
+    let tool_msg = g.turn(&context, "toolUse").await?;
+    let id = tool_msg["content"][0]["id"]
+        .as_str()
+        .context("missing lookup id")?
+        .to_owned();
+    let result = json!({
+        "role": "toolResult",
+        "toolCallId": id,
+        "toolName": "lookup",
+        "isError": false,
+        "content": [
+            {"type": "text", "text": "screenshot"},
+            {"type": "image", "mimeType": "image/png", "data": b64}
+        ]
+    });
+    context["messages"]
+        .as_array_mut()
+        .unwrap()
+        .extend([tool_msg, result]);
+    let answer = g.turn(&context, "stop").await?;
+    assert_eq!(answer["content"][0]["text"], "Image received.");
+    let requests = g.finish_session()?;
+    let last = requests.last().unwrap();
+    let placeholder = batch_response(last, "call-a", "mcp_ide-tools_lookup")["output"]
+        .as_str()
+        .context("missing MCP placeholder")?;
+    assert!(
+        placeholder.contains("Full tool result supplied separately in the client input"),
+        "expected steering fallback for oversized inline image, got: {placeholder}"
+    );
+    assert!(
+        parts(last).any(|p| p["inlineData"]["data"].as_str() == Some(b64.as_str())),
+        "oversized inline image was not delivered intact via ACP steering"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn mid_park_user_steer_chunks_large_input_while_keeping_mcp_result() -> Result<()> {
+    let g = Fixture::start(|n| match n {
+        1 => lookup("call-a", "STOP"),
+        _ => text_response(format!("chunk {n}")),
+    })
+    .await?;
+    let mut context = with_lookup_result(&g, "matched xyz").await?;
+    let text = large_input();
+    context["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "user", "content": text}));
+    let answer = g.turn(&context, "stop").await?;
+    let requests = g.finish_session()?;
+    assert!(
+        requests.len() >= 2,
+        "expected mid-park user steering continuation, got {} requests",
+        requests.len()
+    );
+    assert_eq!(
+        answer["content"],
+        json!([{"type":"text","text":format!("chunk {}", requests.len())}])
+    );
+    let last = requests.last().unwrap();
+    let steered_chunks = user_inputs(last)
+        .into_iter()
+        .filter(|s| s.starts_with("Client input "))
+        .count();
+    assert!(
+        steered_chunks >= 2,
+        "expected multi-chunk user steering, got {steered_chunks} chunks"
+    );
+    assert_eq!(
+        batch_response(last, "call-a", "mcp_ide-tools_lookup")["output"],
+        "matched xyz"
+    );
+    let received: String = user_inputs(last)
+        .into_iter()
+        .map(|s| s.trim_matches(|ch: char| ch.is_ascii()))
+        .collect();
+    assert!(
+        received == text,
+        "steered user input mismatch: {} of {} bytes",
+        received.len(),
+        text.len()
+    );
     Ok(())
 }
 
