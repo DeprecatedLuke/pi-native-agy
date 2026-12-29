@@ -403,8 +403,12 @@ impl Worker {
     async fn steer(&mut self, blocks: Vec<Value>, turn: &mut Turn<'_>) -> Result<()> {
         let previous = self.serial;
         self.serial += 1;
+        let source = Source::of(self);
+        let cursor = self.meter.prepare_steer(source.clone()).await;
         self.send_prompt(blocks).await?;
-        self.drain(previous, turn).await
+        self.drain(previous, turn).await?;
+        self.meter.begin_steered(source, cursor);
+        Ok(())
     }
 
     async fn interrupt(&mut self, turn: &mut Turn<'_>) -> Result<()> {
@@ -439,6 +443,12 @@ impl Worker {
                     self.state.occupied,
                 );
                 turn.message["usage"] = turn.usage.snapshot(turn.price);
+                let boundary = if id == self.serial {
+                    "cancelled"
+                } else {
+                    "steered"
+                };
+                self.meter.finish_boundary(boundary).await;
                 return Ok(());
             }
         }
@@ -613,6 +623,7 @@ impl Worker {
         require: bool,
         accept_empty: bool,
     ) -> Result<()> {
+        self.meter.seed = seed;
         let mut output = Output::default();
         let interval = Duration::from_millis(1500);
         let mut probe = Instant::now() + interval;
