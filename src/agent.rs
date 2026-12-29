@@ -910,7 +910,13 @@ impl Worker {
                         )));
                     }
                     let tool = self.announced_call(&call).map_err(DriveError::Fatal)?;
-                    if self.park(tool, Hold::Mcp(call), &mut output, turn).await.map_err(DriveError::Fatal)? {
+                    let cancel = turn.cancel_handle();
+                    let parked = tokio::select! {
+                        biased;
+                        _ = cancel.closed() => return Err(DriveError::Fatal(anyhow::anyhow!("Client disconnected during tool dispatch"))),
+                        result = self.park(tool, Hold::Mcp(call), &mut output, turn) => result.map_err(DriveError::Fatal)?,
+                    };
+                    if parked {
                         return Ok(DriveOutcome::Completed);
                     }
                     continue;
