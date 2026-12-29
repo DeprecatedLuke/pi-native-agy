@@ -425,7 +425,7 @@ impl Worker {
             )
             .await;
         let init = if self.sandboxed {
-            init.context("agy bwrap sandbox initialization failed; check bubblewrap and unprivileged user namespaces")?
+            init.context("agy bwrap sandbox initialization failed; check bubblewrap and unprivileged user namespaces, or set PI_NATIVE_AGY_UNSAFE=1 to run agy without a sandbox")?
         } else {
             init?
         };
