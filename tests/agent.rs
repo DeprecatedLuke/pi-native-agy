@@ -1038,7 +1038,9 @@ async fn mcp_side_handoff_leaves_the_parked_lookup_for_main() -> Result<()> {
 async fn mcp_failed_warm_turn_retries_from_a_clean_native_fork() -> Result<()> {
     const RECORD: &str = "xyz: shipment 173";
     const NEXT: &str = "When does it arrive?";
+    const ALT: &str = "Which depot has it instead?";
     const FAILED: &str = "Invalid delivery request.";
+    // Part A: retrying the exact same prompt salvages the live worker without cold replay.
     let g = Fixture::start(|n| match n {
         1 => lookup("call-a", "STOP"),
         2 => text_response("In transit."),
@@ -1053,6 +1055,41 @@ async fn mcp_failed_warm_turn_retries_from_a_clean_native_fork() -> Result<()> {
     assert_eq!(done["content"], json!([{"type":"text","text":"At noon."}]));
     let requests = g.finish();
     assert_eq!(requests.len(), 4);
+    let (failed, salvaged) = (&requests[2], &requests[3]);
+    assert_eq!(
+        failed["labels"]["cascade_id"],
+        requests[0]["labels"]["cascade_id"]
+    );
+    assert_eq!(
+        salvaged["labels"]["cascade_id"],
+        failed["labels"]["cascade_id"]
+    );
+    assert_ne!(
+        salvaged["labels"]["request_id"],
+        failed["labels"]["request_id"]
+    );
+    check_lookup_response(failed, RECORD);
+    assert_eq!(user_inputs(salvaged), ["Look up xyz.", NEXT, "Continue."]);
+    assert!(!salvaged["contents"].to_string().contains(FAILED));
+
+    // Part B: replacing the failed prompt drops the unanswered worker and forks via session/fork.
+    let g = Fixture::start(|n| match n {
+        1 => lookup("call-a", "STOP"),
+        2 => text_response("In transit."),
+        3 => failure(StatusCode::BAD_REQUEST, "INVALID_ARGUMENT", FAILED),
+        _ => text_response("East depot."),
+    })
+    .await?;
+    let base = completed_lookup(&g, RECORD).await?;
+    let error = g.turn(&follow_up(&base, NEXT), "error").await?;
+    assert!(error["errorMessage"].as_str().unwrap().contains(FAILED));
+    let done = g.turn(&follow_up(&base, ALT), "stop").await?;
+    assert_eq!(
+        done["content"],
+        json!([{"type":"text","text":"East depot."}])
+    );
+    let requests = g.finish();
+    assert_eq!(requests.len(), 4);
     let (failed, recovered) = (&requests[2], &requests[3]);
     assert_eq!(
         failed["labels"]["cascade_id"],
@@ -1060,8 +1097,9 @@ async fn mcp_failed_warm_turn_retries_from_a_clean_native_fork() -> Result<()> {
     );
     check_lookup_response(failed, RECORD);
     check_native_fork(failed, recovered, "In transit.");
-    assert_eq!(user_inputs(recovered), ["Look up xyz.", NEXT]);
+    assert_eq!(user_inputs(recovered), ["Look up xyz.", ALT]);
     assert!(!recovered["contents"].to_string().contains(FAILED));
+    assert!(!recovered["contents"].to_string().contains(NEXT));
     Ok(())
 }
 
@@ -1250,7 +1288,12 @@ async fn mcp_cancelled_after_lookup_forks_with_the_retained_call_and_result() ->
     let (aborted, recovered) = (&requests[1], &requests[3]);
     check_lookup_response(aborted, RECORD);
     assert_eq!(requests[2]["continuationToken"], "next");
-    check_fork_envelope(aborted, recovered);
+    assert_ne!(
+        recovered["labels"]["request_id"],
+        aborted["labels"]["request_id"]
+    );
+    assert_eq!(recovered["tools"], aborted["tools"]);
+    assert_eq!(recovered["systemInstruction"], aborted["systemInstruction"]);
     let history = aborted["contents"].as_array().unwrap();
     let call = history
         .iter()
@@ -3408,6 +3451,239 @@ async fn side_conversation_honors_idle_ttl() -> Result<()> {
             "Side turn 2.",
             "Side question 3.",
         ],
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn client_abort_salvages_warm_worker_without_cold_replay() -> Result<()> {
+    let (entered_tx, mut entered_rx) = mpsc::channel(1);
+    let g = Fixture::start(move |n| match n {
+        1 => text_response("First warm answer."),
+        2 => {
+            let (hold, body) = oneshot::channel::<Bytes>();
+            entered_tx.try_send(hold).unwrap();
+            let thought = json!({"response":{"candidates":[{
+                "content":{"role":"model","parts":[{"thought":true,"text":"Draft thinking before ESC"}]}
+            }]}});
+            let prefix = futures_util::stream::once(async move {
+                Ok::<_, std::io::Error>(Bytes::from(format!("data: {thought}\n\n")))
+            });
+            let tail = futures_util::stream::once(async move {
+                match body.await {
+                    Ok(b) => Ok(b),
+                    Err(_) => Ok(Bytes::new()),
+                }
+            });
+            (
+                [(CONTENT_TYPE, "text/event-stream")],
+                Body::from_stream(futures_util::StreamExt::chain(prefix, tail)),
+            )
+                .into_response()
+        }
+        3 => text_response("Follow-up after ESC."),
+        _ => text_response("Fourth turn still warm."),
+    })
+    .await?;
+
+    let mut context = json!({"messages":[{"role":"user","content":"First question."}]});
+    let first = g.turn(&context, "stop").await?;
+    assert_eq!(first["content"][0]["text"], "First warm answer.");
+
+    context["messages"].as_array_mut().unwrap().extend([
+        first,
+        json!({"role":"user","content":"Second question aborted."}),
+    ]);
+    let response = g.request(&context, json!({})).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut hold = timeout(Duration::from_secs(20), entered_rx.recv())
+        .await
+        .context("agy never started second turn")?
+        .context("missing hold sender")?;
+    assert!(!hold.is_closed(), "stream ended before client abort");
+    // Give agy a brief moment to ingest the thinking chunk before ESC.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Simulate client ESC by dropping the SSE body, then immediately send the
+    // follow-up without sleeping so Pool::wait_cancelling synchronizes salvage.
+    drop(response.into_body());
+    context["messages"].as_array_mut().unwrap().extend([
+        json!({"role":"assistant","content":[],"stopReason":"aborted"}),
+        json!({"role":"user","content":"Third follow-up."}),
+    ]);
+    let third = g.turn(&context, "stop").await?;
+    assert_eq!(third["content"][0]["text"], "Follow-up after ESC.");
+    timeout(Duration::from_secs(10), hold.closed())
+        .await
+        .context("session/cancel did not close the aborted upstream stream")?;
+
+    context["messages"]
+        .as_array_mut()
+        .unwrap()
+        .extend([third, json!({"role":"user","content":"Fourth question."})]);
+    let fourth = g.turn(&context, "stop").await?;
+    assert_eq!(fourth["content"][0]["text"], "Fourth turn still warm.");
+
+    let requests = g.finish();
+    assert_eq!(requests.len(), 4);
+    let cascade = requests[0]["labels"]["cascade_id"].as_str().unwrap();
+    let session_id = &requests[0]["sessionId"];
+    for (i, req) in requests.iter().enumerate() {
+        assert_eq!(
+            req["labels"]["cascade_id"], cascade,
+            "request {i} lost warm cascade_id"
+        );
+        assert_eq!(
+            &req["sessionId"], session_id,
+            "request {i} lost warm sessionId"
+        );
+    }
+    assert_eq!(prompt(&requests[2]), Some("Third follow-up."));
+    assert!(
+        !requests[2]["contents"]
+            .to_string()
+            .contains("Draft thinking before ESC"),
+        "aborted thinking leaked into salvaged session"
+    );
+    assert_eq!(prompt(&requests[3]), Some("Fourth question."));
+    Ok(())
+}
+
+#[tokio::test]
+async fn transient_upstream_error_salvages_warm_worker_for_retry() -> Result<()> {
+    let g = Fixture::start(|n| match n {
+        1 => text_response("Initial warm reply."),
+        2 => failure(
+            StatusCode::TOO_MANY_REQUESTS,
+            "RESOURCE_EXHAUSTED",
+            "Individual quota reached.\nResets in twelve minutes.",
+        ),
+        3 => text_response("Recovered on retry."),
+        _ => text_response("Subsequent warm reply."),
+    })
+    .await?;
+
+    let mut context = json!({"messages":[{"role":"user","content":"Initial question."}]});
+    let first = g.turn(&context, "stop").await?;
+    assert_eq!(first["content"][0]["text"], "Initial warm reply.");
+
+    context["messages"].as_array_mut().unwrap().extend([
+        first,
+        json!({"role":"user","content":"Retryable question."}),
+    ]);
+    let error = g.turn(&context, "error").await?;
+    assert_eq!(error["errorStatus"], 429, "{error}");
+
+    // Retry the exact same request after 429: must reuse the live worker.
+    let recovered = g.turn(&context, "stop").await?;
+    assert_eq!(recovered["content"][0]["text"], "Recovered on retry.");
+
+    context["messages"].as_array_mut().unwrap().extend([
+        recovered,
+        json!({"role":"user","content":"Next question after recovery."}),
+    ]);
+    let next = g.turn(&context, "stop").await?;
+    assert_eq!(next["content"][0]["text"], "Subsequent warm reply.");
+
+    let requests = g.finish();
+    assert_eq!(requests.len(), 4);
+    let cascade = requests[0]["labels"]["cascade_id"].as_str().unwrap();
+    let session_id = &requests[0]["sessionId"];
+    for (i, req) in requests.iter().enumerate() {
+        assert_eq!(
+            req["labels"]["cascade_id"], cascade,
+            "request {i} lost warm cascade_id"
+        );
+        assert_eq!(
+            &req["sessionId"], session_id,
+            "request {i} lost warm sessionId"
+        );
+    }
+    let retry_contents = requests[2]["contents"].to_string();
+    assert_eq!(
+        retry_contents.matches("Retryable question.").count(),
+        1,
+        "retry duplicated the user prompt or cold-replayed: {retry_contents}"
+    );
+    assert_eq!(prompt(&requests[3]), Some("Next question after recovery."));
+    Ok(())
+}
+
+#[tokio::test]
+async fn divergent_abort_without_state_dir_drops_worker_and_replays() -> Result<()> {
+    let (entered_tx, mut entered_rx) = mpsc::channel(1);
+    let g = Fixture::start(move |n| match n {
+        1 => text_response("Ephemeral first answer."),
+        2 => finished(
+            "STOP",
+            &[json!({"functionCall":{"id":"div-2","name":"nonexistent_builtin","args":{}}})],
+        ),
+        3 => {
+            let (hold, body) = oneshot::channel::<Bytes>();
+            entered_tx.try_send(hold).unwrap();
+            (
+                [(CONTENT_TYPE, "text/event-stream")],
+                Body::from_stream(futures_util::stream::once(body)),
+            )
+                .into_response()
+        }
+        _ => text_response("Cold replay after divergent abort."),
+    })
+    .await?;
+
+    let mut context = json!({"messages":[{"role":"user","content":"First prompt."}]});
+    let first = g.turn(&context, "stop").await?;
+    assert_eq!(first["content"][0]["text"], "Ephemeral first answer.");
+    context["messages"]
+        .as_array_mut()
+        .unwrap()
+        .extend([first, json!({"role":"user","content":"Divergent prompt."})]);
+
+    let response = g.request(&context, json!({})).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut hold = timeout(Duration::from_secs(20), entered_rx.recv())
+        .await
+        .context("agy never reached second generation after tool step")?
+        .context("missing hold sender")?;
+    assert!(!hold.is_closed(), "stream ended before client abort");
+    drop(response.into_body());
+    timeout(Duration::from_secs(10), hold.closed())
+        .await
+        .context("abort did not close upstream stream")?;
+
+    context["messages"].as_array_mut().unwrap().extend([
+        json!({"role":"assistant","content":[],"stopReason":"aborted"}),
+        json!({"role":"user","content":"Follow-up after divergent abort."}),
+    ]);
+    let done = g.turn(&context, "stop").await?;
+    assert_eq!(
+        done["content"][0]["text"],
+        "Cold replay after divergent abort."
+    );
+
+    let requests = g.finish();
+    assert_eq!(requests.len(), 4);
+    check_fork_envelope(&requests[0], &requests[3]);
+    assert!(
+        requests[3]["contents"]
+            .as_array()
+            .unwrap()
+            .starts_with(requests[0]["contents"].as_array().unwrap()),
+        "lost native Turn 1 prefix on divergent abort fork"
+    );
+    let contents = requests[3]["contents"].to_string();
+    for item in [
+        "First prompt.",
+        "Ephemeral first answer.",
+        "Divergent prompt.",
+        "Follow-up after divergent abort.",
+    ] {
+        assert_eq!(contents.matches(item).count(), 1, "lost or repeated {item}");
+    }
+    assert!(
+        !requests[3]["contents"]
+            .to_string()
+            .contains("nonexistent_builtin"),
+        "divergent tool step leaked into cold replay"
     );
     Ok(())
 }

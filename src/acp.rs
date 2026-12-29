@@ -10,14 +10,17 @@ use std::{
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{Arc, Mutex, Once},
+    sync::{
+        Arc, Mutex, Once,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tempfile::TempDir;
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader, Lines},
     process::{Child, ChildStdin, ChildStdout},
-    sync::Semaphore,
+    sync::{Semaphore, watch},
     time::{Instant, timeout},
 };
 
@@ -219,6 +222,10 @@ impl Worker {
         bytes.push(b'\n');
         self.stdin.write_all(&bytes).await?;
         Ok(())
+    }
+
+    pub fn is_alive(&mut self) -> bool {
+        matches!(self.process.try_wait(), Ok(None))
     }
     async fn rpc(&mut self, method: &str, params: Value) -> Result<Value> {
         self.serial += 1;
@@ -587,6 +594,96 @@ impl Idle {
     }
 }
 
+struct ActiveEntry {
+    id: u64,
+    tx: crate::stream::Sender,
+    done: watch::Receiver<bool>,
+}
+
+#[derive(Default)]
+struct ActiveTracker {
+    next_id: AtomicU64,
+    entries: Arc<Mutex<HashMap<[u8; 32], Vec<ActiveEntry>>>>,
+}
+
+pub struct ActiveGuard {
+    entries: Arc<Mutex<HashMap<[u8; 32], Vec<ActiveEntry>>>>,
+    key: [u8; 32],
+    id: u64,
+    done: watch::Sender<bool>,
+}
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        {
+            let mut map = self.entries.lock().unwrap();
+            if let Some(list) = map.get_mut(&self.key) {
+                list.retain(|e| e.id != self.id);
+                if list.is_empty() {
+                    map.remove(&self.key);
+                }
+            }
+        }
+        let _ = self.done.send(true);
+    }
+}
+
+impl ActiveTracker {
+    fn track(&self, key: [u8; 32], tx: crate::stream::Sender) -> ActiveGuard {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (done_tx, done_rx) = watch::channel(false);
+        self.entries
+            .lock()
+            .unwrap()
+            .entry(key)
+            .or_default()
+            .push(ActiveEntry {
+                id,
+                tx,
+                done: done_rx,
+            });
+        ActiveGuard {
+            entries: Arc::clone(&self.entries),
+            key,
+            id,
+            done: done_tx,
+        }
+    }
+
+    async fn wait_cancelling(
+        &self,
+        key: [u8; 32],
+        max_wait: Duration,
+        cancelled: impl Future<Output = ()>,
+    ) {
+        let deadline = Instant::now() + max_wait;
+        tokio::pin!(cancelled);
+        loop {
+            let wait = {
+                let map = self.entries.lock().unwrap();
+                map.get(&key).and_then(|list| {
+                    list.iter()
+                        .find(|e| e.tx.is_closed())
+                        .map(|e| e.done.clone())
+                })
+            };
+            let Some(mut done) = wait else {
+                return;
+            };
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return;
+            }
+            tokio::select! {
+                biased;
+                _ = &mut cancelled => return,
+                _ = tokio::time::sleep(remaining) => return,
+                _ = done.wait_for(|&settled| settled) => {}
+            }
+        }
+    }
+}
+
 pub struct Pool {
     #[cfg(all(debug_assertions, feature = "fixtures"))]
     pub wire_port: Option<u16>,
@@ -603,6 +700,7 @@ pub struct Pool {
     pub slots: Semaphore,
     usage_slots: Semaphore,
     idle: Arc<Mutex<VecDeque<Idle>>>,
+    active: ActiveTracker,
 }
 
 impl Pool {
@@ -666,6 +764,7 @@ impl Pool {
             slots: Semaphore::new(CAPACITY),
             usage_slots: Semaphore::new(4),
             idle,
+            active: ActiveTracker::default(),
         })
     }
 
@@ -782,6 +881,23 @@ impl Pool {
 
     fn worker_ttl(&self, class: SessionClass, parked: bool, mcp_in_flight: bool) -> Duration {
         worker_ttl_for(self.idle_ttl, class, parked, mcp_in_flight)
+    }
+    pub fn drop_unanswered(&self, key: [u8; 32]) {
+        let mut q = self.idle.lock().unwrap();
+        q.retain(|w| !(w.key == key && w.worker.state.unanswered_user()));
+    }
+
+    pub(crate) fn track_active(&self, key: [u8; 32], tx: crate::stream::Sender) -> ActiveGuard {
+        self.active.track(key, tx)
+    }
+
+    pub async fn wait_cancelling(
+        &self,
+        key: [u8; 32],
+        max_wait: Duration,
+        cancelled: impl Future<Output = ()>,
+    ) {
+        self.active.wait_cancelling(key, max_wait, cancelled).await;
     }
 
     pub fn put(&self, key: [u8; 32], worker: Worker, class: SessionClass) {
@@ -1018,5 +1134,35 @@ mod tests {
             worker_ttl_for(custom, SessionClass::Subagent, true, false),
             PARKED_TTL
         );
+    }
+
+    #[tokio::test]
+    async fn active_tracker_waits_only_for_cancelled_turn_and_wakes_on_drop() {
+        let tracker = ActiveTracker::default();
+        let key = [42u8; 32];
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let guard = tracker.track(key, tx);
+
+        // Non-cancelled active request must not block a concurrent waiter.
+        let start = Instant::now();
+        tracker
+            .wait_cancelling(key, Duration::from_secs(5), std::future::pending())
+            .await;
+        assert!(start.elapsed() < Duration::from_millis(200));
+
+        // Dropping rx marks the active request cancelled; waiter must block until guard drops.
+        drop(rx);
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag_bg = Arc::clone(&flag);
+        let releaser = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            flag_bg.store(true, Ordering::SeqCst);
+            drop(guard);
+        });
+        tracker
+            .wait_cancelling(key, Duration::from_secs(5), std::future::pending())
+            .await;
+        assert!(flag.load(Ordering::SeqCst));
+        releaser.await.unwrap();
     }
 }

@@ -19,6 +19,9 @@ use std::{
 use tokio::time::{Instant, sleep_until, timeout};
 use uuid::Uuid;
 
+const SALVAGE_TIMEOUT: Duration = Duration::from_secs(4);
+const SALVAGE_WAIT: Duration = Duration::from_secs(5);
+
 struct Announcement {
     id: String,
     name: String,
@@ -69,6 +72,19 @@ pub struct State {
     confirmed_step: Option<u64>,
     /// Calls agy rejected for bad arguments since the last valid one.
     rejected: usize,
+    unanswered_user: bool,
+}
+
+struct StateSnapshot {
+    prefix: Vec<Fingerprint>,
+    results: Vec<Fingerprint>,
+    turn_media: HashMap<usize, MediaShape>,
+    result_media: HashMap<usize, MediaShape>,
+    automatic: Option<Fingerprint>,
+    text_only: bool,
+    occupied: Option<u64>,
+    confirmed_step: Option<u64>,
+    unanswered_user: bool,
 }
 
 impl From<Tip> for State {
@@ -119,11 +135,77 @@ impl State {
         self.prefix.len()
     }
 
+    pub fn unanswered_user(&self) -> bool {
+        self.unanswered_user
+    }
+
     pub fn same_completion(&self, other: &Self) -> bool {
         !self.parked()
             && !other.parked()
+            && self.unanswered_user == other.unanswered_user
             && self.prefix == other.prefix
             && self.results == other.results
+    }
+
+    fn tip(&self, session: &str) -> Option<Tip> {
+        if self.unanswered_user {
+            return None;
+        }
+        let confirmed_step = if self.parked() {
+            self.confirmed_step.unwrap_or_default()
+        } else {
+            self.confirmed_step?
+        };
+        Some(Tip {
+            session: session.to_owned(),
+            prefix: self.prefix.clone(),
+            results: self.results.clone(),
+            turn_media: self.turn_media.clone(),
+            result_media: self.result_media.clone(),
+            confirmed_step,
+        })
+    }
+
+    fn snapshot(&self) -> StateSnapshot {
+        StateSnapshot {
+            prefix: self.prefix.clone(),
+            results: self.results.clone(),
+            turn_media: self.turn_media.clone(),
+            result_media: self.result_media.clone(),
+            automatic: self.automatic,
+            text_only: self.text_only,
+            occupied: self.occupied,
+            confirmed_step: self.confirmed_step,
+            unanswered_user: self.unanswered_user,
+        }
+    }
+
+    fn restore_pre_turn(&mut self, snap: StateSnapshot) {
+        self.prefix = snap.prefix;
+        self.results = snap.results;
+        self.turn_media = snap.turn_media;
+        self.result_media = snap.result_media;
+        self.pending = None;
+        self.automatic = snap.automatic;
+        self.text_only = snap.text_only;
+        self.announced.clear();
+        self.answered.clear();
+        self.occupied = snap.occupied;
+        self.confirmed_step = snap.confirmed_step;
+        self.unanswered_user = snap.unanswered_user;
+        self.rejected = 0;
+    }
+
+    fn restore_unanswered(&mut self, snap: &StateSnapshot) {
+        self.pending = None;
+        self.automatic = snap.automatic;
+        self.text_only = false;
+        self.announced.clear();
+        self.answered.clear();
+        self.occupied = snap.occupied;
+        self.confirmed_step = snap.confirmed_step;
+        self.unanswered_user = true;
+        self.rejected = 0;
     }
 
     fn answer(&mut self, id: String, call: Call, output: Value) -> Result<()> {
@@ -145,7 +227,11 @@ impl State {
         let Some((answer, prior)) = self.prefix.split_last() else {
             return false;
         };
-        if history.len() <= self.prefix.len() {
+        if self.unanswered_user {
+            if history.len() < self.prefix.len() {
+                return false;
+            }
+        } else if history.len() <= self.prefix.len() {
             return false;
         }
         for (i, expected) in prior.iter().enumerate() {
@@ -178,7 +264,15 @@ impl State {
             return false;
         }
         if history[prior.len()] != *answer
-            && !(defused && prompt::matches_rewritten_answer(&entries[prior.len()], answer))
+            && !(!self.unanswered_user
+                && defused
+                && prompt::matches_rewritten_answer(&entries[prior.len()], answer))
+            && !(self.unanswered_user
+                && self
+                    .turn_media
+                    .get(&prior.len())
+                    .zip(turn_media.get(&prior.len()))
+                    .is_some_and(|(old, new)| old.matches_image_omission(new)))
         {
             return false;
         }
@@ -199,6 +293,9 @@ impl State {
         let tail = &entries[self.prefix.len()..];
         if !tail.iter().all(|e| e["role"] == "user") {
             return false;
+        }
+        if tail.is_empty() {
+            return self.unanswered_user && self.pending.is_none();
         }
         let reply = &tail[0]["parts"][0]["functionResponse"];
         match &self.pending {
@@ -319,6 +416,20 @@ impl Output {
         }
         turn.close_block().await
     }
+}
+
+enum DriveOutcome {
+    Completed,
+    Cancelled,
+}
+
+enum DriveError {
+    /// Prompt is still in flight on agy (e.g. idle timeout); cancel before salvage.
+    InFlight(anyhow::Error),
+    /// agy returned a terminal response/error for the prompt without publishing to omp.
+    Settled(anyhow::Error),
+    /// Worker state or protocol is unrecoverable; drop without salvage.
+    Fatal(anyhow::Error),
 }
 
 impl Worker {
@@ -624,13 +735,49 @@ impl Worker {
         Ok(true)
     }
 
+    async fn cancel_for_salvage(&mut self) -> Result<()> {
+        timeout(SALVAGE_TIMEOUT, async {
+            self.send(json!({
+                "jsonrpc": "2.0",
+                "method": "session/cancel",
+                "params": {"sessionId": self.session}
+            }))
+            .await?;
+            loop {
+                let line = self
+                    .lines
+                    .next_line()
+                    .await?
+                    .context("agy closed before settling session/cancel")?;
+                let msg: Value = serde_json::from_str(&line).context("Invalid ACP frame")?;
+                if msg.get("method").is_some() {
+                    if !msg["id"].is_null() {
+                        self.reject_request(&msg).await?;
+                    }
+                    continue;
+                }
+                if msg["id"] == self.serial {
+                    ensure!(
+                        msg["result"]["stopReason"] == "cancelled",
+                        "agy did not cancel the prompt: {}",
+                        msg["result"]["stopReason"]
+                    );
+                    self.meter.finish().await;
+                    return Ok(());
+                }
+            }
+        })
+        .await
+        .context("Timed out waiting for agy to settle session/cancel")?
+    }
+
     async fn drive(
         &mut self,
         turn: &mut Turn<'_>,
         seed: bool,
         require: bool,
         accept_empty: bool,
-    ) -> Result<()> {
+    ) -> std::result::Result<DriveOutcome, DriveError> {
         self.meter.seed = seed;
         let mut output = Output::default();
         let interval = Duration::from_millis(1500);
@@ -642,33 +789,57 @@ impl Worker {
             let line = tokio::select! {
                 // Read ready ACP announcements before an already-queued MCP call.
                 biased;
-                _=sleep_until(idle)=>return Err(anyhow::anyhow!("Timed out waiting for agy").context(StatusCode::GATEWAY_TIMEOUT)),
-                line=self.lines.next_line()=>line?.context("agy closed before completing the prompt")?,
-                call=self.bridge.as_mut().context("Missing MCP bridge")?.next()=>{
-                    let call=call?;
-                    ensure!(!seed,"agy requested a tool before receiving the complete prompt");
-                    let tool = self.announced_call(&call)?;
-                    if self.park(tool,Hold::Mcp(call),&mut output,turn).await?{return Ok(());}
+                _ = turn.cancelled() => return Ok(DriveOutcome::Cancelled),
+                _ = sleep_until(idle) => {
+                    return Err(DriveError::InFlight(
+                        anyhow::anyhow!("Timed out waiting for agy")
+                            .context(StatusCode::GATEWAY_TIMEOUT),
+                    ));
+                }
+                line = self.lines.next_line() => {
+                    line.map_err(|e| DriveError::Fatal(e.into()))?
+                        .context("agy closed before completing the prompt")
+                        .map_err(DriveError::Fatal)?
+                }
+                call = self.bridge.as_mut().context("Missing MCP bridge").map_err(DriveError::Fatal)?.next() => {
+                    let call = call.map_err(DriveError::Fatal)?;
+                    if seed {
+                        return Err(DriveError::Fatal(anyhow::anyhow!(
+                            "agy requested a tool before receiving the complete prompt"
+                        )));
+                    }
+                    let tool = self.announced_call(&call).map_err(DriveError::Fatal)?;
+                    if self.park(tool, Hold::Mcp(call), &mut output, turn).await.map_err(DriveError::Fatal)? {
+                        return Ok(DriveOutcome::Completed);
+                    }
                     continue;
                 }
-                _=sleep_until(probe), if !self.state.answered.is_empty() && self.state.announced.is_empty()=>{
+                _ = sleep_until(probe), if !self.state.answered.is_empty() && self.state.announced.is_empty() => {
                     // The transcript can land before the corresponding ACP
                     // frame. Require the same stalled step on two probes.
                     let observed = self.unannounced_call().await;
                     let previous = std::mem::replace(&mut suspect, observed);
                     probe = Instant::now() + interval;
                     if let Some((_, key)) = observed.filter(|_| previous == observed) {
-                        ensure!(
-                            self.state.answered.values().any(|(old,_)| *old == key),
-                            "agy stalled on an unannounced tool with conflicting arguments"
-                        );
-                        ensure!(!recovered, "agy repeated an already completed tool after recovery");
+                        if !self.state.answered.values().any(|(old, _)| *old == key) {
+                            return Err(DriveError::Fatal(anyhow::anyhow!(
+                                "agy stalled on an unannounced tool with conflicting arguments"
+                            )));
+                        }
+                        if recovered {
+                            return Err(DriveError::Fatal(anyhow::anyhow!(
+                                "agy repeated an already completed tool after recovery"
+                            )));
+                        }
                         timeout(Duration::from_secs(10), self.interrupt(turn))
-                            .await.context("agy could not drain a repeated tool call")??;
-                        let prompt=json!({"type":"text","text":"Continue using the completed tool result. Do not repeat the completed action."});
-                        let answers=std::mem::take(&mut self.state.answered);
-                        self.begin_prompt(vec![prompt]).await?;
-                        self.state.answered=answers;
+                            .await
+                            .context("agy could not drain a repeated tool call")
+                            .map_err(DriveError::Fatal)?
+                            .map_err(DriveError::Fatal)?;
+                        let prompt = json!({"type":"text","text":"Continue using the completed tool result. Do not repeat the completed action."});
+                        let answers = std::mem::take(&mut self.state.answered);
+                        self.begin_prompt(vec![prompt]).await.map_err(DriveError::Fatal)?;
+                        self.state.answered = answers;
                         recovered = true;
                         suspect = None;
                     }
@@ -676,61 +847,95 @@ impl Worker {
                 }
             };
             idle = Instant::now() + Duration::from_secs(300);
-            let mut msg: Value = serde_json::from_str(&line).context("Invalid ACP frame")?;
+            let mut msg: Value = serde_json::from_str(&line)
+                .context("Invalid ACP frame")
+                .map_err(DriveError::Fatal)?;
             if msg.get("method").is_none() {
                 if msg["id"] != self.serial {
                     continue;
                 }
                 if let Some(message) = msg["error"]["message"].as_str() {
-                    return Err(failure(message));
+                    let err = failure(message);
+                    if err.downcast_ref::<StatusCode>() == Some(&StatusCode::UNAUTHORIZED) {
+                        return Err(DriveError::Fatal(err));
+                    }
+                    return Err(DriveError::Settled(err));
                 }
                 let r = &msg["result"];
                 turn.usage
                     .add(self.meter.remaining(&r["usage"]), self.state.occupied);
                 turn.message["usage"] = turn.usage.snapshot(turn.price);
-                if r["stopReason"] == "end_turn" {
-                    output.check_terminal()?;
+                if r["stopReason"] == "end_turn"
+                    && let Err(err) = output.check_terminal()
+                {
+                    if err.downcast_ref::<StatusCode>() == Some(&StatusCode::UNAUTHORIZED) {
+                        return Err(DriveError::Fatal(err));
+                    }
+                    return Err(DriveError::Settled(err));
                 }
                 if seed {
-                    ensure!(
-                        r["stopReason"] == "end_turn",
-                        "agy stopped during input delivery: {}",
-                        r["stopReason"]
-                    );
+                    if r["stopReason"] != "end_turn" {
+                        return Err(DriveError::Fatal(anyhow::anyhow!(
+                            "agy stopped during input delivery: {}",
+                            r["stopReason"]
+                        )));
+                    }
                     self.meter.finish().await;
-                    return Ok(());
+                    return Ok(DriveOutcome::Completed);
                 }
                 let reason = match r["stopReason"].as_str() {
                     Some("end_turn") => {
                         // The session preload alone cannot certify agent tool access.
                         self.bridge
                             .as_mut()
-                            .context("Missing MCP bridge")?
+                            .context("Missing MCP bridge")
+                            .map_err(DriveError::Fatal)?
                             .check_agent()
-                            .await?;
-                        ensure!(!require, "agy did not invoke the required client tool");
+                            .await
+                            .map_err(DriveError::Fatal)?;
+                        if require {
+                            return Err(DriveError::Fatal(anyhow::anyhow!(
+                                "agy did not invoke the required client tool"
+                            )));
+                        }
                         "stop"
                     }
                     Some("max_tokens" | "max_turn_requests") => "length",
-                    Some("cancelled") => bail!("agy cancelled the request"),
-                    reason => bail!("Unexpected agy stop reason: {reason:?}"),
+                    Some("cancelled") => {
+                        return Err(DriveError::Settled(anyhow::anyhow!(
+                            "agy cancelled the request"
+                        )));
+                    }
+                    reason => {
+                        return Err(DriveError::Fatal(anyhow::anyhow!(
+                            "Unexpected agy stop reason: {reason:?}"
+                        )));
+                    }
                 };
-                output.finish(self, turn).await?;
+                output.finish(self, turn).await.map_err(DriveError::Fatal)?;
                 self.meter.finish().await;
-                ensure!(
-                    reason == "length" || output.visible || accept_empty,
-                    "agy returned no text or tool calls"
-                );
+                if !(reason == "length" || output.visible || accept_empty) {
+                    let err = anyhow::anyhow!("agy returned no text or tool calls");
+                    return Err(if turn.has_published() {
+                        DriveError::Fatal(err)
+                    } else {
+                        DriveError::Settled(err)
+                    });
+                }
                 turn.message["stopReason"] = json!(reason);
-                return Ok(());
+                return Ok(DriveOutcome::Completed);
             }
             if !msg["id"].is_null() {
                 if !seed && let Some((tool, hold)) = self.permission(&msg) {
-                    if self.park(tool, hold, &mut output, turn).await? {
-                        return Ok(());
+                    if self
+                        .park(tool, hold, &mut output, turn)
+                        .await
+                        .map_err(DriveError::Fatal)?
+                    {
+                        return Ok(DriveOutcome::Completed);
                     }
                 } else {
-                    self.reject_request(&msg).await?;
+                    self.reject_request(&msg).await.map_err(DriveError::Fatal)?;
                 }
                 continue;
             }
@@ -745,7 +950,7 @@ impl Worker {
                         output.release(seed);
                     }
                 }
-                Some("tool_call") => self.announce(update)?,
+                Some("tool_call") => self.announce(update).map_err(DriveError::Fatal)?,
                 Some("agent_message_chunk" | "agent_thought_chunk") => {
                     let thinking = update["sessionUpdate"] == "agent_thought_chunk";
                     if thinking && (seed || turn.hide_thinking) {
@@ -754,8 +959,10 @@ impl Worker {
                     let content = update["content"].take();
                     match content["type"].as_str() {
                         Some("text") => {
-                            let text =
-                                content["text"].as_str().context("Invalid ACP text block")?;
+                            let text = content["text"]
+                                .as_str()
+                                .context("Invalid ACP text block")
+                                .map_err(DriveError::Fatal)?;
                             if thinking {
                                 output.release(false);
                                 output
@@ -770,11 +977,65 @@ impl Worker {
                             output.staged.push(content);
                         }
                         _ if seed => (),
-                        other => bail!("Unsupported agy output: {other:?}"),
+                        other => {
+                            return Err(DriveError::Fatal(anyhow::anyhow!(
+                                "Unsupported agy output: {other:?}"
+                            )));
+                        }
                     }
                 }
                 _ => (),
             }
+        }
+    }
+}
+
+struct SalvageContext<'a> {
+    key: Fingerprint,
+    session: &'a str,
+    pre_state: StateSnapshot,
+    pre_max_step: Option<u64>,
+    resumed: bool,
+    eligible: bool,
+}
+
+async fn try_salvage(
+    pool: &Pool,
+    mut worker: Worker,
+    ctx: SalvageContext<'_>,
+    needs_cancel: bool,
+    turn: &Turn<'_>,
+) {
+    if !ctx.eligible || turn.has_published() || !worker.state.announced.is_empty() {
+        return;
+    }
+    let Some(pre_max) = ctx.pre_max_step else {
+        return;
+    };
+    let Some(source) = Source::of(&worker) else {
+        return;
+    };
+    if needs_cancel {
+        if worker.cancel_for_salvage().await.is_err() {
+            return;
+        }
+    } else {
+        worker.meter.finish().await;
+    }
+    if !worker.is_alive() {
+        return;
+    }
+    match attempts::verify_salvage(source, pre_max, ctx.resumed).await {
+        attempts::SalvageOutcome::PreTurn if !ctx.resumed => {
+            worker.state.restore_pre_turn(ctx.pre_state);
+            pool.put(ctx.key, worker, session_class(ctx.session));
+        }
+        attempts::SalvageOutcome::UnansweredInput => {
+            worker.state.restore_unanswered(&ctx.pre_state);
+            pool.put(ctx.key, worker, session_class(ctx.session));
+        }
+        attempts::SalvageOutcome::PreTurn | attempts::SalvageOutcome::Divergent => {
+            // Drop worker cleanly so Lease lock is released without invalidating prior checkpoints.
         }
     }
 }
@@ -850,10 +1111,29 @@ pub async fn run(
     // its existing MCP menu preserves the warm prefix. Enforce "none" at
     // park() before granting permission or publishing any tool to omp.
     let full = text_only.then(|| tools::bridge(declarations));
-    let handoff = if let Some(menu) = &full
+    let full_key = if let Some(menu) = &full
         && !session.is_empty()
     {
-        let full_key = identity(session, menu)?;
+        Some(identity(session, menu)?)
+    } else {
+        None
+    };
+    if let Some(full_key) = full_key {
+        pool.wait_cancelling(full_key, SALVAGE_WAIT, turn.cancelled())
+            .await;
+        if turn.is_cancelled() {
+            return Ok(());
+        }
+    }
+    pool.wait_cancelling(key, SALVAGE_WAIT, turn.cancelled())
+        .await;
+    if turn.is_cancelled() {
+        return Ok(());
+    }
+    // Declared before `worker` so Rust drops `worker` (releasing any Lease lock
+    // or finishing `pool.put`) before notifying waiters blocked in `wait_cancelling`.
+    let mut _active = None;
+    let handoff = if let Some(full_key) = full_key {
         pool.take(full_key, |w| !w.state.parked() && accepts(&w.state))
             .inspect(|_| {
                 key = full_key;
@@ -864,73 +1144,98 @@ pub async fn run(
     let mut worker = if let Some(w) = handoff.or_else(|| pool.take(key, |w| accepts(&w.state))) {
         w
     } else {
-        let mut loaded = None;
-        // The owner is the host's main session, never a shared cache key.
-        // A fork gets a fresh ACP identity and bridge, not the parent's
-        // permission channel or its in-flight generation.
-        let parent = session.split_once(":side:").map_or(session, |(id, _)| id);
-        let menu = full.as_deref().unwrap_or(&tools);
-        if !parent.is_empty()
-            && let Some(point) = pool.branches.get(identity(parent, menu)?)
-        {
-            let state = State::from(point.tip.clone());
-            if state.matches_prefix(
-                &history,
-                entries,
-                input.markup_defused,
-                &input.results,
-                &input.turn_media,
-            ) && let Ok(mut w) = point
-                .fork(pool, menu, &instructions, model, &input.effort)
-                .await
-            {
-                if point.parked {
-                    hint.push_str("\nThe fork closed the pending tool locally. Use the client-supplied result above, not the fork's cancellation notice.");
-                }
-                key = identity(session, menu)?;
-                w.state = state;
-                loaded = Some(w);
+        // If a salvaged worker with an unanswered user turn for this key did not
+        // match (e.g. the user replaced the aborted prompt), drop it before
+        // acquiring the durable checkpoint lease so the prior completed stop
+        // checkpoint on disk can be loaded cleanly.
+        if store.is_some() {
+            pool.drop_unanswered(key);
+            if let Some(full_key) = full_key {
+                pool.drop_unanswered(full_key);
             }
         }
-        // A text-only branch may have restored the full menu. Acquire the
-        // matching lease, not one for the empty cold-start inventory.
-        let lease = match store {
-            Some(store) => store.acquire(key).await,
-            None => None,
-        };
-        if loaded.is_none()
-            && let Some(lease) = &lease
-            && let Some((dir, tip)) = lease.load().await
-        {
-            let session_id = tip.session.clone();
-            let state = State::from(tip);
-            if accepts(&state) {
-                let mut w = Worker::spawn(pool, Some(&tools), instructions.clone(), dir, None)?;
-                w.session = session_id;
-                w.state = state;
-                // Never retry a generation, only a failed load before prompting.
-                if let Ok(Ok(())) =
-                    timeout(Duration::from_secs(60), w.configure(model, &input.effort)).await
+        let load_worker = async {
+            let mut loaded = None;
+            // The owner is the host's main session, never a shared cache key.
+            // A fork gets a fresh ACP identity and bridge, not the parent's
+            // permission channel or its in-flight generation.
+            let parent = session.split_once(":side:").map_or(session, |(id, _)| id);
+            let menu = full.as_deref().unwrap_or(&tools);
+            if !parent.is_empty()
+                && let Some(point) = pool.branches.get(identity(parent, menu)?)
+            {
+                let state = State::from(point.tip.clone());
+                if state.matches_prefix(
+                    &history,
+                    entries,
+                    input.markup_defused,
+                    &input.results,
+                    &input.turn_media,
+                ) && let Ok(mut w) = point
+                    .fork(pool, menu, &instructions, model, &input.effort)
+                    .await
                 {
+                    if point.parked {
+                        hint.push_str("\nThe fork closed the pending tool locally. Use the client-supplied result above, not the fork's cancellation notice.");
+                    }
+                    key = identity(session, menu)?;
+                    w.state = state;
                     loaded = Some(w);
                 }
             }
-        }
-        let mut worker = if let Some(w) = loaded {
-            w
-        } else {
-            let mut w = Worker::launch(pool, Some(&tools), instructions)?;
-            timeout(Duration::from_secs(60), w.configure(model, &input.effort))
-                .await
-                .context(StatusCode::GATEWAY_TIMEOUT)??;
-            w
+            // A text-only branch may have restored the full menu. Acquire the
+            // matching lease, not one for the empty cold-start inventory.
+            let lease = match store {
+                Some(store) => store.acquire(key).await,
+                None => None,
+            };
+            if loaded.is_none()
+                && let Some(lease) = &lease
+                && let Some((dir, tip)) = lease.load().await
+            {
+                let session_id = tip.session.clone();
+                let state = State::from(tip);
+                if accepts(&state) {
+                    let mut w = Worker::spawn(pool, Some(&tools), instructions.clone(), dir, None)?;
+                    w.session = session_id;
+                    w.state = state;
+                    // Never retry a generation, only a failed load before prompting.
+                    if let Ok(Ok(())) =
+                        timeout(Duration::from_secs(60), w.configure(model, &input.effort)).await
+                    {
+                        loaded = Some(w);
+                    }
+                }
+            }
+            let mut worker = if let Some(w) = loaded {
+                w
+            } else {
+                let mut w = Worker::launch(pool, Some(&tools), instructions.clone())?;
+                timeout(Duration::from_secs(60), w.configure(model, &input.effort))
+                    .await
+                    .context(StatusCode::GATEWAY_TIMEOUT)??;
+                w
+            };
+            worker.lease = lease;
+            Ok::<_, anyhow::Error>(worker)
         };
-        worker.lease = lease;
-        worker
+        tokio::select! {
+            biased;
+            _ = turn.cancelled() => return Ok(()),
+            res = load_worker => res?,
+        }
     };
+    let ephemeral_side = is_ephemeral_side(session);
+    if !session.is_empty() && !ephemeral_side && !worker.state.prefix.is_empty() {
+        _active = Some(pool.track_active(key, turn.cancel_handle()));
+    }
     if worker.state.can_expand(key) {
         let bridge = worker.bridge.as_mut().context("Missing MCP bridge")?;
-        bridge.expand(&tools).await?;
+        tokio::select! {
+            biased;
+            _ = turn.cancelled() => return Ok(()),
+            res = bridge.expand(&tools) => res?,
+        }
         if let Some(store) = store {
             worker.lease = store.acquire(key).await;
         }
@@ -938,20 +1243,42 @@ pub async fn run(
     if text_only && worker.bridge.as_ref().is_some_and(|b| !b.routes.is_empty()) {
         hint.push_str("\nRespond with text only. Do not call any tools.");
     }
+    let base_eligible = !session.is_empty()
+        && !ephemeral_side
+        && !text_only
+        && hint.is_empty()
+        && !worker.state.prefix.is_empty();
+    let pre_max_step = if base_eligible && let Some(source) = Source::of(&worker) {
+        attempts::max_step(source).await
+    } else {
+        None
+    };
+    let pre_state = worker.state.snapshot();
     worker.state.automatic = automatic;
     worker.state.text_only = text_only;
     let tail = &entries[worker.state.prefix.len()..];
     let mut resumed = false;
+    let mut steered = false;
+    let had_pending_siblings = !worker.state.announced.is_empty();
     if let Some(pending) = worker.state.pending.take() {
         let reply = &tail[0]["parts"][0]["functionResponse"];
         let output = prompt::mcp_reply(reply, worker.dir.path())?;
-        let call = worker.obtain_call(&pending.tool, pending.hold).await?;
+        let call = tokio::select! {
+            biased;
+            _ = turn.cancelled() => return Ok(()),
+            res = worker.obtain_call(&pending.tool, pending.hold) => res?,
+        };
         let steer = if output.is_some() { &tail[1..] } else { tail };
         if !steer.is_empty() {
+            steered = true;
             for blocks in prompt::prompts(steer, "")? {
-                timeout(Duration::from_secs(45), worker.steer(blocks, turn))
-                    .await
-                    .context("agy steering timed out")??;
+                let cancel = turn.cancel_handle();
+                let step = timeout(Duration::from_secs(45), worker.steer(blocks, turn));
+                tokio::select! {
+                    biased;
+                    _ = cancel.closed() => return Ok(()),
+                    res = step => res.context("agy steering timed out")??,
+                }
             }
         }
         let output = output.unwrap_or_else(|| json!({
@@ -965,7 +1292,7 @@ pub async fn run(
     // provider image-budget clamping, while updating the just-emitted answer
     // in case omp defused its markup when storing history.
     let retained_prefix = worker.state.prefix.len();
-    if retained_prefix > 0 {
+    if retained_prefix > 0 && !worker.state.unanswered_user {
         worker.state.prefix[retained_prefix - 1] = history[retained_prefix - 1];
     }
     worker
@@ -987,35 +1314,112 @@ pub async fn run(
         }
     }
     if resumed {
-        worker.drive(turn, false, false, input.accept_empty).await?;
+        let salvage = SalvageContext {
+            key,
+            session,
+            pre_state,
+            pre_max_step,
+            resumed: true,
+            eligible: base_eligible && !steered && !had_pending_siblings,
+        };
+        match worker.drive(turn, false, false, input.accept_empty).await {
+            Ok(DriveOutcome::Completed) => {}
+            Ok(DriveOutcome::Cancelled) => {
+                try_salvage(pool, worker, salvage, true, turn).await;
+                return Ok(());
+            }
+            Err(DriveError::InFlight(err)) => {
+                try_salvage(pool, worker, salvage, true, turn).await;
+                return Err(err);
+            }
+            Err(DriveError::Settled(err)) => {
+                try_salvage(pool, worker, salvage, false, turn).await;
+                return Err(err);
+            }
+            Err(DriveError::Fatal(err)) => return Err(err),
+        }
     } else {
-        let mut prompts = prompt::prompts(tail, &hint)?.into_iter().peekable();
+        let prompts = if tail.is_empty() {
+            let text = if hint.is_empty() {
+                "Continue.".to_owned()
+            } else {
+                format!("Continue.{hint}")
+            };
+            vec![vec![json!({"type": "text", "text": text})]]
+        } else {
+            prompt::prompts(tail, &hint)?
+        };
+        let salvageable = base_eligible && prompts.len() == 1;
+        let mut prompts = prompts.into_iter().peekable();
         while let Some(blocks) = prompts.next() {
-            worker.begin_prompt(blocks).await?;
-            worker
+            if turn.is_cancelled() {
+                if salvageable && !turn.has_published() {
+                    worker.state.restore_pre_turn(pre_state);
+                    pool.put(key, worker, session_class(session));
+                }
+                return Ok(());
+            }
+            tokio::select! {
+                biased;
+                _ = turn.cancelled() => return Ok(()),
+                res = worker.begin_prompt(blocks) => res?,
+            }
+            match worker
                 .drive(turn, prompts.peek().is_some(), required, input.accept_empty)
-                .await?;
+                .await
+            {
+                Ok(DriveOutcome::Completed) => {}
+                Ok(DriveOutcome::Cancelled) => {
+                    let salvage = SalvageContext {
+                        key,
+                        session,
+                        pre_state,
+                        pre_max_step,
+                        resumed: false,
+                        eligible: salvageable,
+                    };
+                    try_salvage(pool, worker, salvage, true, turn).await;
+                    return Ok(());
+                }
+                Err(DriveError::InFlight(err)) => {
+                    let salvage = SalvageContext {
+                        key,
+                        session,
+                        pre_state,
+                        pre_max_step,
+                        resumed: false,
+                        eligible: salvageable,
+                    };
+                    try_salvage(pool, worker, salvage, true, turn).await;
+                    return Err(err);
+                }
+                Err(DriveError::Settled(err)) => {
+                    let salvage = SalvageContext {
+                        key,
+                        session,
+                        pre_state,
+                        pre_max_step,
+                        resumed: false,
+                        eligible: salvageable,
+                    };
+                    try_salvage(pool, worker, salvage, false, turn).await;
+                    return Err(err);
+                }
+                Err(DriveError::Fatal(err)) => return Err(err),
+            }
         }
     }
-    let ephemeral_side = is_ephemeral_side(session);
+    worker.state.unanswered_user = false;
     if ((!session.is_empty() && !ephemeral_side) || worker.state.parked())
         && let Some(id) = prompt::assistant(&turn.message)?
     {
         worker.state.prefix.push(id);
         let parked = worker.state.parked();
         if is_scoped_session(session)
-            && (parked
-                || (turn.message["stopReason"] == "stop" && worker.state.confirmed_step.is_some()))
+            && (parked || turn.message["stopReason"] == "stop")
+            && let Some(tip) = worker.state.tip(&worker.session)
             && let Some(source) = Source::of(&worker)
         {
-            let tip = Tip {
-                session: worker.session.clone(),
-                prefix: worker.state.prefix.clone(),
-                results: worker.state.results.clone(),
-                turn_media: worker.state.turn_media.clone(),
-                result_media: worker.state.result_media.clone(),
-                confirmed_step: worker.state.confirmed_step.unwrap_or_default(),
-            };
             if !parked && let Some(lease) = &worker.lease {
                 lease.save(source.clone(), tip.clone()).await;
             }
@@ -1237,6 +1641,72 @@ mod tests {
         let legacy_tip: crate::checkpoint::Tip = serde_json::from_value(legacy)?;
         assert!(legacy_tip.turn_media.is_empty());
         assert!(legacy_tip.result_media.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn unanswered_user_state_accepts_retry_and_followup_and_rejects_replacement() -> Result<()> {
+        let initial = json!([
+            {"role": "user", "content": "Turn 1"},
+            {"role": "assistant", "content": [{"type": "text", "text": "Answer 1."}]},
+            {"role": "user", "content": "Turn 2"}
+        ]);
+        let (init_input, init_hist) = build_input(initial.clone())?;
+        let state = State {
+            prefix: init_hist,
+            turn_media: init_input.turn_media,
+            confirmed_step: Some(1),
+            unanswered_user: true,
+            ..State::default()
+        };
+        // Unanswered state must never advertise a completed stop tip.
+        assert!(state.tip(&Uuid::new_v4().to_string()).is_none());
+
+        let check = |messages: Value| -> Result<bool> {
+            let (next, hist) = build_input(messages)?;
+            let entries = next.body["contents"].as_array().unwrap();
+            Ok(state.accepts(
+                &hist,
+                entries,
+                next.markup_defused,
+                &next.results,
+                &next.turn_media,
+            ))
+        };
+
+        // Exact retry of Turn 2 (same user prompt) is accepted.
+        assert!(check(initial.clone())?);
+
+        // Retry with an aborted/error assistant stub in history is accepted (request.rs drops it).
+        let mut with_aborted = initial.clone();
+        with_aborted.as_array_mut().unwrap().push(json!({
+            "role": "assistant",
+            "content": [{"type": "text", "text": "partial"}],
+            "stopReason": "aborted"
+        }));
+        assert!(check(with_aborted.clone())?);
+
+        // Follow-up Turn 3 after aborted Turn 2 is accepted.
+        with_aborted
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role": "user", "content": "Turn 3"}));
+        assert!(check(with_aborted)?);
+
+        // Replacing Turn 2 with a different prompt is rejected so Turn 2 never leaks.
+        let replaced = json!([
+            {"role": "user", "content": "Turn 1"},
+            {"role": "assistant", "content": [{"type": "text", "text": "Answer 1."}]},
+            {"role": "user", "content": "Different prompt"}
+        ]);
+        assert!(!check(replaced)?);
+
+        // Shorter history is rejected.
+        let shorter = json!([
+            {"role": "user", "content": "Turn 1"},
+            {"role": "assistant", "content": [{"type": "text", "text": "Answer 1."}]}
+        ]);
+        assert!(!check(shorter)?);
         Ok(())
     }
 }
