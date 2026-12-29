@@ -898,7 +898,8 @@ async fn mcp_lookup_waits_for_omp_and_resumes_the_same_generation_history() -> R
 }
 
 fn check_fork_envelope(parent: &Value, fork: &Value) {
-    for label in ["cascade_id", "request_id"] {
+    // A sandboxed clone keeps the parent's cascade; the IDs of its requests never repeat.
+    for label in ["trajectory_id", "request_id"] {
         let original = parent["labels"][label].as_str().unwrap();
         let branched = fork["labels"][label].as_str().unwrap();
         assert_ne!(original, branched, "reused parent {label}");
@@ -1099,7 +1100,7 @@ async fn mcp_failed_warm_turn_retries_from_a_clean_native_fork() -> Result<()> {
     assert_eq!(user_inputs(salvaged), ["Look up xyz.", NEXT, "Continue."]);
     assert!(!salvaged["contents"].to_string().contains(FAILED));
 
-    // Part B: replacing the failed prompt drops the unanswered worker and forks via session/fork.
+    // Part B: replacing the failed prompt drops the unanswered worker and forks its last clean tip.
     let g = Fixture::start(|n| match n {
         1 => lookup("call-a", "STOP"),
         2 => text_response("In transit."),
