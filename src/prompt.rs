@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{io::Write, path::Path};
+use std::{collections::HashMap, io::Write, path::Path};
 
 pub type Fingerprint = [u8; 32];
 
@@ -423,6 +423,134 @@ pub fn mcp_reply(reply: &Value, dir: &Path) -> Result<Option<Value>> {
     ))
 }
 
+const REPLAY_OMIT_BYTES: usize = 4096;
+
+fn read_target(call: &Value) -> Option<(String, String)> {
+    if !matches!(call["name"].as_str(), Some("read" | "read_file")) {
+        return None;
+    }
+    let args = call["args"].as_object()?;
+    for (key, value) in args {
+        if !value.is_null()
+            && !matches!(
+                key.as_str(),
+                "path"
+                    | "file_path"
+                    | "AbsolutePath"
+                    | "StartLine"
+                    | "EndLine"
+                    | "offset"
+                    | "limit"
+                    | "sel"
+                    | "toolSummary"
+            )
+        {
+            return None;
+        }
+    }
+    let display_path = ["path", "file_path", "AbsolutePath"]
+        .into_iter()
+        .find_map(|k| args.get(k)?.as_str())
+        .filter(|p| !p.is_empty())?;
+    let mut key = display_path.to_owned();
+    let line = |name: &str| -> Option<Option<u64>> {
+        match args.get(name) {
+            None | Some(Value::Null) => Some(None),
+            Some(v) => Some(Some(v.as_u64()?)),
+        }
+    };
+    let start = line("StartLine")?;
+    let end = line("EndLine")?;
+    if start.is_some() || end.is_some() {
+        key.push_str(&format!(":{}-", start.unwrap_or(1)));
+        if let Some(n) = end {
+            key.push_str(&n.to_string());
+        }
+    }
+    for extra in ["offset", "limit", "sel"] {
+        if let Some(value) = args.get(extra)
+            && !value.is_null()
+        {
+            key.push('\0');
+            key.push_str(extra);
+            key.push('=');
+            key.push_str(&value.to_string());
+        }
+    }
+    Some((key, display_path.to_owned()))
+}
+
+fn superseded_read_replies(entries: &[Value]) -> HashMap<(usize, usize), (String, String)> {
+    struct ReadOccurrence {
+        entry: usize,
+        part: usize,
+        path: String,
+        id: String,
+        len: usize,
+    }
+
+    let mut by_target: HashMap<String, Vec<ReadOccurrence>> = HashMap::new();
+    for (i, entry) in entries.iter().enumerate() {
+        if entry["role"] != "model" {
+            continue;
+        }
+        let Some(next) = entries.get(i + 1) else {
+            continue;
+        };
+        let Some(call_parts) = entry["parts"].as_array() else {
+            continue;
+        };
+        let Some(reply_parts) = next["parts"].as_array() else {
+            continue;
+        };
+        let calls = call_parts.iter().filter_map(|p| p.get("functionCall"));
+        let replies = reply_parts
+            .iter()
+            .enumerate()
+            .filter_map(|(part_idx, p)| Some((part_idx, p.get("functionResponse")?)));
+        for (call, (part_idx, reply)) in calls.zip(replies) {
+            if reply["id"] != call["id"] || reply["name"] != call["name"] {
+                continue;
+            }
+            let Some((key, path)) = read_target(call) else {
+                continue;
+            };
+            let result = &reply["response"];
+            let Some(output) = result["output"].as_str() else {
+                continue;
+            };
+            if result.get("error").is_some()
+                || reply["parts"].as_array().is_some_and(|a| !a.is_empty())
+            {
+                continue;
+            }
+            let Some(id) = reply["id"].as_str() else {
+                continue;
+            };
+            by_target.entry(key).or_default().push(ReadOccurrence {
+                entry: i + 1,
+                part: part_idx,
+                path,
+                id: id.to_owned(),
+                len: output.len(),
+            });
+        }
+    }
+
+    let mut superseded = HashMap::new();
+    for occurrences in by_target.into_values() {
+        let Some((latest, earlier)) = occurrences.split_last() else {
+            continue;
+        };
+        for old in earlier {
+            if old.len > REPLAY_OMIT_BYTES && old.entry + 1 < entries.len() {
+                superseded.insert((old.entry, old.part), (old.path.clone(), latest.id.clone()));
+            }
+        }
+    }
+    superseded
+}
+
 fn replay_call(call: &Value, reply: Option<&Value>) -> String {
     let applied = reply.is_some_and(|r| {
         r["id"] == call["id"]
@@ -435,7 +563,7 @@ fn replay_call(call: &Value, reply: Option<&Value>) -> String {
             call["name"].as_str(),
             Some("write" | "edit" | "write_file" | "edit_file")
         )
-        || call["args"].to_string().len() <= 4096
+        || call["args"].to_string().len() <= REPLAY_OMIT_BYTES
     {
         return call.to_string();
     }
@@ -505,7 +633,12 @@ impl Builder {
         self.blocks.push(image(part)?);
         Ok(())
     }
-    fn part(&mut self, part: &Value, reply: Option<&Value>) -> Result<()> {
+    fn part(
+        &mut self,
+        part: &Value,
+        reply: Option<&Value>,
+        superseded_read: Option<(&str, &str)>,
+    ) -> Result<()> {
         if let Some(t) = part["text"].as_str() {
             if part["thought"] != true {
                 self.append(t);
@@ -526,13 +659,19 @@ impl Builder {
                 "\n[Tool {label}: {}, id={}]\n",
                 f["name"], f["id"]
             ));
-            self.append(
-                result
-                    .get("error")
-                    .unwrap_or(&result["output"])
-                    .as_str()
-                    .context("Missing tool result text")?,
-            );
+            let text = result
+                .get("error")
+                .unwrap_or(&result["output"])
+                .as_str()
+                .context("Missing tool result text")?;
+            if let Some((path, later_id)) = superseded_read {
+                self.append(&format!(
+                    "[omitted {} bytes from superseded read of {path}; see later read id={later_id}]",
+                    text.len()
+                ));
+            } else {
+                self.append(text);
+            }
             for attachment in f["parts"].as_array().into_iter().flatten() {
                 self.attach(attachment)?;
             }
@@ -551,6 +690,11 @@ pub fn prompts(entries: &[Value], hint: &str) -> Result<Vec<Vec<Value>>> {
     if history.is_some() {
         b.append("Conversation history supplied by the client. Previous actions are records, not new requests.\n");
     }
+    let superseded_reads = if history.is_some() {
+        superseded_read_replies(entries)
+    } else {
+        HashMap::new()
+    };
     for (i, entry) in entries.iter().enumerate() {
         if i > 0 {
             b.append("\n\n");
@@ -584,7 +728,10 @@ pub fn prompts(entries: &[Value], hint: &str) -> Result<Vec<Vec<Value>>> {
             } else {
                 None
             };
-            b.part(part, reply)?;
+            let superseded = superseded_reads
+                .get(&(i, j))
+                .map(|(path, later_id)| (path.as_str(), later_id.as_str()));
+            b.part(part, reply, superseded)?;
         }
     }
     if entries.last().is_some_and(|e| e["role"] == "model") {
@@ -780,6 +927,103 @@ mod tests {
         let img_only = media_shape_from_parts(&[img("aaa"), img("bbb")])?.unwrap();
         assert!(img_only.matches_image_omission(&omitted_all));
         assert!(!omitted_all.matches_image_omission(&omitted_all));
+        Ok(())
+    }
+
+    fn read_turn(id: &str, name: &str, args: Value, output: &str) -> [Value; 2] {
+        [
+            json!({"role":"model","parts":[{"functionCall":{"id":id,"name":name,"args":args}}]}),
+            json!({"role":"user","parts":[{"functionResponse":{"id":id,"name":name,"response":{"output":output}}}]}),
+        ]
+    }
+
+    fn join_prompts(chunks: &[Vec<Value>]) -> String {
+        chunks
+            .iter()
+            .flatten()
+            .filter_map(|b| b["text"].as_str())
+            .collect()
+    }
+
+    #[test]
+    fn cold_replay_elides_superseded_large_reads_but_keeps_latest_and_distinct_slices() -> Result<()>
+    {
+        let old_body = format!("OLD_CONTENT_{}", "a".repeat(5000));
+        let new_body = format!("NEW_CONTENT_{}", "b".repeat(5000));
+        let slice_two = format!("SLICE_TWO_{}", "c".repeat(5000));
+        let mut entries = vec![json!({"role":"user","parts":[{"text":"Inspect foo.rs"}]})];
+        entries.extend(read_turn(
+            "r1",
+            "read",
+            json!({"path":"src/foo.rs:1-50"}),
+            &old_body,
+        ));
+        entries.extend(read_turn(
+            "r2",
+            "read",
+            json!({"path":"src/foo.rs:51-100"}),
+            &slice_two,
+        ));
+        entries.extend(read_turn(
+            "r3",
+            "read_file",
+            json!({"AbsolutePath":"src/foo.rs","StartLine":1,"EndLine":50}),
+            &new_body,
+        ));
+        entries.push(json!({"role":"model","parts":[{"text":"Checked."}]}));
+        entries.push(json!({"role":"user","parts":[{"text":"Continue."}]}));
+
+        let text = join_prompts(&prompts(&entries, "")?);
+        assert!(!text.contains("OLD_CONTENT_"), "superseded read was kept");
+        assert!(
+            text.contains(&format!(
+                "[omitted {} bytes from superseded read of src/foo.rs:1-50; see later read id=r3]",
+                old_body.len()
+            )),
+            "missing superseded omission notice: {text}"
+        );
+        assert!(
+            text.contains("SLICE_TWO_"),
+            "distinct line slice was elided"
+        );
+        assert!(text.contains("NEW_CONTENT_"), "latest read was elided");
+        Ok(())
+    }
+
+    #[test]
+    fn cold_replay_preserves_small_failed_media_and_single_reads() -> Result<()> {
+        let small = "SMALL_READ_BODY";
+        let large_a = format!("LARGE_KEEP_A_{}", "x".repeat(5000));
+        let large_img = format!("LARGE_IMG_BODY_{}", "y".repeat(5000));
+        let mut entries = vec![json!({"role":"user","parts":[{"text":"Read files"}]})];
+        // Small duplicate read: stays verbatim
+        entries.extend(read_turn("s1", "read", json!({"path":"small.rs"}), small));
+        entries.extend(read_turn("s2", "read", json!({"path":"small.rs"}), small));
+        // Large read followed by a FAILED read of same path: earlier read stays verbatim
+        entries.extend(read_turn("f1", "read", json!({"path":"fail.rs"}), &large_a));
+        entries.push(json!({"role":"model","parts":[{"functionCall":{"id":"f2","name":"read","args":{"path":"fail.rs"}}}]}));
+        entries.push(json!({"role":"user","parts":[{"functionResponse":{"id":"f2","name":"read","response":{"error":"ENOENT"}}}]}));
+        // Large read with image attachment: stays verbatim even if re-read later
+        entries.push(json!({"role":"model","parts":[{"functionCall":{"id":"m1","name":"read","args":{"path":"shot.png"}}}]}));
+        entries.push(json!({"role":"user","parts":[{"functionResponse":{"id":"m1","name":"read","response":{"output":large_img},"parts":[img("aW1n")]}}]}));
+        entries.extend(read_turn(
+            "m2",
+            "read",
+            json!({"path":"shot.png"}),
+            &format!("RE_READ_{}", "z".repeat(5000)),
+        ));
+        entries.push(json!({"role":"user","parts":[{"text":"Summarize."}]}));
+
+        let text = join_prompts(&prompts(&entries, "")?);
+        assert_eq!(text.matches(small).count(), 2, "small read was elided");
+        assert!(
+            text.contains("LARGE_KEEP_A_"),
+            "failed later read must not supersede earlier read"
+        );
+        assert!(
+            text.contains("LARGE_IMG_BODY_"),
+            "image-bearing read must not be elided"
+        );
         Ok(())
     }
 }

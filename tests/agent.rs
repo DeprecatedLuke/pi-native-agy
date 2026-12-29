@@ -1583,37 +1583,29 @@ async fn ephemeral_side_turns_do_not_evict_scoped_sessions() -> Result<()> {
         .turn_with_options(&context, "stop", main_opts.clone())
         .await?;
 
-    // Run 25 one-shot :side: turns (> IDLE_LIMIT = 24) in concurrent batches of 5.
+    // Run 50 one-shot :side: turns (> IDLE_LIMIT = 48) in concurrent batches of 10.
     for batch in 0..5 {
-        let base = batch * 5 + 1;
-        let (r0, r1, r2, r3, r4) = tokio::join!(
+        let base = batch * 10 + 1;
+        let side = |offset: usize| {
             g.turn_with_options(
                 &context,
                 "stop",
-                json!({"sessionId":format!("main-parent:side:{}", base)})
-            ),
-            g.turn_with_options(
-                &context,
-                "stop",
-                json!({"sessionId":format!("main-parent:side:{}", base + 1)})
-            ),
-            g.turn_with_options(
-                &context,
-                "stop",
-                json!({"sessionId":format!("main-parent:side:{}", base + 2)})
-            ),
-            g.turn_with_options(
-                &context,
-                "stop",
-                json!({"sessionId":format!("main-parent:side:{}", base + 3)})
-            ),
-            g.turn_with_options(
-                &context,
-                "stop",
-                json!({"sessionId":format!("main-parent:side:{}", base + 4)})
-            ),
+                json!({"sessionId":format!("main-parent:side:{}", base + offset)}),
+            )
+        };
+        let (r0, r1, r2, r3, r4, r5, r6, r7, r8, r9) = tokio::join!(
+            side(0),
+            side(1),
+            side(2),
+            side(3),
+            side(4),
+            side(5),
+            side(6),
+            side(7),
+            side(8),
+            side(9),
         );
-        for res in [r0, r1, r2, r3, r4] {
+        for res in [r0, r1, r2, r3, r4, r5, r6, r7, r8, r9] {
             assert_eq!(res?["content"][0]["text"], "Counted.");
         }
     }
@@ -1718,8 +1710,8 @@ async fn mcp_capacity_identical_retry_does_not_evict_an_unrelated_completion() -
     let g = Fixture::start(|_| text_response("Counted.")).await?;
     let mut context = json!({"messages":[{"role":"user","content":"Count the files."}]});
     let first = g.turn(&context, "stop").await?;
-    // Twenty-four distinct sessions including the first; retry the newest, not the oldest.
-    for key in (1..24).chain([23]) {
+    // Forty-eight distinct sessions including the first (IDLE_LIMIT); retry the newest, not the oldest.
+    for key in (1..48).chain([47]) {
         let options = json!({"sessionId":format!("completed-{key}")});
         let answer = g.turn_with_options(&context, "stop", options).await?;
         assert_eq!(answer["content"][0]["text"], "Counted.");
@@ -3233,6 +3225,189 @@ async fn mid_park_user_steer_chunks_large_input_while_keeping_mcp_result() -> Re
         "steered user input mismatch: {} of {} bytes",
         received.len(),
         text.len()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn completed_subagent_fanout_does_not_evict_primary_parent() -> Result<()> {
+    let g = Fixture::start(|_| text_response("Counted.")).await?;
+    let mut parent = json!({"messages":[{"role":"user","content":"Start parent."}]});
+    let main_opts = json!({"sessionId":"main-parent"});
+    let first = g
+        .turn_with_options(&parent, "stop", main_opts.clone())
+        .await?;
+
+    // Run 50 completed subagent workers (> IDLE_LIMIT = 48) in concurrent batches of 10.
+    let child = json!({"messages":[{"role":"user","content":"Subagent work."}]});
+    for batch in 0..5 {
+        let base = batch * 10 + 1;
+        let sub = |offset: usize| {
+            g.turn_with_options(
+                &child,
+                "stop",
+                json!({"sessionId":format!("main-parent/child-{}", base + offset)}),
+            )
+        };
+        let (r0, r1, r2, r3, r4, r5, r6, r7, r8, r9) = tokio::join!(
+            sub(0),
+            sub(1),
+            sub(2),
+            sub(3),
+            sub(4),
+            sub(5),
+            sub(6),
+            sub(7),
+            sub(8),
+            sub(9),
+        );
+        for res in [r0, r1, r2, r3, r4, r5, r6, r7, r8, r9] {
+            assert_eq!(res?["content"][0]["text"], "Counted.");
+        }
+    }
+
+    parent["messages"]
+        .as_array_mut()
+        .unwrap()
+        .extend([first, json!({"role":"user","content":"Parent still warm?"})]);
+    g.turn_with_options(&parent, "stop", main_opts).await?;
+    let requests = g.finish();
+    assert_eq!(
+        prompt(resumed_after_wave(&requests)),
+        Some("Parent still warm?")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cold_replay_elides_superseded_large_read_results_only() -> Result<()> {
+    let g = Fixture::start(|_| text_response("Reviewed.")).await?;
+    let old_body = format!("OLD_READ_V1_{}", "a".repeat(5000));
+    let new_body = format!("NEW_READ_V2_{}", "b".repeat(5000));
+    let other_slice = format!("OTHER_SLICE_{}", "c".repeat(5000));
+    let read = client_tool("read", json!({"path":{"type":"string"}}), &["path"]);
+    let context = json!({
+        "tools": [read],
+        "messages": [
+            {"role":"user","content":"Inspect src/lib.rs."},
+            {"role":"assistant","content":[{"type":"toolCall","id":"r1","name":"read","arguments":{"path":"src/lib.rs:1-50"}}]},
+            {"role":"toolResult","toolCallId":"r1","toolName":"read","isError":false,"content":[{"type":"text","text":old_body}]},
+            {"role":"assistant","content":[{"type":"toolCall","id":"r2","name":"read","arguments":{"path":"src/lib.rs:51-100"}}]},
+            {"role":"toolResult","toolCallId":"r2","toolName":"read","isError":false,"content":[{"type":"text","text":other_slice}]},
+            {"role":"assistant","content":[{"type":"toolCall","id":"r3","name":"read","arguments":{"path":"src/lib.rs:1-50"}}]},
+            {"role":"toolResult","toolCallId":"r3","toolName":"read","isError":false,"content":[{"type":"text","text":new_body}]},
+            {"role":"assistant","content":[{"type":"text","text":"Checked both."}]},
+            {"role":"user","content":"Summarize."}
+        ]
+    });
+    let answer = g.turn(&context, "stop").await?;
+    assert_eq!(answer["content"][0]["text"], "Reviewed.");
+    let requests = g.finish();
+    assert_eq!(requests.len(), 1);
+    let payload = requests[0]["contents"].to_string();
+    assert!(
+        !payload.contains("OLD_READ_V1_"),
+        "superseded large read remained in cold replay"
+    );
+    assert!(
+        payload.contains("omitted") && payload.contains("see later read id=r3"),
+        "missing superseded read omission marker"
+    );
+    assert!(
+        payload.contains("OTHER_SLICE_"),
+        "distinct line slice was elided"
+    );
+    assert!(payload.contains("NEW_READ_V2_"), "latest read was elided");
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn side_conversation_honors_idle_ttl() -> Result<()> {
+    async fn idle(seconds: u64) {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(seconds)).await;
+        tokio::time::resume();
+    }
+
+    // With --idle-ttl-secs=0, :side:conversation: expires immediately
+    // (proving it uses idle_ttl rather than a hardcoded 155s TTL).
+    let expired = Fixture::start_configured(
+        |n| match n {
+            1 => text_response("Side turn 1."),
+            _ => text_response("Side turn 2."),
+        },
+        vec!["--idle-ttl-secs=0".into()],
+    )
+    .await?;
+    let side_opts = json!({"sessionId": "ttl-parent:side:conversation:btw:9:0"});
+    let mut ctx = json!({"messages": [{"role": "user", "content": "Side question 1."}]});
+    let r1 = expired
+        .turn_with_options(&ctx, "stop", side_opts.clone())
+        .await?;
+    ctx["messages"].as_array_mut().unwrap().push(r1);
+    ctx["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "user", "content": "Side question 2."}));
+    let _r2 = expired
+        .turn_with_options(&ctx, "stop", side_opts.clone())
+        .await?;
+    let expired_reqs = expired.finish();
+    assert_eq!(expired_reqs.len(), 2);
+    check_cold(
+        &expired_reqs[0],
+        &expired_reqs[1],
+        &["Side question 1.", "Side turn 1.", "Side question 2."],
+    );
+
+    // With default idle_ttl (3600s), :side:conversation: stays warm past the 155s
+    // anonymous TTL and expires once idle_ttl elapses.
+    let warm = Fixture::start(|n| match n {
+        1 => text_response("Side turn 1."),
+        2 => text_response("Side turn 2."),
+        _ => text_response("Side turn 3."),
+    })
+    .await?;
+    let mut warm_ctx = json!({"messages": [{"role": "user", "content": "Side question 1."}]});
+    let w1 = warm
+        .turn_with_options(&warm_ctx, "stop", side_opts.clone())
+        .await?;
+    warm_ctx["messages"].as_array_mut().unwrap().push(w1);
+    idle(160).await;
+    warm_ctx["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "user", "content": "Side question 2."}));
+    let w2 = warm
+        .turn_with_options(&warm_ctx, "stop", side_opts.clone())
+        .await?;
+    warm_ctx["messages"].as_array_mut().unwrap().push(w2);
+    idle(3601).await;
+    warm_ctx["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "user", "content": "Side question 3."}));
+    let _w3 = warm.turn_with_options(&warm_ctx, "stop", side_opts).await?;
+    let warm_reqs = warm.finish();
+    assert_eq!(warm_reqs.len(), 3);
+    assert_eq!(
+        warm_reqs[0]["labels"]["cascade_id"],
+        warm_reqs[1]["labels"]["cascade_id"]
+    );
+    assert_eq!(
+        user_inputs(&warm_reqs[1]),
+        ["Side question 1.", "Side question 2."]
+    );
+    check_cold(
+        &warm_reqs[1],
+        &warm_reqs[2],
+        &[
+            "Side question 1.",
+            "Side turn 1.",
+            "Side question 2.",
+            "Side turn 2.",
+            "Side question 3.",
+        ],
     );
     Ok(())
 }

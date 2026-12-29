@@ -1,6 +1,6 @@
 //! Low-level wire regression harness. This module is not compiled in release
 //! builds. It can only address a loopback fixture and has no credentials.
-use crate::acp::{Pool, Worker};
+use crate::acp::{Pool, SessionClass, Worker};
 use anyhow::{Context, Result, ensure};
 use axum::body::Bytes;
 use reqwest::{Client, StatusCode, header::HeaderMap};
@@ -32,7 +32,7 @@ pub async fn fixture(
     };
     body["labels"] = serde_json::json!({"cascade_id":worker.session});
     if !session.is_empty() {
-        pool.put(key, worker, true);
+        pool.put(key, worker, SessionClass::Primary);
     }
     let client = Client::builder()
         .no_proxy()

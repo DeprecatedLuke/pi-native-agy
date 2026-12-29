@@ -472,12 +472,98 @@ fn select_model(models: &Value, model: &str, effort: &str) -> Option<String> {
 }
 
 pub const PARKED_TTL: Duration = Duration::from_secs(30 * 60);
+pub const DEFAULT_IDLE_TTL_SECS: u64 = 60 * 60;
+const MAX_IDLE_TTL_SECS: u64 = 365 * 24 * 60 * 60;
 const CAPACITY: usize = 12;
-pub const IDLE_LIMIT: usize = 2 * CAPACITY;
+pub const IDLE_LIMIT: usize = 4 * CAPACITY;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionClass {
+    Primary,
+    Subagent,
+    SideConversation,
+    Anonymous,
+}
+
+impl SessionClass {
+    pub fn scoped(self) -> bool {
+        matches!(self, Self::Primary | Self::Subagent)
+    }
+
+    pub fn primary(self) -> bool {
+        matches!(self, Self::Primary)
+    }
+
+    pub fn preserves_idle_ttl(self) -> bool {
+        !matches!(self, Self::Anonymous)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct EvictionMeta {
+    scoped: bool,
+    parked: bool,
+    yielded: bool,
+    primary: bool,
+    context_tokens: u64,
+    prefix_len: usize,
+}
+
+impl EvictionMeta {
+    // Reclaim borrowed slots before cutting into the other class's share.
+    // Terminal yields yield to active waiting parents, and completed subagents
+    // yield to primary completed sessions.
+    fn class_priority(self, crowded_parked: bool) -> (bool, bool, bool, bool) {
+        (
+            self.scoped,
+            self.parked != crowded_parked,
+            !self.yielded,
+            self.parked || self.primary,
+        )
+    }
+
+    // Within the lowest evictable class, evict smaller-context / shorter-history
+    // sessions before large warm sessions (ties broken FIFO by VecDeque order).
+    fn eviction_key(self, crowded_parked: bool) -> (bool, bool, bool, bool, u64, usize) {
+        let (scoped, share, active, primary) = self.class_priority(crowded_parked);
+        (
+            scoped,
+            share,
+            active,
+            primary,
+            self.context_tokens,
+            self.prefix_len,
+        )
+    }
+}
+
+fn select_eviction_victim(
+    queue: impl Iterator<Item = EvictionMeta>,
+    incoming: EvictionMeta,
+) -> Option<usize> {
+    let mut waiting = 0usize;
+    let entries: Vec<_> = queue
+        .inspect(|m| {
+            if m.parked {
+                waiting += 1;
+            }
+        })
+        .collect();
+    let crowded_parked = waiting + usize::from(incoming.parked) > CAPACITY;
+    let (i, victim) = entries
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, m)| m.eviction_key(crowded_parked))?;
+    if victim.class_priority(crowded_parked) > incoming.class_priority(crowded_parked) {
+        return None;
+    }
+    Some(i)
+}
 
 struct Idle {
     key: [u8; 32],
     scoped: bool,
+    primary: bool,
     until: Instant,
     worker: Worker,
 }
@@ -489,14 +575,15 @@ impl Idle {
             && matches!(self.worker.process.try_wait(), Ok(None))
     }
 
-    // Reclaim borrowed slots before cutting into the other class's share.
-    // A terminal yield needs its parked MCP call only if the child wakes.
-    fn priority(&self, crowded_parked: bool) -> (bool, bool, bool) {
-        (
-            self.scoped,
-            self.worker.state.parked() != crowded_parked,
-            !self.worker.state.yielded(),
-        )
+    fn meta(&self) -> EvictionMeta {
+        EvictionMeta {
+            scoped: self.scoped,
+            parked: self.worker.state.parked(),
+            yielded: self.worker.state.yielded(),
+            primary: self.primary,
+            context_tokens: self.worker.state.context_tokens(),
+            prefix_len: self.worker.state.prefix_len(),
+        }
     }
 }
 
@@ -573,7 +660,7 @@ impl Pool {
             helper,
             launcher,
             diag_dir,
-            idle_ttl: Duration::from_secs(idle_ttl_secs),
+            idle_ttl: clamp_idle_ttl(idle_ttl_secs),
             branches,
             store,
             slots: Semaphore::new(CAPACITY),
@@ -693,50 +780,243 @@ impl Pool {
         Some(q.remove(i)?.worker)
     }
 
-    pub fn put(&self, key: [u8; 32], worker: Worker, scoped: bool) {
+    fn worker_ttl(&self, class: SessionClass, parked: bool, mcp_in_flight: bool) -> Duration {
+        worker_ttl_for(self.idle_ttl, class, parked, mcp_in_flight)
+    }
+
+    pub fn put(&self, key: [u8; 32], worker: Worker, class: SessionClass) {
         let mut q = self.idle.lock().unwrap();
         let now = Instant::now();
         q.retain_mut(|w| {
             w.live() && !(w.key == key && w.worker.state.same_completion(&worker.state))
         });
+        let scoped = class.scoped();
+        let primary = class.primary();
         let parked = worker.state.parked();
-        // Auto-approved calls skip ACP permission and are already on agy's
-        // three-minute MCP clock. Retire them before a timeout can run ahead.
-        let ttl = if !scoped || worker.state.mcp_in_flight() {
-            Duration::from_secs(155)
-        } else if parked {
-            PARKED_TTL
-        } else {
-            self.idle_ttl
-        };
+        let ttl = self.worker_ttl(class, parked, worker.state.mcp_in_flight());
         let entry = Idle {
             key,
             scoped,
+            primary,
             worker,
-            until: now + ttl,
+            until: idle_deadline(now, ttl),
         };
         if !entry.worker.state.connected() {
             return;
         }
         // Waiting and completed sessions can each use the other's spare
         // slots. A waiting parent plus twelve yields fits in the same budget.
-        // Anonymous calls never borrow, or displace a scoped conversation.
+        // Unscoped calls (interactive side conversations, anonymous waits)
+        // never borrow, or displace a scoped conversation.
         if !scoped && q.iter().filter(|w| !w.scoped).count() >= CAPACITY {
             let i = q.iter().position(|w| !w.scoped).unwrap();
             q.remove(i);
         } else if q.len() >= IDLE_LIMIT {
-            let waiting = q.iter().filter(|w| w.worker.state.parked()).count();
-            let crowded_parked = waiting + usize::from(parked) > CAPACITY;
-            let (i, victim) = q
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, w)| w.priority(crowded_parked))
-                .unwrap();
-            if victim.priority(crowded_parked) > entry.priority(crowded_parked) {
+            let Some(i) = select_eviction_victim(q.iter().map(Idle::meta), entry.meta()) else {
                 return;
-            }
+            };
             q.remove(i);
         }
         q.push_back(entry);
+    }
+}
+
+fn worker_ttl_for(
+    idle_ttl: Duration,
+    class: SessionClass,
+    parked: bool,
+    mcp_in_flight: bool,
+) -> Duration {
+    // Auto-approved calls skip ACP permission and are already on agy's
+    // three-minute MCP clock. Retire them before a timeout can run ahead.
+    if !class.preserves_idle_ttl() || mcp_in_flight {
+        Duration::from_secs(155)
+    } else if parked {
+        PARKED_TTL
+    } else {
+        idle_ttl
+    }
+}
+
+fn clamp_idle_ttl(secs: u64) -> Duration {
+    Duration::from_secs(secs.min(MAX_IDLE_TTL_SECS))
+}
+
+fn idle_deadline(now: Instant, ttl: Duration) -> Instant {
+    let clamped = ttl.min(Duration::from_secs(MAX_IDLE_TTL_SECS));
+    now.checked_add(clamped)
+        .unwrap_or_else(|| now + Duration::from_secs(DEFAULT_IDLE_TTL_SECS))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn completed(primary: bool, context_tokens: u64, prefix_len: usize) -> EvictionMeta {
+        EvictionMeta {
+            scoped: true,
+            parked: false,
+            yielded: false,
+            primary,
+            context_tokens,
+            prefix_len,
+        }
+    }
+
+    fn parked(yielded: bool, primary: bool) -> EvictionMeta {
+        EvictionMeta {
+            scoped: true,
+            parked: true,
+            yielded,
+            primary,
+            context_tokens: 5_000,
+            prefix_len: 2,
+        }
+    }
+
+    fn unscoped() -> EvictionMeta {
+        EvictionMeta {
+            scoped: false,
+            parked: false,
+            yielded: false,
+            primary: false,
+            context_tokens: 500_000,
+            prefix_len: 50,
+        }
+    }
+
+    #[test]
+    fn completed_subagents_evict_before_primary_parent() {
+        let mut queue = vec![completed(true, 5_000, 2)];
+        for _ in 1..IDLE_LIMIT {
+            queue.push(completed(false, 80_000, 16));
+        }
+        let victim = select_eviction_victim(queue.into_iter(), completed(false, 10_000, 2));
+        assert_eq!(
+            victim,
+            Some(1),
+            "oldest subagent should be evicted, not parent"
+        );
+    }
+
+    #[test]
+    fn larger_context_primary_survives_smaller_flat_session_fanout() {
+        let mut queue = vec![completed(true, 250_000, 20)];
+        for _ in 1..IDLE_LIMIT {
+            queue.push(completed(true, 10_000, 2));
+        }
+        let victim = select_eviction_victim(queue.into_iter(), completed(true, 10_000, 2));
+        assert_eq!(
+            victim,
+            Some(1),
+            "smaller flat session should be evicted before larger-context parent"
+        );
+    }
+
+    #[test]
+    fn fresh_turn_one_primary_admits_when_pool_full_of_larger_primaries() {
+        let queue = vec![completed(true, 200_000, 20); IDLE_LIMIT];
+        let victim = select_eviction_victim(queue.into_iter(), completed(true, 5_000, 2));
+        assert_eq!(
+            victim,
+            Some(0),
+            "fresh primary session must still be cached by evicting oldest equal-class primary"
+        );
+    }
+
+    #[test]
+    fn completed_subagent_and_unscoped_cannot_displace_primary_only_pool() {
+        let queue = vec![completed(true, 5_000, 2); IDLE_LIMIT];
+        assert_eq!(
+            select_eviction_victim(queue.iter().copied(), completed(false, 500_000, 40)),
+            None
+        );
+        assert_eq!(select_eviction_victim(queue.into_iter(), unscoped()), None);
+    }
+
+    #[test]
+    fn terminal_yields_evict_before_active_waiting_parent() {
+        let mut queue = vec![parked(false, true)];
+        for _ in 0..CAPACITY {
+            queue.push(parked(true, false));
+        }
+        while queue.len() < IDLE_LIMIT {
+            queue.push(completed(true, 10_000, 2));
+        }
+        let victim = select_eviction_victim(queue.into_iter(), completed(true, 10_000, 2));
+        assert_eq!(
+            victim,
+            Some(1),
+            "oldest terminal yield should reclaim borrowed parked slot"
+        );
+    }
+
+    #[test]
+    fn longer_prefix_primary_survives_when_occupied_tokens_tie() {
+        let mut queue = vec![completed(true, 5_000, 6)];
+        for _ in 1..IDLE_LIMIT {
+            queue.push(completed(true, 5_000, 2));
+        }
+        let victim = select_eviction_victim(queue.into_iter(), completed(true, 5_000, 2));
+        assert_eq!(
+            victim,
+            Some(1),
+            "shorter-history flat session should evict before multi-turn parent on equal tokens"
+        );
+    }
+
+    #[test]
+    fn huge_idle_ttl_clamps_without_overflowing_instant() {
+        let now = Instant::now();
+        for secs in [i64::MAX as u64, u64::MAX] {
+            let ttl = clamp_idle_ttl(secs);
+            assert_eq!(ttl, Duration::from_secs(MAX_IDLE_TTL_SECS));
+            let until = idle_deadline(now, ttl);
+            assert!(until >= now);
+        }
+        assert!(idle_deadline(now, Duration::MAX) >= now);
+    }
+
+    #[test]
+    fn side_conversation_uses_idle_ttl_while_staying_unscoped() {
+        assert!(SessionClass::Primary.scoped());
+        assert!(SessionClass::Primary.primary());
+        assert!(SessionClass::Subagent.scoped());
+        assert!(!SessionClass::Subagent.primary());
+        assert!(!SessionClass::SideConversation.scoped());
+        assert!(!SessionClass::SideConversation.primary());
+        assert!(SessionClass::SideConversation.preserves_idle_ttl());
+        assert!(!SessionClass::Anonymous.scoped());
+        assert!(!SessionClass::Anonymous.preserves_idle_ttl());
+
+        let custom = Duration::from_secs(2400);
+        assert_eq!(
+            worker_ttl_for(custom, SessionClass::SideConversation, false, false),
+            custom
+        );
+        assert_eq!(
+            worker_ttl_for(custom, SessionClass::SideConversation, true, false),
+            PARKED_TTL
+        );
+        assert_eq!(
+            worker_ttl_for(custom, SessionClass::SideConversation, true, true),
+            Duration::from_secs(155)
+        );
+        assert_eq!(
+            worker_ttl_for(custom, SessionClass::Anonymous, false, false),
+            Duration::from_secs(155)
+        );
+        assert_eq!(
+            worker_ttl_for(custom, SessionClass::Anonymous, true, false),
+            Duration::from_secs(155)
+        );
+        assert_eq!(
+            worker_ttl_for(custom, SessionClass::Primary, false, false),
+            custom
+        );
+        assert_eq!(
+            worker_ttl_for(custom, SessionClass::Subagent, true, false),
+            PARKED_TTL
+        );
     }
 }
