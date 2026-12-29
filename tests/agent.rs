@@ -2507,6 +2507,154 @@ async fn diagnostics_export_generation_usage_without_prompts_or_credentials() ->
 }
 
 #[tokio::test]
+async fn steer_usage_accounting_isolates_cancelled_and_steered_prompts() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let g = Fixture::start_configured(
+        |n| match n {
+            1 => lookup("call-a", "STOP"),
+            2 => finished("STOP", &[keyed_lookup("call-b", "abc")]),
+            _ => text_response("Steered lookup complete."),
+        },
+        vec!["--diag-dir".into(), dir.path().into()],
+    )
+    .await?;
+    let mut context = lookup_context();
+    answer_lookup(&g, &mut context, "record xyz", 1).await?;
+    assert_eq!(billed(&context["messages"][1]), [20, 80, 10, 110]);
+
+    // Append a steering user message while call-a was parked, then invoke a second tool.
+    context["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role":"user","content":"Also look up abc."}));
+    let second = g.turn(&context, "toolUse").await?;
+    assert_eq!(
+        billed(&second),
+        [20, 80, 10, 110],
+        "steered prompt must bill only its own generation without double-counting"
+    );
+    answer_tool(
+        &mut context,
+        second,
+        "lookup",
+        &json!({"key":"abc"}),
+        "record abc",
+    )?;
+    let answer = g.turn(&context, "stop").await?;
+    assert_eq!(answer["content"][0]["text"], "Steered lookup complete.");
+    assert_eq!(
+        billed(&answer),
+        [200, 4800, 13, 5013],
+        "steered prompt completion must not under-subtract or blend across prompts"
+    );
+
+    let requests = g.finish_session()?;
+    assert_eq!(requests.len(), 3);
+    let mut rows = Vec::new();
+    for entry in fs::read_dir(dir.path())? {
+        let export = fs::read_to_string(entry?.path())?;
+        for line in export.lines() {
+            rows.push(serde_json::from_str::<Value>(line)?);
+        }
+    }
+    let wave_rows: Vec<_> = rows
+        .iter()
+        .filter(|r| r.get("request_id").is_some())
+        .collect();
+    assert_eq!(wave_rows.len(), requests.len());
+    for request in &requests {
+        let id = request["labels"]["request_id"]
+            .as_str()
+            .context("missing request id")?;
+        assert!(
+            wave_rows.iter().any(|r| r["request_id"] == id),
+            "missing diagnostic row for steered request {id}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn diagnostics_distinguish_sibling_tool_turns_and_seed_chunks() -> Result<()> {
+    // Part 1: parallel sibling tool calls emit sibling: true on turn 2.
+    let sibling_dir = tempfile::tempdir()?;
+    let g = Fixture::start_configured(
+        |n| match n {
+            1 => finished("STOP", &[lookup_part("call-a"), lookup_part("call-b")]),
+            _ => text_response("Both lookups complete."),
+        },
+        vec!["--diag-dir".into(), sibling_dir.path().into()],
+    )
+    .await?;
+    let mut context = lookup_context();
+    answer_lookup(&g, &mut context, "matched a", 1).await?;
+    answer_lookup(&g, &mut context, "matched b", 1).await?;
+    let answer = g.turn(&context, "stop").await?;
+    assert_eq!(billed(&context["messages"][1]), [20, 80, 10, 110]);
+    assert_eq!(billed(&context["messages"][3]), [0, 0, 0, 0]);
+    assert_eq!(billed(&answer), [200, 4800, 13, 5013]);
+    let _ = g.finish_pair()?;
+
+    let mut sibling_rows = Vec::new();
+    for entry in fs::read_dir(sibling_dir.path())? {
+        for line in fs::read_to_string(entry?.path())?.lines() {
+            sibling_rows.push(serde_json::from_str::<Value>(line)?);
+        }
+    }
+    assert!(
+        sibling_rows.iter().any(|r| r["sibling"] == true
+            && r["sibling_of_generation"] == 0
+            && r["boundary"] == "toolUse"
+            && r["usage"]["totalTokens"] == 0),
+        "expected sibling diagnostic row: {sibling_rows:?}"
+    );
+    assert_eq!(
+        sibling_rows
+            .iter()
+            .filter(|r| r["sibling"] == false && r.get("request_id").is_some())
+            .count(),
+        2
+    );
+
+    // Part 2: multi-chunk cold replay marks seed=true chunks in diagnostics.
+    let seed_dir = tempfile::tempdir()?;
+    let g = Fixture::start_configured(
+        |n| match n {
+            1 => text_response("Acknowledged chunk."),
+            _ => text_response("Final replay answer."),
+        },
+        vec!["--diag-dir".into(), seed_dir.path().into()],
+    )
+    .await?;
+    let large = "a".repeat(200_000);
+    let context = json!({"messages":[{"role":"user","content":large}]});
+    let answer = g.turn(&context, "stop").await?;
+    assert_eq!(answer["content"][0]["text"], "Final replay answer.");
+    let requests = g.finish_session()?;
+    assert!(requests.len() >= 2, "expected multi-chunk seed replay");
+
+    let mut seed_rows = Vec::new();
+    for entry in fs::read_dir(seed_dir.path())? {
+        for line in fs::read_to_string(entry?.path())?.lines() {
+            seed_rows.push(serde_json::from_str::<Value>(line)?);
+        }
+    }
+    assert!(
+        seed_rows
+            .iter()
+            .any(|r| r["seed"] == true && r["boundary"] == "seed"),
+        "expected seed=true diagnostic row: {seed_rows:?}"
+    );
+    assert!(
+        seed_rows
+            .iter()
+            .any(|r| r["seed"] == false && r["boundary"] == "end"),
+        "expected final seed=false diagnostic row: {seed_rows:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn agy_recovery_keeps_both_segments_of_a_successful_continuation() -> Result<()> {
     let g = Fixture::start(|n| match n {
         1 => finished("CONTINUATION", &[json!({"text":"Job suc"})]),
