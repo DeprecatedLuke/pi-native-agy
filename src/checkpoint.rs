@@ -45,6 +45,8 @@ pub struct Lease {
     _lock: File,
 }
 
+const CLONE_MAX_BYTES: u64 = 256 * 1024 * 1024;
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Tip {
     pub session: String,
@@ -57,11 +59,98 @@ pub struct Tip {
     pub confirmed_step: u64,
 }
 
+pub struct StopSnapshot {
+    pub fork_key: Fingerprint,
+    pub tip: Tip,
+    dir: Scratch,
+    session: Uuid,
+}
+
+impl StopSnapshot {
+    pub fn capture(fork_key: Fingerprint, source: &Source, tip: Tip) -> Result<Self> {
+        let session = Uuid::parse_str(&tip.session)?;
+        let dir = clone_to_scratch(source, &tip)?;
+        Ok(Self {
+            fork_key,
+            tip,
+            dir,
+            session,
+        })
+    }
+
+    pub fn source(&self) -> Source {
+        Source {
+            root: self.dir.path().to_owned(),
+            session: self.session,
+            sandboxed: false,
+        }
+    }
+}
+
+enum CloneGuard {
+    Live { _dir: Arc<Scratch> },
+    Snapshot { _snapshot: Arc<StopSnapshot> },
+}
+
+pub struct CloneSource {
+    pub source: Source,
+    pub tip: Tip,
+    guard: CloneGuard,
+}
+
+impl CloneSource {
+    pub fn live(source: Source, tip: Tip, dir: Arc<Scratch>) -> Self {
+        Self {
+            source,
+            tip,
+            guard: CloneGuard::Live { _dir: dir },
+        }
+    }
+
+    pub fn snapshot(snapshot: Arc<StopSnapshot>) -> Self {
+        Self {
+            source: snapshot.source(),
+            tip: snapshot.tip.clone(),
+            guard: CloneGuard::Snapshot {
+                _snapshot: snapshot,
+            },
+        }
+    }
+
+    pub fn is_live(&self) -> bool {
+        matches!(self.guard, CloneGuard::Live { .. })
+    }
+}
+
+pub fn clone_to_scratch(source: &Source, tip: &Tip) -> Result<Scratch> {
+    let session = Uuid::parse_str(&tip.session)?;
+    ensure!(
+        session == source.session && session.to_string() == tip.session && !tip.prefix.is_empty(),
+        "Invalid clone tip"
+    );
+    let dir = Scratch::new()?;
+    let db_dest = dir.path().join(source.db_path());
+    let log_rel = attempts::path(&tip.session)?;
+    let log_dest = dir.path().join(&log_rel);
+    fs::create_dir_all(db_dest.parent().unwrap())?;
+    fs::create_dir_all(log_dest.parent().unwrap())?;
+    source.read(|db| {
+        native_tip(db, tip.confirmed_step)?;
+        db.backup(rusqlite::MAIN_DB, &db_dest, None)?;
+        Ok(())
+    })?;
+    let remaining = CLONE_MAX_BYTES.saturating_sub(db_dest.metadata()?.len());
+    source.copy(&log_rel, &log_dest, remaining)?;
+    Ok(dir)
+}
+
 #[derive(Serialize, Deserialize)]
 struct Manifest {
     owner: String,
     #[serde(default)]
     cwd_tag: Option<Fingerprint>,
+    #[serde(default)]
+    fork_key: Option<Fingerprint>,
     tip: Tip,
     native: Fingerprint,
     files: Option<(Fingerprint, Fingerprint)>,
@@ -273,13 +362,13 @@ impl Store {
             let dir = store.key_dir(key)?;
             let (scratch, source, manifest, lease) = if store.is_isolated() {
                 let _gate = store.global_lock_shared().ok()?;
-                let (scratch, source, manifest) = store.stage_dir(&dir).ok()?;
+                let (scratch, source, manifest) = store.stage_dir(&dir, None).ok()?;
                 (scratch, source, manifest, None)
             } else {
                 let _gate = store.global_lock().ok()?;
                 let lock = File::open(&dir).ok()?;
                 lock.try_lock().ok()?;
-                let (scratch, source, manifest) = store.stage_dir(&dir).ok()?;
+                let (scratch, source, manifest) = store.stage_dir(&dir, None).ok()?;
                 let lease = Arc::new(Lease {
                     store: store.clone(),
                     dir,
@@ -301,7 +390,11 @@ impl Store {
         .flatten()
     }
 
-    fn stage_dir(&self, dir: &Path) -> Result<(Scratch, Source, Manifest)> {
+    fn stage_dir(
+        &self,
+        dir: &Path,
+        expected_fork_key: Option<Fingerprint>,
+    ) -> Result<(Scratch, Source, Manifest)> {
         let owner = dir
             .file_name()
             .context("Missing checkpoint owner")?
@@ -316,6 +409,16 @@ impl Store {
         let manifest: Manifest =
             serde_json::from_reader(File::open(record)?.take(16 * 1024 * 1024))?;
         ensure!(manifest.owner == owner, "Wrong checkpoint owner");
+        if let Some(expected) = expected_fork_key {
+            ensure!(
+                self.sandboxed,
+                "Refusing to clone an unsandboxed checkpoint"
+            );
+            ensure!(
+                manifest.fork_key == Some(expected),
+                "Checkpoint fork key changed"
+            );
+        }
         let session = Uuid::parse_str(&manifest.tip.session)?;
         ensure!(
             session.to_string() == manifest.tip.session && !manifest.tip.prefix.is_empty(),
@@ -357,6 +460,83 @@ impl Store {
         }
         Ok((scratch, source, manifest))
     }
+
+    // Read-only fork discovery across persisted tips without taking any
+    // per-session exclusive lease lock, so live/parked parents stay unblocked.
+    pub async fn list_forks(&self, fork_key: Fingerprint) -> Vec<(PathBuf, Tip)> {
+        if !self.sandboxed {
+            return Vec::new();
+        }
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let Ok(_gate) = store.global_lock_shared() else {
+                return Vec::new();
+            };
+            let Ok(entries) = fs::read_dir(&store.root) else {
+                return Vec::new();
+            };
+            let mut found = Vec::new();
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if !entry.file_type().is_ok_and(|ty| ty.is_dir())
+                    || name.len() != 64
+                    || !name.as_encoded_bytes().iter().all(u8::is_ascii_hexdigit)
+                {
+                    continue;
+                }
+                let dir = entry.path();
+                let record = dir.join("tip/manifest.json");
+                if store.expired(&record) || !record.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                    continue;
+                }
+                let Ok(file) = File::open(&record) else {
+                    continue;
+                };
+                let Ok(manifest) =
+                    serde_json::from_reader::<_, Manifest>(file.take(16 * 1024 * 1024))
+                else {
+                    continue;
+                };
+                if manifest.fork_key == Some(fork_key)
+                    && manifest.files.is_some()
+                    && !manifest.tip.prefix.is_empty()
+                {
+                    let modified = record.metadata().and_then(|m| m.modified()).ok();
+                    found.push((modified, dir, manifest.tip));
+                }
+            }
+            found
+                .sort_by_key(|(modified, _, tip)| std::cmp::Reverse((tip.prefix.len(), *modified)));
+            found.into_iter().map(|(_, dir, tip)| (dir, tip)).collect()
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    pub async fn restore_fork(
+        &self,
+        dir: PathBuf,
+        fork_key: Fingerprint,
+    ) -> Option<(Scratch, Tip)> {
+        if !self.sandboxed {
+            return None;
+        }
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let (scratch, source, manifest) = {
+                let _gate = store.global_lock_shared()?;
+                store.stage_dir(&dir, Some(fork_key))?
+            };
+            ensure!(
+                source.read(|db| native_tip(db, manifest.tip.confirmed_step))? == manifest.native,
+                "Checkpoint no longer matches the CLI tip"
+            );
+            Ok::<_, anyhow::Error>((scratch, manifest.tip))
+        })
+        .await
+        .ok()?
+        .ok()
+    }
 }
 
 fn cwd_tag(dir: &Path) -> Fingerprint {
@@ -381,7 +561,7 @@ impl Lease {
     }
 
     fn restore(&self) -> Result<(Scratch, Tip)> {
-        let (dir, source, manifest) = self.store.stage_dir(&self.dir)?;
+        let (dir, source, manifest) = self.store.stage_dir(&self.dir, None)?;
         ensure!(
             source.read(|db| native_tip(db, manifest.tip.confirmed_step))? == manifest.native,
             "Checkpoint no longer matches the CLI tip"
@@ -389,16 +569,29 @@ impl Lease {
         Ok((dir, manifest.tip))
     }
 
-    pub async fn save(self: &Arc<Self>, source: Source, tip: Tip, cwd_tag: Option<Fingerprint>) {
+    pub async fn save(
+        self: &Arc<Self>,
+        source: Source,
+        fork_key: Fingerprint,
+        tip: Tip,
+        cwd_tag: Option<Fingerprint>,
+    ) {
         let lease = self.clone();
         let result =
-            tokio::task::spawn_blocking(move || lease.snapshot(source, tip, cwd_tag)).await;
+            tokio::task::spawn_blocking(move || lease.snapshot(source, fork_key, tip, cwd_tag))
+                .await;
         if let Ok(Err(err)) = result {
             eprintln!("pi-native-agy: could not save conversation: {err}");
         }
     }
 
-    fn snapshot(&self, source: Source, tip: Tip, cwd_tag: Option<Fingerprint>) -> Result<()> {
+    fn snapshot(
+        &self,
+        source: Source,
+        fork_key: Fingerprint,
+        tip: Tip,
+        cwd_tag: Option<Fingerprint>,
+    ) -> Result<()> {
         let tmp = tempfile::Builder::new()
             .prefix("saving-")
             .tempdir_in(&self.dir)?;
@@ -427,6 +620,7 @@ impl Lease {
         let manifest = Manifest {
             owner: self.owner(),
             cwd_tag,
+            fork_key: Some(fork_key),
             tip,
             native,
             files,
@@ -517,7 +711,7 @@ mod tests {
 
             // Persist a valid tip while holding the lease.
             let lease = store.acquire(key).await.expect("acquire lease");
-            lease.save(source, tip.clone(), None).await;
+            lease.save(source, key, tip.clone(), None).await;
 
             // peek_key succeeds even while the lease is held.
             let peeked = store.peek_key(key).await.expect("peek saved tip");
@@ -598,7 +792,7 @@ mod tests {
         // the persisted cwd_tag keeps restore on the original session/new cwd.
         let lease = store.acquire(key).await.expect("expanded full lease");
         assert_ne!(lease.cwd_tag(), filtered_tag);
-        lease.save(source, tip, Some(filtered_tag)).await;
+        lease.save(source, key, tip, Some(filtered_tag)).await;
         drop(lease);
 
         let lease1 = store.acquire(key).await.expect("first restore lease");
@@ -612,6 +806,63 @@ mod tests {
         assert_eq!(scratch2.path(), expected_path);
         drop(scratch2);
         drop(lease2);
+        Ok(())
+    }
+
+    #[test]
+    fn clone_to_scratch_copies_db_and_transcript_and_rejects_errors() -> Result<()> {
+        let (_root, source, tip) = fixture_source(2, 15, 3)?;
+        let cloned = clone_to_scratch(&source, &tip)?;
+        let cloned_source = Source {
+            root: cloned.path().to_owned(),
+            session: source.session,
+            sandboxed: false,
+        };
+        let expected = source.read(|db| native_tip(db, tip.confirmed_step))?;
+        let actual = cloned_source.read(|db| native_tip(db, tip.confirmed_step))?;
+        assert_eq!(actual, expected);
+        assert_eq!(
+            fs::read_to_string(cloned.path().join(attempts::path(&tip.session)?))?,
+            "{\"type\":\"PLANNER_RESPONSE\",\"step_index\":2}\n"
+        );
+
+        // Wrong confirmed_step is rejected.
+        let mut wrong_step = tip.clone();
+        wrong_step.confirmed_step = 99;
+        assert!(clone_to_scratch(&source, &wrong_step).is_err());
+
+        // Mismatched session ID is rejected.
+        let mut wrong_session = tip.clone();
+        wrong_session.session = Uuid::new_v4().to_string();
+        assert!(clone_to_scratch(&source, &wrong_session).is_err());
+
+        // Missing transcript_full.jsonl is rejected.
+        fs::remove_file(source.root.join(attempts::path(&tip.session)?))?;
+        assert!(clone_to_scratch(&source, &tip).is_err());
+
+        // Non-completed planner step (status != 3) is rejected.
+        let (_root2, incomplete_source, incomplete_tip) = fixture_source(2, 15, 2)?;
+        assert!(clone_to_scratch(&incomplete_source, &incomplete_tip).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn stop_snapshot_allows_multiple_independent_clones() -> Result<()> {
+        let (_root, source, tip) = fixture_source(4, 15, 3)?;
+        let snap = Arc::new(StopSnapshot::capture([3u8; 32], &source, tip.clone())?);
+        // Even after the original source directory is removed, the snapshot remains readable.
+        drop(_root);
+        let clone_a = clone_to_scratch(&snap.source(), &snap.tip)?;
+        let clone_b = clone_to_scratch(&snap.source(), &snap.tip)?;
+        assert_ne!(clone_a.path(), clone_b.path());
+        for cloned in [&clone_a, &clone_b] {
+            let s = Source {
+                root: cloned.path().to_owned(),
+                session: source.session,
+                sandboxed: false,
+            };
+            assert!(s.read(|db| native_tip(db, tip.confirmed_step)).is_ok());
+        }
         Ok(())
     }
 }
