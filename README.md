@@ -4,7 +4,7 @@ Use Antigravity CLI from omp with the existing `antigravity-cli/<model>` selecto
 
 ## Install
 
-On Linux, install [go-task](https://taskfile.dev/), Rust with Cargo (2024 edition), [Bun](https://bun.sh/), [bubblewrap](https://github.com/containers/bubblewrap), `omp` and [Antigravity CLI](https://antigravity.google/docs/cli/acp/). Sign in once with `SSH_TTY=pi-native-agy agy acp --login`, which stores the login in a file the [sandbox](#filesystem-sandbox) can use. The integration suite covers agy 1.5.25, 1.6.2 and 1.6.4.
+On Linux, install [go-task](https://taskfile.dev/), Rust through [rustup](https://rustup.rs/) (it fetches the pinned nightly), [Bun](https://bun.sh/), [bubblewrap](https://github.com/containers/bubblewrap), `omp` and [Antigravity CLI](https://antigravity.google/docs/cli/acp/). Sign in once with `SSH_TTY=pi-native-agy agy acp --login`, which stores the login in a file the [sandbox](#filesystem-sandbox) can use. The integration suite covers agy 1.5.25, 1.6.2 and 1.6.4.
 
 ```sh
 git clone https://github.com/DeprecatedLuke/pi-native-agy.git
