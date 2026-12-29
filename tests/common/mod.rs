@@ -79,6 +79,11 @@ impl<C: Send + 'static> Native<C> {
         json_response(timeout(TIMEOUT, self.engine.models()).await?).await
     }
 
+    #[allow(dead_code)]
+    pub async fn usage(&self) -> Result<(StatusCode, Value)> {
+        json_response(timeout(TIMEOUT, self.engine.usage()).await?).await
+    }
+
     pub async fn send(&self, context: &Value, options: Value) -> Result<Response> {
         let request = json!({"modelId":MODEL,"context":context,"options":options});
         let body = serde_json::to_vec(&request)?.into();

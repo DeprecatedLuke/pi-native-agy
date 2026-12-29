@@ -99,6 +99,18 @@ impl Engine {
         }
     }
 
+    pub async fn usage(&self) -> Response {
+        match self.pool.usage().await {
+            Ok(output) => Json(json!({"output": output})).into_response(),
+            Err(err) => error(
+                err.downcast_ref::<StatusCode>()
+                    .copied()
+                    .unwrap_or(StatusCode::BAD_GATEWAY),
+                &format!("{err:#}"),
+            ),
+        }
+    }
+
     pub async fn turn(self: Arc<Self>, body: Bytes) -> Response {
         if body.len() > MAX_BODY {
             return error(StatusCode::PAYLOAD_TOO_LARGE, "Request exceeds 128 MiB");

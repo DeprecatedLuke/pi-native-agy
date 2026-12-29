@@ -15,7 +15,7 @@ use std::{
 };
 use tempfile::TempDir;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader, Lines},
     process::{Child, ChildStdin, ChildStdout},
     sync::Semaphore,
     time::{Instant, timeout},
@@ -135,7 +135,7 @@ impl Worker {
             profile
         };
         let mut cmd = pool.launcher.command(
-            dir.path(),
+            Some(dir.path()),
             profile.as_deref(),
             bridge.as_ref().map(|_| pool.helper.as_path()),
             &pool.env,
@@ -514,6 +514,7 @@ pub struct Pool {
     pub branches: Arc<crate::branch::Cache>,
     pub store: Option<crate::checkpoint::Store>,
     pub slots: Semaphore,
+    usage_slots: Semaphore,
     idle: Arc<Mutex<VecDeque<Idle>>>,
 }
 
@@ -576,6 +577,7 @@ impl Pool {
             branches,
             store,
             slots: Semaphore::new(CAPACITY),
+            usage_slots: Semaphore::new(4),
             idle,
         })
     }
@@ -589,6 +591,95 @@ impl Pool {
         timeout(Duration::from_secs(60), worker.catalog(manifest))
             .await
             .context(StatusCode::GATEWAY_TIMEOUT)?
+    }
+
+    pub async fn usage(&self) -> Result<String> {
+        const MAX_USAGE_STDOUT: u64 = 256 * 1024;
+        const MAX_USAGE_STDERR: u64 = 64 * 1024;
+
+        let sandboxed = self.launcher.sandboxed();
+        if sandboxed {
+            let has_login = self
+                .profile
+                .as_ref()
+                .is_some_and(|p| p.join("antigravity-cli/antigravity-oauth-token").is_file());
+            if !has_login {
+                return Err(anyhow::anyhow!(
+                    "agy file login required for the sandbox; run SSH_TTY=pi-native-agy agy acp --login"
+                )
+                .context(StatusCode::UNAUTHORIZED));
+            }
+        }
+
+        async fn read_bounded(mut reader: impl AsyncRead + Unpin, limit: u64) -> Result<Vec<u8>> {
+            let mut buf = Vec::new();
+            AsyncReadExt::take(&mut reader, limit)
+                .read_to_end(&mut buf)
+                .await?;
+            Ok(buf)
+        }
+
+        timeout(Duration::from_secs(60), async {
+            let _slot = self
+                .usage_slots
+                .acquire()
+                .await
+                .context("usage semaphore closed")?;
+            let mut cmd = self
+                .launcher
+                .command(None, self.profile.as_deref(), None, &self.env)?;
+            cmd.args(["-p", "/usage"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            let mut child = cmd.spawn().context(if sandboxed {
+                "Cannot start agy in the bwrap sandbox"
+            } else {
+                "Cannot start agy; install agy or set PI_NATIVE_AGY_BIN"
+            })?;
+            let stdout = child.stdout.take().unwrap();
+            let stderr = child.stderr.take().unwrap();
+            let (stdout, stderr) = tokio::try_join!(
+                read_bounded(stdout, MAX_USAGE_STDOUT),
+                read_bounded(stderr, MAX_USAGE_STDERR),
+            )?;
+            let status = child.wait().await?;
+            if !status.success() {
+                let stderr_text = String::from_utf8_lossy(&stderr);
+                let first_line: String = stderr_text
+                    .lines()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty())
+                    .unwrap_or("")
+                    .chars()
+                    .take(200)
+                    .collect();
+                let lower = stderr_text.to_ascii_lowercase();
+                let http_status = if [
+                    "not signed in",
+                    "sign in",
+                    "login",
+                    "unauthorized",
+                    "unauthenticated",
+                ]
+                .iter()
+                .any(|needle| lower.contains(needle))
+                {
+                    StatusCode::UNAUTHORIZED
+                } else {
+                    StatusCode::BAD_GATEWAY
+                };
+                let code = status
+                    .code()
+                    .map_or_else(|| status.to_string(), |c| c.to_string());
+                return Err(anyhow::anyhow!("agy /usage failed ({code}): {first_line}")
+                    .context(http_status));
+            }
+            Ok(String::from_utf8_lossy(&stdout).into_owned())
+        })
+        .await
+        .context(StatusCode::GATEWAY_TIMEOUT)?
     }
 
     // Check out the whole conversation atomically. A parallel request never

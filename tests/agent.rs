@@ -3261,6 +3261,19 @@ visible=''
 [ ! -e "$root/scratch/sibling" ] && [ ! -e "${TMPDIR:-/tmp}/sibling" ] || visible="$visible scratch"
 [ ! -e "/proc/$parent/status" ] || visible="$visible pid"
 [ -z "${PROBE_SECRET+x}" ] || visible="$visible secret"
+if [ "${1:-}" = "-p" ] && [ "${2:-}" = "/usage" ]; then
+    if [ -n "$visible" ]; then
+        printf 'visible:%s\n' "$visible" >&2
+        exit 1
+    fi
+    [ -r /proc/self/status ] || exit 1
+    token="$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
+    IFS= read -r login < "$token"
+    [ "$login" = '{"fixture":true}' ] || exit 1
+    printf '%s\n' '{"fixture":"refreshed"}' > "$token"
+    printf 'Gemini Models\tWeekly Limit Remaining\t79%%\t2027-01-01T14:08:27Z\n'
+    exit 0
+fi
 IFS= read -r init
 if [ -n "$visible" ]; then
     printf '{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"visible:%s"}}\n' "$visible"
@@ -3381,7 +3394,94 @@ exec "$(command -pv bwrap)" "$@"
                 "{setting:?}: {body}"
             );
             assert!(probe.invoked()?, "{setting:?}: missed a direct launch");
+            let (status, body) = g.usage().await?;
+            assert!(status.is_server_error(), "{setting:?}: {body}");
+            assert!(
+                body["error"]["message"].as_str().is_some_and(|s| {
+                    s.contains("visible: home profile checkout bin tmp scratch pid secret")
+                }),
+                "{setting:?}: {body}"
+            );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn usage_requires_file_login_without_invoking_agy() -> Result<()> {
+        let probe = Probe::new()?;
+        fs::remove_file(&probe.login)?;
+        let g = probe.start(Some("--sandbox"), false)?;
+        let (status, body) = g.usage().await?;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .is_some_and(|s| s.contains("agy file login required for the sandbox")),
+            "{body}"
+        );
+        assert!(!probe.invoked()?, "ran agy without file login");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn direct_usage_succeeds_without_file_login_and_maps_errors() -> Result<()> {
+        let root = tempfile::tempdir_in("/tmp")?;
+        let dir = root.path();
+        let home = dir.join("home");
+        fs::create_dir_all(&home)?;
+        let mode = dir.join("mode");
+        let agy = dir.join("agy");
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+[ "${{1:-}}" = "-p" ] && [ "${{2:-}}" = "/usage" ]
+case "$(cat '{}')" in
+    ok)
+        printf 'Gemini Models\tWeekly Limit Remaining\t79%%\t2027-01-01T14:08:27Z\n'
+        ;;
+    auth)
+        printf 'not signed in\nhttps://accounts.example/sign-in\n' >&2
+        exit 1
+        ;;
+    err)
+        printf 'backend unavailable\nsecond line\n' >&2
+        exit 2
+        ;;
+esac
+"#,
+            mode.display()
+        );
+        fs::write(&agy, script)?;
+        fs::set_permissions(&agy, fs::Permissions::from_mode(0o700))?;
+        let env = HashMap::from([
+            ("HOME".into(), home.display().to_string()),
+            ("PATH".into(), "/usr/bin:/bin".into()),
+        ]);
+        let g = Native::new((), vec!["--agy".into(), agy.into_os_string()], env)?;
+
+        fs::write(&mode, "ok")?;
+        let (status, body) = g.usage().await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            body["output"]
+                .as_str()
+                .is_some_and(|s| s.contains("Gemini Models\tWeekly Limit Remaining\t79%")),
+            "{body}"
+        );
+
+        fs::write(&mode, "auth")?;
+        let (status, body) = g.usage().await?;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        let msg = body["error"]["message"].as_str().unwrap_or("");
+        assert!(msg.contains("not signed in"), "{body}");
+        assert!(!msg.contains("https://"), "{body}");
+
+        fs::write(&mode, "err")?;
+        let (status, body) = g.usage().await?;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        let msg = body["error"]["message"].as_str().unwrap_or("");
+        assert!(msg.contains("backend unavailable"), "{body}");
+        assert!(!msg.contains("second line"), "{body}");
         Ok(())
     }
 
@@ -3431,6 +3531,16 @@ exec "$(command -pv bwrap)" "$@"
                 LOGIN,
                 "{setting}: discovery"
             );
+
+            let (status, body) = g.usage().await?;
+            assert_eq!(status, StatusCode::OK, "{setting}: {body}");
+            assert!(
+                body["output"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("Gemini Models\tWeekly Limit Remaining\t79%")),
+                "{setting}: {body}"
+            );
+            assert_eq!(fs::read_to_string(&probe.login)?, LOGIN, "{setting}: usage");
 
             // The shell reports a length-limited answer. The real-CLI tests
             // above exercise full MCP initialization and end_turn.

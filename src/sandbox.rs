@@ -45,16 +45,24 @@ impl Launcher {
 
     pub fn command(
         &self,
-        dir: &Path,
+        dir: Option<&Path>,
         profile: Option<&Path>,
         helper: Option<&Path>,
         env: &HashMap<String, String>,
     ) -> Result<Command> {
         match self {
             Self::Direct(agy) => {
+                let _ = (profile, helper);
                 // Inherit only the environment selected by the plugin.
                 let mut cmd = Command::new(agy);
-                cmd.env_clear().envs(env);
+                cmd.env_clear()
+                    .envs(env)
+                    .env("AGY_CLI_DISABLE_AUTO_UPDATE", "1");
+                if let Some(dir) = dir {
+                    cmd.current_dir(dir);
+                } else if let Some(home) = env.get("HOME").map(Path::new).filter(|p| p.is_dir()) {
+                    cmd.current_dir(home);
+                }
                 Ok(cmd)
             }
             #[cfg(target_os = "linux")]
@@ -116,7 +124,7 @@ mod linux {
     pub fn command(
         bwrap: &Path,
         agy: &Path,
-        dir: &Path,
+        dir: Option<&Path>,
         profile: Option<&Path>,
         helper: Option<&Path>,
         env: &HashMap<String, String>,
@@ -127,7 +135,9 @@ mod linux {
             .env("PATH", "/app:/usr/bin:/bin")
             .env("TMPDIR", "/tmp")
             .env("LANG", "C.UTF-8")
-            .env("SSH_TTY", "pi-native-agy"); // agy file storage, not the desktop keyring
+            .env("SSH_TTY", "pi-native-agy") // agy file storage, not the desktop keyring
+            .env("AGY_CLI_DISABLE_AUTO_UPDATE", "1")
+            .current_dir(dir.unwrap_or_else(|| Path::new("/")));
         for key in [
             "HTTPS_PROXY",
             "HTTP_PROXY",
@@ -213,6 +223,7 @@ mod linux {
             }
         }
         if let Some(helper) = helper {
+            let dir = dir.context("Missing sandbox scratch directory")?;
             // Copy only the stdio helper into the worker, never Bun or the addon.
             copy(&mut cmd, File::open(helper)?, "0555", BRIDGE);
             cmd.arg("--ro-bind")
