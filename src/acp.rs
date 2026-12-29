@@ -10,7 +10,7 @@ use std::{
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{Arc, Mutex, Once},
+    sync::{Arc, Mutex, Once, Weak},
     time::Duration,
 };
 use tempfile::TempDir;
@@ -78,8 +78,9 @@ pub struct Worker {
     pub state: agent::State,
     pub meter: crate::generation::Meter,
     pub lease: Option<Arc<crate::checkpoint::Lease>>,
+    pub stop_snapshot: Option<Arc<crate::checkpoint::StopSnapshot>>,
     instructions: String,
-    pub dir: Scratch,
+    pub dir: Arc<Scratch>,
     pub sandboxed: bool,
     pub profile: Option<PathBuf>,
     pub session: String,
@@ -200,7 +201,7 @@ impl Worker {
             process,
             stdin,
             lines,
-            dir,
+            dir: Arc::new(dir),
             sandboxed,
             profile,
             bridge,
@@ -208,6 +209,7 @@ impl Worker {
             state: agent::State::default(),
             meter: crate::generation::Meter::new(pool.diag_dir.clone()),
             lease: None,
+            stop_snapshot: None,
             session: String::new(),
             fork_from,
             serial: 0,
@@ -477,6 +479,7 @@ pub const IDLE_LIMIT: usize = 2 * CAPACITY;
 
 struct Idle {
     key: [u8; 32],
+    fork_key: [u8; 32],
     scoped: bool,
     until: Instant,
     worker: Worker,
@@ -515,6 +518,7 @@ pub struct Pool {
     pub store: Option<crate::checkpoint::Store>,
     pub slots: Semaphore,
     idle: Arc<Mutex<VecDeque<Idle>>>,
+    snapshots: Mutex<Vec<Weak<crate::checkpoint::StopSnapshot>>>,
 }
 
 impl Pool {
@@ -577,6 +581,7 @@ impl Pool {
             store,
             slots: Semaphore::new(CAPACITY),
             idle,
+            snapshots: Mutex::new(Vec::new()),
         })
     }
 
@@ -602,7 +607,7 @@ impl Pool {
         Some(q.remove(i)?.worker)
     }
 
-    pub fn put(&self, key: [u8; 32], worker: Worker, scoped: bool) {
+    pub fn put(&self, key: [u8; 32], fork_key: [u8; 32], worker: Worker, scoped: bool) {
         let mut q = self.idle.lock().unwrap();
         let now = Instant::now();
         q.retain_mut(|w| {
@@ -620,6 +625,7 @@ impl Pool {
         };
         let entry = Idle {
             key,
+            fork_key,
             scoped,
             worker,
             until: now + ttl,
@@ -647,5 +653,70 @@ impl Pool {
             q.remove(i);
         }
         q.push_back(entry);
+    }
+
+    pub fn sandboxed(&self) -> bool {
+        self.launcher.sandboxed()
+    }
+
+    pub fn register_snapshot(&self, snapshot: &Arc<crate::checkpoint::StopSnapshot>) {
+        let mut snaps = self.snapshots.lock().unwrap();
+        snaps.retain(|w| w.strong_count() > 0);
+        snaps.push(Arc::downgrade(snapshot));
+    }
+
+    // Read-only lookup for warm forks across completed live idle workers and
+    // live Tier 2 stop snapshots. Returns all matching candidates ordered by
+    // longest matching prefix first (breaking ties by live idle > snapshot,
+    // then most recent).
+    pub fn clone_sources(
+        &self,
+        fork_key: [u8; 32],
+        matches: impl Fn(&agent::State) -> bool,
+    ) -> Vec<crate::checkpoint::CloneSource> {
+        let mut found = Vec::new();
+        {
+            let mut q = self.idle.lock().unwrap();
+            q.retain_mut(Idle::live);
+            for entry in q.iter().rev() {
+                if entry.fork_key == fork_key
+                    && !entry.worker.state.parked()
+                    && matches(&entry.worker.state)
+                    && let (Some(source), Some(tip)) = (
+                        crate::conversation::Source::of(&entry.worker),
+                        entry.worker.state.tip(&entry.worker.session),
+                    )
+                {
+                    found.push(crate::checkpoint::CloneSource::live(
+                        source,
+                        tip,
+                        Arc::clone(&entry.worker.dir),
+                    ));
+                }
+            }
+        }
+        found.extend(self.clone_snapshots(fork_key, matches));
+        found.sort_by_key(|c| std::cmp::Reverse((c.tip.prefix.len(), c.is_live())));
+        found
+    }
+
+    pub fn clone_snapshots(
+        &self,
+        fork_key: [u8; 32],
+        matches: impl Fn(&agent::State) -> bool,
+    ) -> Vec<crate::checkpoint::CloneSource> {
+        let mut snaps = self.snapshots.lock().unwrap();
+        snaps.retain(|w| w.strong_count() > 0);
+        let mut found = Vec::new();
+        for weak in snaps.iter().rev() {
+            let Some(snap) = weak.upgrade() else {
+                continue;
+            };
+            if snap.fork_key == fork_key && matches(&agent::State::from(snap.tip.clone())) {
+                found.push(crate::checkpoint::CloneSource::snapshot(snap));
+            }
+        }
+        found.sort_by_key(|c| std::cmp::Reverse(c.tip.prefix.len()));
+        found
     }
 }

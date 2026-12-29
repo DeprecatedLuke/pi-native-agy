@@ -579,11 +579,22 @@ async fn durable_tip_survives_a_side_fork_but_not_a_corrected_tool_result() -> R
         .extend([first, json!({"role":"user","content":"Which record?"})]);
 
     let (_, side) = persisted_turn(state.path(), &context, "agent:side:42").await?;
-    check_cold(
-        tip,
-        &side,
-        &["Original record", "Found the entry.", "Which record?"],
-    );
+    let sandboxed = std::env::var("PI_NATIVE_AGY_SANDBOX")
+        .is_ok_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
+    if sandboxed {
+        // In sandboxed mode, the side fork clones the persisted tip into its own
+        // isolated scratch without touching the parent's durable checkpoint.
+        assert_eq!(side["labels"]["cascade_id"], tip["labels"]["cascade_id"]);
+        assert_eq!(side["sessionId"], tip["sessionId"]);
+        assert_eq!(user_inputs(&side), ["Look up xyz.", "Which record?"]);
+        check_lookup_response(&side, "Original record");
+    } else {
+        check_cold(
+            tip,
+            &side,
+            &["Original record", "Found the entry.", "Which record?"],
+        );
+    }
 
     let g = Fixture::start_stateful(state.path(), |n| match n {
         1 => finished("STOP", &[keyed_lookup("call-b", "abc")]),
@@ -927,7 +938,7 @@ async fn mcp_btw_forks_native_history_and_keeps_follow_ups_off_main() -> Result<
     const SIDE: &str = "East depot.";
     const MORE: &str = "Which gate?";
     const NEXT: &str = "When does it arrive?";
-    let g = Fixture::start(|n| match n {
+    let g = start_with_sandbox(false, vec![], |n| match n {
         1 => lookup("call-a", "STOP"),
         2 => text_response("Shipment in transit."),
         3 => text_response(SIDE),
@@ -2837,6 +2848,1310 @@ async fn mcp_oversized_first_result_preserves_its_batch_sibling_and_tail() -> Re
         "missing or truncated 55 KiB result"
     );
     assert!(received.contains(SIBLING), "missing sibling result");
+    Ok(())
+}
+
+async fn start_with_sandbox(
+    sandbox: bool,
+    mut extra: Vec<OsString>,
+    reply: impl Fn(usize) -> Response + Send + 'static,
+) -> Result<Fixture> {
+    extra.push(format!("--sandbox={}", usize::from(sandbox)).into());
+    let cloud = Cloud {
+        flags: &[AGENT, MCP],
+        requests: Vec::new(),
+        oauth_token: None,
+        reply: Box::new(reply),
+    };
+    let app = Router::new().fallback(post(cloud_code));
+    Fixture::with_cloud(cloud, app, "--acp-fixture-port", extra).await
+}
+
+#[tokio::test]
+#[ignore = "requires working bubblewrap"]
+async fn warm_fork_from_live_idle_worker_preserves_session_id_and_parent_independence() -> Result<()>
+{
+    let g = start_with_sandbox(true, vec![], |n| match n {
+        1 => lookup("call-a", "STOP"),
+        2 => text_response("Parent turn 1 done."),
+        3 => text_response("Side answer 1."),
+        4 => text_response("Side answer 2."),
+        _ => text_response("Parent turn 2 done."),
+    })
+    .await?;
+
+    let parent_opts = json!({"sessionId": "parent-main"});
+    let side_opts = json!({"sessionId": "parent-main:side:conversation:1"});
+    let mut parent_ctx = lookup_context();
+    let tool = g
+        .turn_with_options(&parent_ctx, "toolUse", parent_opts.clone())
+        .await?;
+    answer_tool(
+        &mut parent_ctx,
+        tool,
+        "lookup",
+        &json!({"key": "xyz"}),
+        "Original record",
+    )?;
+    let parent_done = g
+        .turn_with_options(&parent_ctx, "stop", parent_opts.clone())
+        .await?;
+    assert_eq!(parent_done["content"][0]["text"], "Parent turn 1 done.");
+    parent_ctx["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(parent_done);
+
+    let mut side_ctx = parent_ctx.clone();
+    side_ctx["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "user", "content": "Side question about the record?"}));
+    let side_1 = g
+        .turn_with_options(&side_ctx, "stop", side_opts.clone())
+        .await?;
+    assert_eq!(side_1["content"][0]["text"], "Side answer 1.");
+
+    side_ctx["messages"].as_array_mut().unwrap().extend([
+        side_1,
+        json!({"role": "user", "content": "Side follow-up?"}),
+    ]);
+    let side_2 = g.turn_with_options(&side_ctx, "stop", side_opts).await?;
+    assert_eq!(side_2["content"][0]["text"], "Side answer 2.");
+
+    parent_ctx["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "user", "content": "Parent follow-up?"}));
+    let parent_2 = g
+        .turn_with_options(&parent_ctx, "stop", parent_opts)
+        .await?;
+    assert_eq!(parent_2["content"][0]["text"], "Parent turn 2 done.");
+
+    let requests = g.finish();
+    assert_eq!(requests.len(), 5);
+    let cascade = requests[0]["labels"]["cascade_id"].as_str().unwrap();
+    let gemini_session = requests[0]["sessionId"].as_str().unwrap();
+    assert!(gemini_session.parse::<i64>().is_ok(), "{gemini_session}");
+    for (i, req) in requests.iter().enumerate() {
+        assert_eq!(req["labels"]["cascade_id"], cascade, "req {i} cascade_id");
+        assert_eq!(req["sessionId"], gemini_session, "req {i} sessionId");
+    }
+
+    // Fork Turn 1 cloned the DB and loaded the same cascade without replaying history.
+    let fork_req1 = &requests[2];
+    assert_eq!(
+        user_inputs(fork_req1),
+        ["Look up xyz.", "Side question about the record?"]
+    );
+    check_lookup_response(fork_req1, "Original record");
+    let fork_prompt1 = user_inputs(fork_req1)[1];
+    assert!(
+        !fork_prompt1.contains("Original record"),
+        "replayed tool output"
+    );
+    assert!(
+        !fork_prompt1.contains("Parent turn 1 done."),
+        "replayed parent answer"
+    );
+    // Fork Turn 2 stayed warm on the fork's own worker.
+    let fork_req2 = &requests[3];
+    assert_eq!(
+        user_inputs(fork_req2),
+        [
+            "Look up xyz.",
+            "Side question about the record?",
+            "Side follow-up?"
+        ]
+    );
+
+    // Parent Turn 2 continued independently on its own worker with zero fork leakage.
+    let parent_req2 = &requests[4];
+    assert_eq!(
+        user_inputs(parent_req2),
+        ["Look up xyz.", "Parent follow-up?"]
+    );
+    let parent_contents = parent_req2["contents"].to_string();
+    for leaked in ["Side question", "Side answer", "Side follow-up"] {
+        assert!(
+            !parent_contents.contains(leaked),
+            "fork leaked into parent: {leaked}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires working bubblewrap"]
+async fn warm_fork_text_only_preserves_full_tool_menu_and_blocks_tool_calls() -> Result<()> {
+    let g = start_with_sandbox(true, vec![], |n| match n {
+        1 => lookup("call-a", "STOP"),
+        2 => text_response("Lookup finished."),
+        3 => text_response("Text-only summary."),
+        4 => finished("STOP", &[keyed_lookup("call-blocked", "nope")]),
+        _ => text_response("Parent continues cleanly."),
+    })
+    .await?;
+
+    let parent_opts = json!({"sessionId": "parent-tools"});
+    let mut parent_ctx = lookup_context();
+    let tool = g
+        .turn_with_options(&parent_ctx, "toolUse", parent_opts.clone())
+        .await?;
+    answer_tool(
+        &mut parent_ctx,
+        tool,
+        "lookup",
+        &json!({"key": "xyz"}),
+        "Record 173",
+    )?;
+    let parent_done = g
+        .turn_with_options(&parent_ctx, "stop", parent_opts.clone())
+        .await?;
+    parent_ctx["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(parent_done);
+
+    let mut btw_ctx = parent_ctx.clone();
+    btw_ctx["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "user", "content": "Summarize without tools."}));
+    let btw = g
+        .turn_with_options(
+            &btw_ctx,
+            "stop",
+            json!({"sessionId": "parent-tools:side:1", "toolChoice": "none"}),
+        )
+        .await?;
+    assert_eq!(btw["content"][0]["text"], "Text-only summary.");
+
+    let mut blocked_ctx = parent_ctx.clone();
+    blocked_ctx["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "user", "content": "Try calling lookup anyway."}));
+    let blocked = g
+        .turn_with_options(
+            &blocked_ctx,
+            "error",
+            json!({"sessionId": "parent-tools:side:2", "toolChoice": "none"}),
+        )
+        .await?;
+    assert_eq!(blocked["content"], json!([]), "disabled tool reached omp");
+    assert!(
+        blocked["errorMessage"]
+            .as_str()
+            .is_some_and(|m| m.contains("toolChoice=none")),
+        "{blocked}"
+    );
+
+    parent_ctx["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "user", "content": "Parent follow-up."}));
+    let parent_next = g
+        .turn_with_options(&parent_ctx, "stop", parent_opts)
+        .await?;
+    assert_eq!(
+        parent_next["content"][0]["text"],
+        "Parent continues cleanly."
+    );
+
+    let requests = g.finish();
+    assert_eq!(requests.len(), 5);
+    let cascade = requests[0]["labels"]["cascade_id"].as_str().unwrap();
+    let gemini_session = requests[0]["sessionId"].as_str().unwrap();
+    for (i, req) in requests.iter().enumerate() {
+        assert_eq!(req["labels"]["cascade_id"], cascade, "req {i} cascade_id");
+        assert_eq!(req["sessionId"], gemini_session, "req {i} sessionId");
+        assert!(
+            client_declarations(req).any(|d| d["name"] == "mcp_ide-tools_lookup"),
+            "req {i} dropped full tool menu"
+        );
+    }
+    let btw_inputs = user_inputs(&requests[2]);
+    assert_eq!(btw_inputs.len(), 2);
+    assert_eq!(btw_inputs[0], "Look up xyz.");
+    assert!(btw_inputs[1].contains("Summarize without tools."));
+    assert!(btw_inputs[1].contains("Respond with text only."));
+    assert!(!btw_inputs[1].contains("Record 173"), "replayed history");
+    assert!(
+        !btw_inputs[1].contains("Lookup finished."),
+        "replayed answer"
+    );
+    assert_eq!(
+        user_inputs(&requests[4]),
+        ["Look up xyz.", "Parent follow-up."]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires working bubblewrap"]
+async fn warm_fork_while_parent_parked_on_tool_use_clones_last_stop_snapshot() -> Result<()> {
+    let g = start_with_sandbox(true, vec![], |n| match n {
+        1 => lookup("call-a", "STOP"),
+        2 => text_response("Turn 1 complete."),
+        3 => finished("STOP", &[keyed_lookup("call-b", "abc")]),
+        4 => text_response("Subagent answer."),
+        5 => text_response("Side answer while parked."),
+        _ => text_response("Turn 2 complete."),
+    })
+    .await?;
+
+    let parent_opts = json!({"sessionId": "parked-parent"});
+    let mut parent_ctx = lookup_context();
+    let tool1 = g
+        .turn_with_options(&parent_ctx, "toolUse", parent_opts.clone())
+        .await?;
+    answer_tool(
+        &mut parent_ctx,
+        tool1,
+        "lookup",
+        &json!({"key": "xyz"}),
+        "First record",
+    )?;
+    let turn1_done = g
+        .turn_with_options(&parent_ctx, "stop", parent_opts.clone())
+        .await?;
+    assert_eq!(turn1_done["content"][0]["text"], "Turn 1 complete.");
+    parent_ctx["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(turn1_done);
+
+    let stop_tip_ctx = parent_ctx.clone();
+
+    // Parent begins Turn 2 and parks on a second tool call.
+    parent_ctx["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "user", "content": "Now check second record."}));
+    let tool2 = g
+        .turn_with_options(&parent_ctx, "toolUse", parent_opts.clone())
+        .await?;
+
+    // Fork 1 (subagent with tools) clones while parent is parked on toolUse.
+    let mut subagent_ctx = stop_tip_ctx.clone();
+    subagent_ctx["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "user", "content": "Subagent question on first record?"}));
+    let subagent = g
+        .turn_with_options(
+            &subagent_ctx,
+            "stop",
+            json!({"sessionId": "parked-parent/subagent-1"}),
+        )
+        .await?;
+    assert_eq!(subagent["content"][0]["text"], "Subagent answer.");
+
+    // Fork 2 (text_only side turn) also clones from the same Tier 2 snapshot while parent stays parked.
+    let mut side_ctx = stop_tip_ctx;
+    side_ctx["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "user", "content": "Quick side question?"}));
+    let side = g
+        .turn_with_options(
+            &side_ctx,
+            "stop",
+            json!({"sessionId": "parked-parent:side:1", "toolChoice": "none"}),
+        )
+        .await?;
+    assert_eq!(side["content"][0]["text"], "Side answer while parked.");
+
+    // Parent answers its parked tool call and completes Turn 2 cleanly.
+    answer_tool(
+        &mut parent_ctx,
+        tool2,
+        "lookup",
+        &json!({"key": "abc"}),
+        "Second record",
+    )?;
+    let turn2_done = g
+        .turn_with_options(&parent_ctx, "stop", parent_opts)
+        .await?;
+    assert_eq!(turn2_done["content"][0]["text"], "Turn 2 complete.");
+
+    let requests = g.finish();
+    assert_eq!(requests.len(), 6);
+    let cascade = requests[0]["labels"]["cascade_id"].as_str().unwrap();
+    let gemini_session = requests[0]["sessionId"].as_str().unwrap();
+    for (i, req) in requests.iter().enumerate() {
+        assert_eq!(req["labels"]["cascade_id"], cascade, "req {i} cascade_id");
+        assert_eq!(req["sessionId"], gemini_session, "req {i} sessionId");
+    }
+
+    for (req, expected_prompt) in [
+        (&requests[3], "Subagent question on first record?"),
+        (
+            &requests[4],
+            "Quick side question?\nRespond with text only. Do not call any tools.",
+        ),
+    ] {
+        assert_eq!(user_inputs(req), ["Look up xyz.", expected_prompt]);
+        check_lookup_response(req, "First record");
+        let contents = req["contents"].to_string();
+        assert!(
+            !contents.contains("Now check second record."),
+            "fork observed parent's in-flight tool turn"
+        );
+    }
+
+    // Parent resumed its parked tool call without seeing either fork.
+    let parent_resumed = &requests[5];
+    let result = batch_response(parent_resumed, "call-b", "mcp_ide-tools_lookup");
+    assert_eq!(result, &json!({"output": "Second record"}));
+    let parent_contents = parent_resumed["contents"].to_string();
+    for leaked in ["Subagent", "Quick side question", "Side answer"] {
+        assert!(!parent_contents.contains(leaked), "fork leaked: {leaked}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires working bubblewrap"]
+async fn warm_fork_while_parent_is_busy_clones_last_stop_snapshot() -> Result<()> {
+    let (started_tx, mut started_rx) = mpsc::channel::<oneshot::Sender<Bytes>>(1);
+    let g = start_with_sandbox(true, vec![], move |n| match n {
+        1 => text_response("Busy parent turn 1."),
+        2 => {
+            let (hold_tx, hold_rx) = oneshot::channel::<Bytes>();
+            started_tx.try_send(hold_tx).unwrap();
+            (
+                [(CONTENT_TYPE, "text/event-stream")],
+                Body::from_stream(futures_util::stream::once(hold_rx)),
+            )
+                .into_response()
+        }
+        _ => text_response("Fork completed while parent busy."),
+    })
+    .await?;
+
+    let parent_opts = json!({"sessionId": "busy-parent"});
+    let mut parent_ctx = json!({"messages": [{"role": "user", "content": "Initial busy prompt."}]});
+    let first = g
+        .turn_with_options(&parent_ctx, "stop", parent_opts.clone())
+        .await?;
+    assert_eq!(first["content"][0]["text"], "Busy parent turn 1.");
+    parent_ctx["messages"].as_array_mut().unwrap().push(first);
+
+    let mut fork_ctx = parent_ctx.clone();
+    fork_ctx["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "user", "content": "Concurrent fork question?"}));
+
+    parent_ctx["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "user", "content": "Slow parent turn 2."}));
+
+    {
+        // Start parent Turn 2 and wait until its upstream request is actively in flight.
+        let parent_fut = g.turn_with_options(&parent_ctx, "stop", parent_opts);
+        tokio::pin!(parent_fut);
+        let hold_tx = tokio::select! {
+            res = &mut parent_fut => anyhow::bail!("parent finished early: {res:?}"),
+            tx = timeout(Duration::from_secs(20), started_rx.recv()) => {
+                tx.context("timed out waiting for busy parent")?.context("missing hold channel")?
+            }
+        };
+
+        // While parent is actively streaming (checked out, not in Pool.idle), run a fork.
+        let fork_ans = g
+            .turn_with_options(
+                &fork_ctx,
+                "stop",
+                json!({"sessionId": "busy-parent:side:1"}),
+            )
+            .await?;
+        assert_eq!(
+            fork_ans["content"][0]["text"],
+            "Fork completed while parent busy."
+        );
+
+        // Release parent Turn 2 so it finishes cleanly.
+        let frame = json!({"response":{"candidates":[{
+            "content":{"role":"model","parts":[{"text":"Busy parent turn 2."}]},
+            "finishReason":"STOP"
+        }],"usageMetadata":{"promptTokenCount":5000,"cachedContentTokenCount":4800,
+            "candidatesTokenCount":13,"totalTokenCount":5013}}});
+        let _ = hold_tx.send(Bytes::from(format!("data: {frame}\n\n")));
+        let second = parent_fut.await?;
+        assert_eq!(second["content"][0]["text"], "Busy parent turn 2.");
+    }
+
+    let requests = g.finish();
+    assert_eq!(requests.len(), 3);
+    let cascade = requests[0]["labels"]["cascade_id"].as_str().unwrap();
+    let gemini_session = requests[0]["sessionId"].as_str().unwrap();
+    for (i, req) in requests.iter().enumerate() {
+        assert_eq!(req["labels"]["cascade_id"], cascade, "req {i} cascade_id");
+        assert_eq!(req["sessionId"], gemini_session, "req {i} sessionId");
+    }
+    assert_eq!(
+        user_inputs(&requests[2]),
+        ["Initial busy prompt.", "Concurrent fork question?"]
+    );
+    assert!(
+        !requests[2]["contents"]
+            .to_string()
+            .contains("Slow parent turn 2.")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires working bubblewrap"]
+async fn warm_fork_from_saved_checkpoint_works_across_restart_and_while_parent_holds_lease()
+-> Result<()> {
+    let state = tempfile::tempdir()?;
+    let state_args = || vec!["--state-dir".into(), state.path().into()];
+
+    let parent_fixture = start_with_sandbox(true, state_args(), |n| match n {
+        1 => lookup("call-a", "STOP"),
+        2 => text_response("Durable turn 1."),
+        3 => finished("STOP", &[keyed_lookup("call-b", "abc")]),
+        _ => text_response("Durable turn 2."),
+    })
+    .await?;
+
+    let parent_opts = json!({"sessionId": "durable-parent"});
+    let mut parent_ctx = lookup_context();
+    let tool1 = parent_fixture
+        .turn_with_options(&parent_ctx, "toolUse", parent_opts.clone())
+        .await?;
+    answer_tool(
+        &mut parent_ctx,
+        tool1,
+        "lookup",
+        &json!({"key": "xyz"}),
+        "Persisted record",
+    )?;
+    let turn1_done = parent_fixture
+        .turn_with_options(&parent_ctx, "stop", parent_opts.clone())
+        .await?;
+    parent_ctx["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(turn1_done);
+    let tip1_ctx = parent_ctx.clone();
+
+    // Parent enters Turn 2 and parks on toolUse while holding its checkpoint Lease flock.
+    parent_ctx["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "user", "content": "Parent turn 2 tool check."}));
+    let tool2 = parent_fixture
+        .turn_with_options(&parent_ctx, "toolUse", parent_opts.clone())
+        .await?;
+
+    // A separate engine (empty in-memory pool) forks from the saved checkpoint
+    // while the parent still holds the exclusive per-session Lease flock.
+    let cross_proc =
+        start_with_sandbox(true, state_args(), |_| text_response("Cross-proc fork ok.")).await?;
+    let mut cross_ctx = tip1_ctx;
+    cross_ctx["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "user", "content": "Cross-proc fork question?"}));
+    let cross_ans = cross_proc
+        .turn_with_options(&cross_ctx, "stop", json!({"sessionId": "cross-proc-fork"}))
+        .await?;
+    assert_eq!(cross_ans["content"][0]["text"], "Cross-proc fork ok.");
+    let cross_reqs = cross_proc.finish();
+    assert_eq!(cross_reqs.len(), 1);
+
+    // Parent finishes Turn 2 and shuts down (updating its saved checkpoint to Turn 2).
+    answer_tool(
+        &mut parent_ctx,
+        tool2,
+        "lookup",
+        &json!({"key": "abc"}),
+        "Second persisted record",
+    )?;
+    let turn2_done = parent_fixture
+        .turn_with_options(&parent_ctx, "stop", parent_opts)
+        .await?;
+    assert_eq!(turn2_done["content"][0]["text"], "Durable turn 2.");
+    parent_ctx["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(turn2_done);
+    let parent_reqs = parent_fixture.finish();
+    assert_eq!(parent_reqs.len(), 4);
+
+    // After full restart (empty in-memory pool), a new session forks from Turn 2's checkpoint.
+    let post_restart = start_with_sandbox(true, state_args(), |_| {
+        text_response("Post-restart fork ok.")
+    })
+    .await?;
+    let mut restart_ctx = parent_ctx;
+    restart_ctx["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "user", "content": "Post-restart fork question?"}));
+    let restart_ans = post_restart
+        .turn_with_options(
+            &restart_ctx,
+            "stop",
+            json!({"sessionId": "post-restart-fork"}),
+        )
+        .await?;
+    assert_eq!(restart_ans["content"][0]["text"], "Post-restart fork ok.");
+    let restart_reqs = post_restart.finish();
+    assert_eq!(restart_reqs.len(), 1);
+
+    let cascade = parent_reqs[0]["labels"]["cascade_id"].as_str().unwrap();
+    let gemini_session = parent_reqs[0]["sessionId"].as_str().unwrap();
+
+    // Cross-process fork (while parent held Lease flock) warm-cloned Turn 1 tip.
+    assert_eq!(cross_reqs[0]["labels"]["cascade_id"], cascade);
+    assert_eq!(cross_reqs[0]["sessionId"], gemini_session);
+    assert_eq!(
+        user_inputs(&cross_reqs[0]),
+        ["Look up xyz.", "Cross-proc fork question?"]
+    );
+    check_lookup_response(&cross_reqs[0], "Persisted record");
+
+    // Post-restart fork warm-cloned Turn 2 tip.
+    assert_eq!(restart_reqs[0]["labels"]["cascade_id"], cascade);
+    assert_eq!(restart_reqs[0]["sessionId"], gemini_session);
+    assert_eq!(
+        user_inputs(&restart_reqs[0]),
+        [
+            "Look up xyz.",
+            "Parent turn 2 tool check.",
+            "Post-restart fork question?"
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires working bubblewrap"]
+async fn unsandboxed_mode_and_clone_errors_fall_back_cleanly_to_worker_launch() -> Result<()> {
+    // Part A: unsandboxed (--sandbox=0) must never share a cascade_id across workers.
+    let g = start_with_sandbox(false, vec![], |n| match n {
+        1 => text_response("Unsandboxed parent turn 1."),
+        2 => text_response("Unsandboxed fork answer."),
+        _ => text_response("Unsandboxed parent turn 2."),
+    })
+    .await?;
+    let parent_opts = json!({"sessionId": "unsandboxed-parent"});
+    let mut ctx = json!({"messages": [{"role": "user", "content": "Start unsandboxed."}]});
+    let first = g
+        .turn_with_options(&ctx, "stop", parent_opts.clone())
+        .await?;
+    ctx["messages"].as_array_mut().unwrap().push(first);
+
+    let mut fork_ctx = ctx.clone();
+    fork_ctx["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "user", "content": "Unsandboxed fork?"}));
+    let fork_ans = g
+        .turn_with_options(
+            &fork_ctx,
+            "stop",
+            json!({"sessionId": "unsandboxed-parent:side:conversation:1"}),
+        )
+        .await?;
+    assert_eq!(fork_ans["content"][0]["text"], "Unsandboxed fork answer.");
+
+    ctx["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "user", "content": "Unsandboxed parent next."}));
+    let second = g.turn_with_options(&ctx, "stop", parent_opts).await?;
+    assert_eq!(second["content"][0]["text"], "Unsandboxed parent turn 2.");
+
+    let reqs = g.finish();
+    assert_eq!(reqs.len(), 3);
+    assert_ne!(
+        reqs[1]["labels"]["cascade_id"],
+        reqs[0]["labels"]["cascade_id"]
+    );
+    assert_eq!(
+        user_inputs(&reqs[1]),
+        ["Start unsandboxed.", "Unsandboxed fork?"]
+    );
+    check_no_side_leak(&reqs[2], &["Unsandboxed fork?", "Unsandboxed fork answer."]);
+    assert_eq!(
+        reqs[2]["labels"]["cascade_id"],
+        reqs[0]["labels"]["cascade_id"]
+    );
+
+    // Part B: corrupted saved checkpoint DB fails clone and falls back cleanly to Worker::launch.
+    let state = tempfile::tempdir()?;
+    let state_args = || vec!["--state-dir".into(), state.path().into()];
+    let saved =
+        start_with_sandbox(true, state_args(), |_| text_response("Saved parent reply.")).await?;
+    let mut corrupt_ctx = json!({"messages": [{"role": "user", "content": "Save me."}]});
+    let saved_ans = saved
+        .turn_with_options(&corrupt_ctx, "stop", json!({"sessionId": "corrupt-parent"}))
+        .await?;
+    corrupt_ctx["messages"].as_array_mut().unwrap().extend([
+        saved_ans,
+        json!({"role": "user", "content": "Fork after corruption?"}),
+    ]);
+    let saved_reqs = saved.finish();
+
+    // Corrupt only conversation.db so list_forks finds the manifest but restore_fork fails.
+    let mut corrupted = false;
+    for path in state_files(state.path())? {
+        if path.file_name().is_some_and(|n| n == "conversation.db") {
+            fs::write(&path, b"not a sqlite database")?;
+            corrupted = true;
+        }
+    }
+    assert!(corrupted, "missing persisted conversation.db");
+
+    let fallback = start_with_sandbox(true, state_args(), |_| {
+        text_response("Recovered via launch.")
+    })
+    .await?;
+    let recovered = fallback
+        .turn_with_options(&corrupt_ctx, "stop", json!({"sessionId": "corrupt-fork"}))
+        .await?;
+    assert_eq!(recovered["content"][0]["text"], "Recovered via launch.");
+    let fallback_reqs = fallback.finish();
+    assert_eq!(fallback_reqs.len(), 1);
+    check_cold(
+        &saved_reqs[0],
+        &fallback_reqs[0],
+        &["Save me.", "Saved parent reply.", "Fork after corruption?"],
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires working bubblewrap"]
+async fn warm_fork_btw_while_parent_streaming_partial_assistant_clones_stop_snapshot() -> Result<()>
+{
+    let (started_tx, mut started_rx) = mpsc::channel::<oneshot::Sender<Bytes>>(1);
+    let g = start_with_sandbox(true, vec![], move |n| match n {
+        1 => text_response("Streaming parent turn 1."),
+        2 => {
+            let (hold_tx, hold_rx) = oneshot::channel::<Bytes>();
+            started_tx.try_send(hold_tx).unwrap();
+            (
+                [(CONTENT_TYPE, "text/event-stream")],
+                Body::from_stream(futures_util::stream::once(hold_rx)),
+            )
+                .into_response()
+        }
+        _ => text_response("Btw answer while streaming."),
+    })
+    .await?;
+
+    let parent_opts = json!({"sessionId": "streaming-parent"});
+    let mut parent_ctx =
+        json!({"messages": [{"role": "user", "content": "Initial streaming prompt."}]});
+    let first = g
+        .turn_with_options(&parent_ctx, "stop", parent_opts.clone())
+        .await?;
+    assert_eq!(first["content"][0]["text"], "Streaming parent turn 1.");
+    parent_ctx["messages"].as_array_mut().unwrap().push(first);
+
+    // Parent begins Turn 2.
+    parent_ctx["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "user", "content": "Long working prompt."}));
+
+    // omp's #buildEphemeralSnapshot includes Turn 2's user prompt, partial streaming
+    // assistant text, a developer reminder, and the /btw question.
+    let mut btw_ctx = parent_ctx.clone();
+    btw_ctx["messages"].as_array_mut().unwrap().extend([
+        json!({"role": "assistant", "content": [{"type": "text", "text": "Halfway through analysis..."}]}),
+        json!({"role": "developer", "content": "Side-channel reminder."}),
+        json!({"role": "user", "content": "Quick /btw while streaming?"}),
+    ]);
+
+    {
+        let parent_fut = g.turn_with_options(&parent_ctx, "stop", parent_opts);
+        tokio::pin!(parent_fut);
+        let hold_tx = tokio::select! {
+            res = &mut parent_fut => anyhow::bail!("parent finished early: {res:?}"),
+            tx = timeout(Duration::from_secs(20), started_rx.recv()) => {
+                tx.context("timed out waiting for busy parent")?.context("missing hold channel")?
+            }
+        };
+
+        let btw_ans = g
+            .turn_with_options(
+                &btw_ctx,
+                "stop",
+                json!({"sessionId": "streaming-parent:side:conversation:btw:1:0"}),
+            )
+            .await?;
+        assert_eq!(btw_ans["content"][0]["text"], "Btw answer while streaming.");
+
+        let frame = json!({"response":{"candidates":[{
+            "content":{"role":"model","parts":[{"text":"Streaming parent turn 2."}]},
+            "finishReason":"STOP"
+        }],"usageMetadata":{"promptTokenCount":5000,"cachedContentTokenCount":4800,
+            "candidatesTokenCount":13,"totalTokenCount":5013}}});
+        let _ = hold_tx.send(Bytes::from(format!("data: {frame}\n\n")));
+        let parent_turn2 = parent_fut.await?;
+        assert_eq!(
+            parent_turn2["content"][0]["text"],
+            "Streaming parent turn 2."
+        );
+    }
+
+    let requests = g.finish();
+    assert_eq!(requests.len(), 3);
+    let cascade = requests[0]["labels"]["cascade_id"].as_str().unwrap();
+    let gemini_session = requests[0]["sessionId"].as_str().unwrap();
+    for (i, req) in requests.iter().enumerate() {
+        assert_eq!(req["labels"]["cascade_id"], cascade, "req {i} cascade_id");
+        assert_eq!(req["sessionId"], gemini_session, "req {i} sessionId");
+    }
+    let btw_inputs = user_inputs(&requests[2]);
+    assert_eq!(btw_inputs.len(), 2, "expected cloned turn 1 + delta tail");
+    assert_eq!(btw_inputs[0], "Initial streaming prompt.");
+    assert!(btw_inputs[1].contains("Long working prompt."));
+    assert!(btw_inputs[1].contains("Halfway through analysis..."));
+    assert!(btw_inputs[1].contains("Side-channel reminder."));
+    assert!(btw_inputs[1].contains("Quick /btw while streaming?"));
+    assert!(
+        !btw_inputs[1].contains("Initial streaming prompt."),
+        "cold-replayed turn 1 user prompt"
+    );
+    assert!(
+        !btw_inputs[1].contains("Streaming parent turn 1."),
+        "cold-replayed turn 1 answer"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires working bubblewrap"]
+async fn warm_fork_btw_while_parent_parked_on_tool_use_with_inflight_turn_clones_stop_snapshot()
+-> Result<()> {
+    let g = start_with_sandbox(true, vec![], |n| match n {
+        1 => lookup("call-a", "STOP"),
+        2 => text_response("Turn 1 complete."),
+        3 => finished("STOP", &[keyed_lookup("call-b", "abc")]),
+        4 => text_response("Btw answer while parked on tool."),
+        _ => text_response("Turn 2 complete."),
+    })
+    .await?;
+
+    let parent_opts = json!({"sessionId": "parked-btw-parent"});
+    let mut parent_ctx = lookup_context();
+    let tool1 = g
+        .turn_with_options(&parent_ctx, "toolUse", parent_opts.clone())
+        .await?;
+    answer_tool(
+        &mut parent_ctx,
+        tool1,
+        "lookup",
+        &json!({"key": "xyz"}),
+        "First record",
+    )?;
+    let turn1_done = g
+        .turn_with_options(&parent_ctx, "stop", parent_opts.clone())
+        .await?;
+    assert_eq!(turn1_done["content"][0]["text"], "Turn 1 complete.");
+    parent_ctx["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(turn1_done);
+
+    // Parent begins Turn 2 and parks on call-b.
+    parent_ctx["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "user", "content": "Now check second record."}));
+    let tool2 = g
+        .turn_with_options(&parent_ctx, "toolUse", parent_opts.clone())
+        .await?;
+
+    // Real omp /btw snapshot while main is executing call-b includes user_2 + assistant(call-b).
+    let mut btw_ctx = parent_ctx.clone();
+    btw_ctx["messages"].as_array_mut().unwrap().extend([
+        tool2.clone(),
+        json!({"role": "developer", "content": "Side-channel reminder."}),
+        json!({"role": "user", "content": "What was the first record?"}),
+    ]);
+    let btw_ans = g
+        .turn_with_options(
+            &btw_ctx,
+            "stop",
+            json!({"sessionId": "parked-btw-parent:side:conversation:btw:2:0"}),
+        )
+        .await?;
+    assert_eq!(
+        btw_ans["content"][0]["text"],
+        "Btw answer while parked on tool."
+    );
+
+    // Parent resumes call-b cleanly without leakage from /btw.
+    answer_tool(
+        &mut parent_ctx,
+        tool2,
+        "lookup",
+        &json!({"key": "abc"}),
+        "Second record",
+    )?;
+    let turn2_done = g
+        .turn_with_options(&parent_ctx, "stop", parent_opts)
+        .await?;
+    assert_eq!(turn2_done["content"][0]["text"], "Turn 2 complete.");
+
+    let requests = g.finish();
+    assert_eq!(requests.len(), 5);
+    let cascade = requests[0]["labels"]["cascade_id"].as_str().unwrap();
+    let gemini_session = requests[0]["sessionId"].as_str().unwrap();
+    for (i, req) in requests.iter().enumerate() {
+        assert_eq!(req["labels"]["cascade_id"], cascade, "req {i} cascade_id");
+        assert_eq!(req["sessionId"], gemini_session, "req {i} sessionId");
+    }
+
+    let btw_req = &requests[3];
+    check_lookup_response(btw_req, "First record");
+    let btw_inputs = user_inputs(btw_req);
+    assert_eq!(btw_inputs.len(), 2, "expected cloned turn 1 + delta tail");
+    assert_eq!(btw_inputs[0], "Look up xyz.");
+    assert!(btw_inputs[1].contains("Now check second record."));
+    assert!(btw_inputs[1].contains("What was the first record?"));
+    assert!(
+        !btw_inputs[1].contains("First record"),
+        "replayed turn 1 tool output"
+    );
+    assert!(
+        !btw_inputs[1].contains("Turn 1 complete."),
+        "replayed turn 1 answer"
+    );
+
+    let parent_resumed = &requests[4];
+    let result = batch_response(parent_resumed, "call-b", "mcp_ide-tools_lookup");
+    assert_eq!(result, &json!({"output": "Second record"}));
+    assert!(
+        !parent_resumed["contents"]
+            .to_string()
+            .contains("What was the first record?"),
+        "/btw leaked into parent"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires working bubblewrap"]
+async fn warm_fork_btw_followup_after_tool_use_clones_parent_and_selects_longest_prefix()
+-> Result<()> {
+    let g = start_with_sandbox(true, vec![], |n| match n {
+        // short-parent completes Turn 1 only (prefix len 2).
+        1 => text_response("Turn 1 shared answer."),
+        // main-parent completes Turn 1 and Turn 2 (prefix len 4).
+        2 => text_response("Turn 1 shared answer."),
+        3 => text_response("Turn 2 main answer."),
+        // /btw Turn 1 invokes lookup, receives result, then answers.
+        4 => lookup("btw-call-1", "STOP"),
+        5 => text_response("Btw answer from lookup."),
+        // /btw Turn 2 strips Turn 1's tool call into text-only saved history.
+        _ => text_response("Btw follow-up answer."),
+    })
+    .await?;
+
+    // Populate a shorter-prefix candidate with the exact same fork_key (same tools/model/instructions).
+    let short_opts = json!({"sessionId": "short-parent"});
+    let mut short_ctx = lookup_context();
+    let short_turn1 = g.turn_with_options(&short_ctx, "stop", short_opts).await?;
+    assert_eq!(short_turn1["content"][0]["text"], "Turn 1 shared answer.");
+    short_ctx["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(short_turn1);
+
+    // Populate main-parent with Turn 1 (identical) + Turn 2 (longer prefix = 4).
+    let main_opts = json!({"sessionId": "main-parent"});
+    let mut main_ctx = lookup_context();
+    let main_turn1 = g
+        .turn_with_options(&main_ctx, "stop", main_opts.clone())
+        .await?;
+    main_ctx["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(main_turn1);
+    main_ctx["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "user", "content": "Second parent question."}));
+    let main_turn2 = g.turn_with_options(&main_ctx, "stop", main_opts).await?;
+    assert_eq!(main_turn2["content"][0]["text"], "Turn 2 main answer.");
+    main_ctx["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(main_turn2);
+
+    // /btw Turn 1 clones main-parent (prefix len 4), calls lookup, then answers.
+    let btw_opts = json!({"sessionId": "main-parent:side:conversation:btw:42:0"});
+    let mut btw_turn1_ctx = main_ctx.clone();
+    btw_turn1_ctx["messages"].as_array_mut().unwrap().extend([
+        json!({"role": "developer", "content": "Side-channel read tools reminder."}),
+        json!({"role": "user", "content": "First /btw question."}),
+    ]);
+    let btw_tool = g
+        .turn_with_options(&btw_turn1_ctx, "toolUse", btw_opts.clone())
+        .await?;
+    answer_tool(
+        &mut btw_turn1_ctx,
+        btw_tool,
+        "lookup",
+        &json!({"key": "xyz"}),
+        "Side lookup record",
+    )?;
+    let btw_turn1_done = g
+        .turn_with_options(&btw_turn1_ctx, "stop", btw_opts.clone())
+        .await?;
+    assert_eq!(
+        btw_turn1_done["content"][0]["text"],
+        "Btw answer from lookup."
+    );
+
+    // /btw Turn 2 (omp regular follow-up) strips Turn 1's tool call/result into text-only history.
+    let mut btw_turn2_ctx = main_ctx.clone();
+    btw_turn2_ctx["messages"].as_array_mut().unwrap().extend([
+        json!({"role": "developer", "content": "Side-channel read tools reminder."}),
+        json!({"role": "user", "content": "First /btw question."}),
+        json!({"role": "assistant", "content": [{"type": "text", "text": "Btw answer from lookup."}]}),
+        json!({"role": "user", "content": "Second /btw follow-up?"}),
+    ]);
+    let btw_turn2_done = g
+        .turn_with_options(&btw_turn2_ctx, "stop", btw_opts)
+        .await?;
+    assert_eq!(
+        btw_turn2_done["content"][0]["text"],
+        "Btw follow-up answer."
+    );
+
+    let requests = g.finish();
+    assert_eq!(requests.len(), 6);
+    let short_cascade = requests[0]["labels"]["cascade_id"].as_str().unwrap();
+    let main_cascade = requests[1]["labels"]["cascade_id"].as_str().unwrap();
+    let main_session = requests[1]["sessionId"].as_str().unwrap();
+    assert_ne!(short_cascade, main_cascade);
+
+    // Both /btw Turn 1 and /btw Turn 2 must clone main-parent (prefix len 4), not short-parent (len 2).
+    for idx in [3, 4, 5] {
+        assert_eq!(
+            requests[idx]["labels"]["cascade_id"], main_cascade,
+            "req {idx} must clone longest-prefix main-parent"
+        );
+        assert_eq!(requests[idx]["sessionId"], main_session);
+    }
+    let turn2_inputs = user_inputs(&requests[5]);
+    assert_eq!(
+        turn2_inputs.len(),
+        3,
+        "expected cloned Turn 1 + Turn 2 + delta /btw follow-up"
+    );
+    assert_eq!(turn2_inputs[0], "Look up xyz.");
+    assert_eq!(turn2_inputs[1], "Second parent question.");
+    assert!(turn2_inputs[2].contains("First /btw question."));
+    assert!(turn2_inputs[2].contains("Btw answer from lookup."));
+    assert!(turn2_inputs[2].contains("Second /btw follow-up?"));
+    assert!(
+        !turn2_inputs[2].contains("Turn 2 main answer."),
+        "replayed parent turn 2"
+    );
+    assert!(
+        !turn2_inputs[2].contains("Turn 1 shared answer."),
+        "replayed parent turn 1"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires working bubblewrap"]
+async fn warm_fork_same_session_handoff_uses_stop_snapshot_and_checkpoint() -> Result<()> {
+    const HANDOFF: &str = "Branching handoff from Turn 1 tip.";
+    let none = json!({"toolChoice":"none"});
+
+    // Part A: Sandboxed without state-dir; parent is parked on Turn 2 while a
+    // same-session toolChoice=none handoff arrives at Turn 1's tip (different tail).
+    let g = start_with_sandbox(true, vec![], |n| match n {
+        1 => lookup("call-a", "STOP"),
+        2 => text_response("Turn 1 complete."),
+        3 => finished("STOP", &[keyed_lookup("call-b", "abc")]),
+        4 => text_response("Warm-forked same-session handoff."),
+        5 => finished("STOP", &[keyed_lookup("call-blocked", "nope")]),
+        _ => text_response("Turn 2 complete."),
+    })
+    .await?;
+    let parent_opts = json!({"sessionId": "same-sess-handoff"});
+    let mut parent_ctx = lookup_context();
+    let tool1 = g
+        .turn_with_options(&parent_ctx, "toolUse", parent_opts.clone())
+        .await?;
+    answer_tool(
+        &mut parent_ctx,
+        tool1,
+        "lookup",
+        &json!({"key": "xyz"}),
+        "First record",
+    )?;
+    let turn1_done = g
+        .turn_with_options(&parent_ctx, "stop", parent_opts.clone())
+        .await?;
+    parent_ctx["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(turn1_done);
+    let tip1_ctx = parent_ctx.clone();
+
+    // Parent begins Turn 2 (capturing StopSnapshot at T1) and parks on call-b.
+    parent_ctx["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "user", "content": "Check second record."}));
+    let tool2 = g
+        .turn_with_options(&parent_ctx, "toolUse", parent_opts.clone())
+        .await?;
+
+    // Same-session toolChoice=none handoff at T1 warm-forks from StopSnapshot.
+    let mut handoff_ctx = tip1_ctx.clone();
+    handoff_ctx["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "user", "content": HANDOFF}));
+    let handoff = g
+        .turn_with_options(
+            &handoff_ctx,
+            "stop",
+            json!({"sessionId": "same-sess-handoff", "toolChoice": "none"}),
+        )
+        .await?;
+    assert_eq!(
+        handoff["content"][0]["text"],
+        "Warm-forked same-session handoff."
+    );
+
+    // Tool attempts on a StopSnapshot-cloned same-session handoff are blocked.
+    let mut blocked_ctx = tip1_ctx;
+    blocked_ctx["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "user", "content": "Attempt tool in handoff."}));
+    let blocked = g
+        .turn_with_options(
+            &blocked_ctx,
+            "error",
+            json!({"sessionId": "same-sess-handoff", "toolChoice": "none"}),
+        )
+        .await?;
+    assert_eq!(blocked["content"], json!([]), "disabled tool reached omp");
+    assert!(
+        blocked["errorMessage"]
+            .as_str()
+            .is_some_and(|m| m.contains("toolChoice=none")),
+        "{blocked}"
+    );
+
+    // Parent answers its parked call-b and completes Turn 2 undisturbed.
+    answer_tool(
+        &mut parent_ctx,
+        tool2,
+        "lookup",
+        &json!({"key": "abc"}),
+        "Second record",
+    )?;
+    let turn2_done = g
+        .turn_with_options(&parent_ctx, "stop", parent_opts)
+        .await?;
+    assert_eq!(turn2_done["content"][0]["text"], "Turn 2 complete.");
+
+    let reqs = g.finish();
+    assert_eq!(reqs.len(), 6);
+    let cascade = reqs[0]["labels"]["cascade_id"].as_str().unwrap();
+    let gemini_session = reqs[0]["sessionId"].as_str().unwrap();
+    for (i, req) in reqs.iter().enumerate() {
+        assert_eq!(req["labels"]["cascade_id"], cascade, "req {i} cascade_id");
+        assert_eq!(req["sessionId"], gemini_session, "req {i} sessionId");
+        assert!(
+            client_declarations(req).any(|d| d["name"] == "mcp_ide-tools_lookup"),
+            "req {i} dropped full tool menu"
+        );
+    }
+    let handoff_inputs = user_inputs(&reqs[3]);
+    assert_eq!(handoff_inputs.len(), 2);
+    assert_eq!(handoff_inputs[0], "Look up xyz.");
+    assert!(handoff_inputs[1].contains(HANDOFF));
+    assert!(handoff_inputs[1].contains("Respond with text only. Do not call any tools."));
+    assert!(
+        !reqs[3]["contents"]
+            .to_string()
+            .contains("Check second record.")
+    );
+    assert_eq!(
+        batch_response(&reqs[5], "call-b", "mcp_ide-tools_lookup"),
+        &json!({"output": "Second record"})
+    );
+    assert!(!reqs[5]["contents"].to_string().contains(HANDOFF));
+
+    // Part B: Sandboxed with state-dir; cross-process handoff (both same-session
+    // and branching session) warm-clones T1 while parent still holds Lease(full_key).
+    let state = tempfile::tempdir()?;
+    let state_args = || vec!["--state-dir".into(), state.path().into()];
+    let parent = start_with_sandbox(true, state_args(), |n| match n {
+        1 => lookup("call-a", "STOP"),
+        2 => text_response("Persisted turn 1."),
+        3 => finished("STOP", &[keyed_lookup("call-b", "abc")]),
+        _ => text_response("Persisted turn 2."),
+    })
+    .await?;
+    let locked_opts = json!({"sessionId": "locked-handoff"});
+    let mut p_ctx = lookup_context();
+    let pt1 = parent
+        .turn_with_options(&p_ctx, "toolUse", locked_opts.clone())
+        .await?;
+    answer_tool(
+        &mut p_ctx,
+        pt1,
+        "lookup",
+        &json!({"key": "xyz"}),
+        "Saved record",
+    )?;
+    let pd1 = parent
+        .turn_with_options(&p_ctx, "stop", locked_opts.clone())
+        .await?;
+    p_ctx["messages"].as_array_mut().unwrap().push(pd1);
+    let saved_tip = p_ctx.clone();
+    p_ctx["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "user", "content": "Parent turn 2."}));
+    let pt2 = parent
+        .turn_with_options(&p_ctx, "toolUse", locked_opts.clone())
+        .await?;
+
+    let cross = start_with_sandbox(true, state_args(), |n| match n {
+        1 => text_response("Cross-proc same-session handoff."),
+        _ => text_response("Cross-proc branching handoff."),
+    })
+    .await?;
+    let mut cross_ctx = saved_tip;
+    cross_ctx["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "user", "content": HANDOFF}));
+    let same_ans = cross
+        .turn_with_options(
+            &cross_ctx,
+            "stop",
+            json!({"sessionId": "locked-handoff", "toolChoice": "none"}),
+        )
+        .await?;
+    assert_eq!(
+        same_ans["content"][0]["text"],
+        "Cross-proc same-session handoff."
+    );
+    let branch_ans = cross
+        .turn_with_options(
+            &cross_ctx,
+            "stop",
+            json!({"sessionId": "locked-handoff:handoff:1", "toolChoice": "none"}),
+        )
+        .await?;
+    assert_eq!(
+        branch_ans["content"][0]["text"],
+        "Cross-proc branching handoff."
+    );
+    let cross_reqs = cross.finish();
+    assert_eq!(cross_reqs.len(), 2);
+
+    answer_tool(
+        &mut p_ctx,
+        pt2,
+        "lookup",
+        &json!({"key": "abc"}),
+        "Second saved",
+    )?;
+    let pd2 = parent
+        .turn_with_options(&p_ctx, "stop", locked_opts)
+        .await?;
+    assert_eq!(pd2["content"][0]["text"], "Persisted turn 2.");
+    let parent_reqs = parent.finish();
+    let parent_cascade = parent_reqs[0]["labels"]["cascade_id"].as_str().unwrap();
+    let parent_gemini_session = parent_reqs[0]["sessionId"].as_str().unwrap();
+    for (i, req) in cross_reqs.iter().enumerate() {
+        assert_eq!(req["labels"]["cascade_id"], parent_cascade, "cross {i}");
+        assert_eq!(req["sessionId"], parent_gemini_session, "cross {i}");
+        assert!(
+            client_declarations(req).any(|d| d["name"] == "mcp_ide-tools_lookup"),
+            "cross {i} dropped full tool menu"
+        );
+        let inputs = user_inputs(req);
+        assert_eq!(inputs.len(), 2);
+        assert!(inputs[1].contains(HANDOFF));
+        assert!(inputs[1].contains("Respond with text only. Do not call any tools."));
+    }
+
+    // Part C: Unsandboxed fallback (--sandbox=0 without state-dir) falls back
+    // cleanly to a tool-free cold launch without disturbing the parked parent.
+    let unsandboxed = start_with_sandbox(false, vec![], |n| match n {
+        1 => lookup("call-a", "STOP"),
+        2 => text_response("Unsandboxed turn 1."),
+        3 => finished("STOP", &[keyed_lookup("call-b", "abc")]),
+        4 => text_response("Unsandboxed cold handoff."),
+        _ => text_response("Unsandboxed turn 2."),
+    })
+    .await?;
+    let u_opts = json!({"sessionId": "unsandboxed-handoff"});
+    let mut u_ctx = lookup_context();
+    let ut1 = unsandboxed
+        .turn_with_options(&u_ctx, "toolUse", u_opts.clone())
+        .await?;
+    answer_tool(&mut u_ctx, ut1, "lookup", &json!({"key": "xyz"}), "Rec 1")?;
+    let ud1 = unsandboxed
+        .turn_with_options(&u_ctx, "stop", u_opts.clone())
+        .await?;
+    u_ctx["messages"].as_array_mut().unwrap().push(ud1);
+    let u_tip = u_ctx.clone();
+    u_ctx["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "user", "content": "Unsandboxed turn 2."}));
+    let ut2 = unsandboxed
+        .turn_with_options(&u_ctx, "toolUse", u_opts.clone())
+        .await?;
+
+    let mut u_handoff_ctx = u_tip;
+    u_handoff_ctx["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "user", "content": HANDOFF}));
+    let mut u_none = none;
+    u_none["sessionId"] = json!("unsandboxed-handoff");
+    let uh = unsandboxed
+        .turn_with_options(&u_handoff_ctx, "stop", u_none)
+        .await?;
+    assert_eq!(uh["content"][0]["text"], "Unsandboxed cold handoff.");
+
+    answer_tool(&mut u_ctx, ut2, "lookup", &json!({"key": "abc"}), "Rec 2")?;
+    let ud2 = unsandboxed
+        .turn_with_options(&u_ctx, "stop", u_opts)
+        .await?;
+    assert_eq!(ud2["content"][0]["text"], "Unsandboxed turn 2.");
+    let u_reqs = unsandboxed.finish();
+    assert_eq!(u_reqs.len(), 5);
+    check_cold(&u_reqs[1], &u_reqs[3], &["Look up xyz.", "Rec 1", HANDOFF]);
+    assert!(
+        u_reqs[3]["tools"].is_null() || client_declarations(&u_reqs[3]).next().is_none(),
+        "unsandboxed cold handoff should not expose tools"
+    );
+    assert_eq!(
+        u_reqs[4]["labels"]["cascade_id"],
+        u_reqs[0]["labels"]["cascade_id"]
+    );
     Ok(())
 }
 

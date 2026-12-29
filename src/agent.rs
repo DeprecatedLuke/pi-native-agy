@@ -111,11 +111,26 @@ impl State {
             .is_some_and(|p| p.client_name == "yield")
     }
 
+    pub fn prefix_len(&self) -> usize {
+        self.prefix.len()
+    }
+
     pub fn same_completion(&self, other: &Self) -> bool {
         !self.parked()
             && !other.parked()
             && self.prefix == other.prefix
             && self.results == other.results
+    }
+
+    pub fn tip(&self, session: &str) -> Option<Tip> {
+        Some(Tip {
+            session: session.to_owned(),
+            prefix: self.prefix.clone(),
+            results: self.results.clone(),
+            turn_media: self.turn_media.clone(),
+            result_media: self.result_media.clone(),
+            confirmed_step: self.confirmed_step?,
+        })
     }
 
     fn answer(&mut self, id: String, call: Call, output: Value) -> Result<()> {
@@ -199,6 +214,31 @@ impl State {
             }
             None => reply.is_null(),
         }
+    }
+
+    // Warm forks clone a completed stop tip and replay only the unseen suffix
+    // via prompt::prompts. Unlike direct worker resume, the suffix may include
+    // intermediate model/tool turns (e.g. mid-turn /btw while main is streaming
+    // or parked on toolUse, or a follow-up whose saved history dropped tools).
+    fn accepts_fork(
+        &self,
+        history: &[Fingerprint],
+        entries: &[Value],
+        defused: bool,
+        results: &[ResultStamp],
+        turn_media: &HashMap<usize, MediaShape>,
+    ) -> bool {
+        if self.parked() {
+            return false;
+        }
+        if !self.matches_prefix(history, entries, defused, results, turn_media) {
+            return false;
+        }
+        let tail = &entries[self.prefix.len()..];
+        !tail.is_empty()
+            && !tail[0]["parts"]
+                .as_array()
+                .is_some_and(|parts| parts.iter().any(|p| p.get("functionResponse").is_some()))
     }
 }
 
@@ -760,6 +800,174 @@ impl Worker {
     }
 }
 
+async fn spawn_cloned(
+    pool: &Pool,
+    candidate: crate::checkpoint::CloneSource,
+    tools: &[tools::Tool],
+    instructions: &str,
+    model: &str,
+    effort: &str,
+) -> Option<Worker> {
+    let tip = candidate.tip.clone();
+    let dir = tokio::task::spawn_blocking(move || {
+        crate::checkpoint::clone_to_scratch(&candidate.source, &candidate.tip)
+    })
+    .await
+    .ok()?
+    .ok()?;
+    let session = tip.session.clone();
+    let state = State::from(tip);
+    let mut w = Worker::spawn(pool, Some(tools), instructions.to_owned(), dir, None).ok()?;
+    w.session = session;
+    w.state = state;
+    // Never retry a generation, only a failed load before prompting.
+    timeout(Duration::from_secs(60), w.configure(model, effort))
+        .await
+        .ok()?
+        .ok()?;
+    Some(w)
+}
+
+enum ForkCandidate {
+    Pool(Box<crate::checkpoint::CloneSource>),
+    Disk(std::path::PathBuf, usize),
+}
+
+impl ForkCandidate {
+    fn prefix_len(&self) -> usize {
+        match self {
+            Self::Pool(c) => c.tip.prefix.len(),
+            Self::Disk(_, len) => *len,
+        }
+    }
+
+    fn tier_rank(&self) -> u8 {
+        match self {
+            Self::Pool(c) if c.is_live() => 2,
+            Self::Pool(_) => 1,
+            Self::Disk(_, _) => 0,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_clone_fork(
+    pool: &Pool,
+    fork_key: Fingerprint,
+    tools: &[tools::Tool],
+    instructions: &str,
+    model: &str,
+    effort: &str,
+    entries: &[Value],
+    min_prefix: usize,
+    accepts: &(impl Fn(&State) -> bool + Sync),
+) -> Option<Worker> {
+    if !pool.sandboxed() {
+        return None;
+    }
+    let matches = |state: &State| state.prefix_len() >= min_prefix && accepts(state);
+    let pool_candidates = pool.clone_sources(fork_key, matches);
+    // If a live/snapshot pool candidate already covers every model turn in the
+    // transcript (user-only tail), no disk checkpoint can have a longer prefix;
+    // defer scanning disk unless every pool candidate fails.
+    let exact_in_pool = pool_candidates.first().is_some_and(|c| {
+        entries[c.tip.prefix.len()..]
+            .iter()
+            .all(|e| e["role"] == "user")
+    });
+    let mut candidates: Vec<ForkCandidate> = pool_candidates
+        .into_iter()
+        .map(|c| ForkCandidate::Pool(Box::new(c)))
+        .collect();
+    let mut scanned_disk = false;
+    if !exact_in_pool && let Some(store) = &pool.store {
+        scanned_disk = true;
+        for (dir, tip) in store.list_forks(fork_key).await {
+            let len = tip.prefix.len();
+            if matches(&State::from(tip)) {
+                candidates.push(ForkCandidate::Disk(dir, len));
+            }
+        }
+    }
+    candidates.sort_by_key(|c| std::cmp::Reverse((c.prefix_len(), c.tier_rank())));
+
+    for candidate in candidates {
+        match candidate {
+            ForkCandidate::Pool(source) => {
+                let was_live = source.is_live();
+                let live_len = source.tip.prefix.len();
+                if let Some(w) =
+                    spawn_cloned(pool, *source, tools, instructions, model, effort).await
+                {
+                    return Some(w);
+                }
+                // If a live idle worker concurrently began its next turn, retry
+                // once from the Tier 2 stop snapshot it captured before advancing.
+                if was_live {
+                    for snap in
+                        pool.clone_snapshots(fork_key, |s| s.prefix_len() >= live_len && matches(s))
+                    {
+                        if let Some(w) =
+                            spawn_cloned(pool, snap, tools, instructions, model, effort).await
+                        {
+                            return Some(w);
+                        }
+                    }
+                }
+            }
+            ForkCandidate::Disk(dir, _) => {
+                let Some(store) = &pool.store else { continue };
+                let Some((scratch, restored_tip)) = store.restore_fork(dir, fork_key).await else {
+                    continue;
+                };
+                let session = restored_tip.session.clone();
+                let restored_state = State::from(restored_tip);
+                if !matches(&restored_state) {
+                    continue;
+                }
+                let Ok(mut w) =
+                    Worker::spawn(pool, Some(tools), instructions.to_owned(), scratch, None)
+                else {
+                    continue;
+                };
+                w.session = session;
+                w.state = restored_state;
+                if let Ok(Ok(())) =
+                    timeout(Duration::from_secs(60), w.configure(model, effort)).await
+                {
+                    return Some(w);
+                }
+            }
+        }
+    }
+    if !scanned_disk && let Some(store) = &pool.store {
+        for (dir, tip) in store.list_forks(fork_key).await {
+            if !matches(&State::from(tip)) {
+                continue;
+            }
+            let Some((scratch, restored_tip)) = store.restore_fork(dir, fork_key).await else {
+                continue;
+            };
+            let session = restored_tip.session.clone();
+            let restored_state = State::from(restored_tip);
+            if !matches(&restored_state) {
+                continue;
+            }
+            let Ok(mut w) =
+                Worker::spawn(pool, Some(tools), instructions.to_owned(), scratch, None)
+            else {
+                continue;
+            };
+            w.session = session;
+            w.state = restored_state;
+            if let Ok(Ok(())) = timeout(Duration::from_secs(60), w.configure(model, effort)).await {
+                return Some(w);
+            }
+        }
+    }
+    None
+}
+
 pub async fn run(
     pool: &Pool,
     session: &str,
@@ -808,6 +1016,9 @@ pub async fn run(
         prompt::digest(&(owner, model, &input.effort, &instructions, menu))
     };
     let mut key = identity(session, &tools)?;
+    let fork_identity =
+        |menu: &[tools::Tool]| prompt::digest(&(model, &input.effort, &instructions, menu));
+    let mut fork_key = fork_identity(&tools)?;
     // A named choice temporarily hides the other tools. Permit only the
     // original full inventory to resume it, never a remapped alias.
     let mut automatic = None;
@@ -826,18 +1037,34 @@ pub async fn run(
             &input.turn_media,
         )
     };
+    let accepts_fork = |state: &State| {
+        state.accepts_fork(
+            &history,
+            entries,
+            input.markup_defused,
+            &input.results,
+            &input.turn_media,
+        )
+    };
     let store = pool.store.as_ref().filter(|_| is_scoped_session(session));
     // A handoff is a text-only turn over a completed conversation. Keeping
     // its existing MCP menu preserves the warm prefix. Enforce "none" at
     // park() before granting permission or publishing any tool to omp.
     let full = text_only.then(|| tools::bridge(declarations));
-    let handoff = if let Some(menu) = &full
+    let full_keys = if let Some(menu) = &full
+        && !menu.is_empty()
+    {
+        Some((identity(session, menu)?, fork_identity(menu)?))
+    } else {
+        None
+    };
+    let handoff = if let Some((full_key, full_fork_key)) = full_keys
         && !session.is_empty()
     {
-        let full_key = identity(session, menu)?;
         pool.take(full_key, |w| !w.state.parked() && accepts(&w.state))
             .inspect(|_| {
                 key = full_key;
+                fork_key = full_fork_key;
             })
     } else {
         None
@@ -846,41 +1073,11 @@ pub async fn run(
         w
     } else {
         let mut loaded = None;
-        // The owner is the host's main session, never a shared cache key.
-        // A fork gets a fresh ACP identity and bridge, not the parent's
-        // permission channel or its in-flight generation.
-        let parent = session.split_once(":side:").map_or(session, |(id, _)| id);
-        let menu = full.as_deref().unwrap_or(&tools);
-        if !parent.is_empty()
-            && let Some(point) = pool.branches.get(identity(parent, menu)?)
-        {
-            let state = State::from(point.tip.clone());
-            if state.matches_prefix(
-                &history,
-                entries,
-                input.markup_defused,
-                &input.results,
-                &input.turn_media,
-            ) && let Ok(mut w) = point
-                .fork(pool, menu, &instructions, model, &input.effort)
-                .await
-            {
-                if point.parked {
-                    hint.push_str("\nThe fork closed the pending tool locally. Use the client-supplied result above, not the fork's cancellation notice.");
-                }
-                key = identity(session, menu)?;
-                w.state = state;
-                loaded = Some(w);
-            }
-        }
-        // A text-only branch may have restored the full menu. Acquire the
-        // matching lease, not one for the empty cold-start inventory.
-        let lease = match store {
+        let mut lease = match store {
             Some(store) => store.acquire(key).await,
             None => None,
         };
-        if loaded.is_none()
-            && let Some(lease) = &lease
+        if let Some(lease) = &lease
             && let Some((dir, tip)) = lease.load().await
         {
             let session_id = tip.session.clone();
@@ -896,6 +1093,113 @@ pub async fn run(
                     loaded = Some(w);
                 }
             }
+        }
+        // The owner is the host's main session, never a shared cache key.
+        // A fork gets a fresh ACP identity and bridge, not the parent's
+        // permission channel or its in-flight generation.
+        let parent = session.split_once(":side:").map_or(session, |(id, _)| id);
+        let branch_menu = full.as_deref().unwrap_or(&tools);
+        let branch_candidate = if loaded.is_none()
+            && !parent.is_empty()
+            && let Some(point) = pool.branches.get(identity(parent, branch_menu)?)
+        {
+            let state = State::from(point.tip.clone());
+            if state.matches_prefix(
+                &history,
+                entries,
+                input.markup_defused,
+                &input.results,
+                &input.turn_media,
+            ) {
+                Some((point, state))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let branch_tail_has_result = branch_candidate.as_ref().is_some_and(|(p, _)| {
+            entries.get(p.tip.prefix.len()).is_some_and(|e| {
+                e["parts"].as_array().is_some_and(|parts| {
+                    parts.iter().any(|part| {
+                        part.get("functionResponse").is_some_and(|fr| {
+                            fr["response"]["error"] != "Tool execution interrupted"
+                        })
+                    })
+                })
+            })
+        });
+        // When a parked branch has no client-supplied tool result in the tail
+        // (e.g. /btw while main is still executing the tool), prefer a sandboxed
+        // StopSnapshot clone (same cascade_id + sessionId, delta tail) over session/fork.
+        let min_clone_prefix = branch_candidate.as_ref().map_or(0, |(p, _)| {
+            if p.parked && !branch_tail_has_result {
+                0
+            } else {
+                p.tip.prefix.len()
+            }
+        });
+        if loaded.is_none() && pool.sandboxed() {
+            if let Some((full_key, full_fork_key)) = full_keys
+                && let Some(full) = &full
+                && let Some(w) = try_clone_fork(
+                    pool,
+                    full_fork_key,
+                    full,
+                    &instructions,
+                    model,
+                    &input.effort,
+                    entries,
+                    min_clone_prefix,
+                    &accepts_fork,
+                )
+                .await
+            {
+                key = full_key;
+                fork_key = full_fork_key;
+                lease = None;
+                loaded = Some(w);
+            }
+            if loaded.is_none() {
+                loaded = try_clone_fork(
+                    pool,
+                    fork_key,
+                    &tools,
+                    &instructions,
+                    model,
+                    &input.effort,
+                    entries,
+                    min_clone_prefix,
+                    &accepts_fork,
+                )
+                .await;
+            }
+        }
+        if loaded.is_none()
+            && let Some((point, state)) = branch_candidate
+            && let Ok(mut w) = point
+                .fork(pool, branch_menu, &instructions, model, &input.effort)
+                .await
+        {
+            if point.parked {
+                if branch_tail_has_result {
+                    hint.push_str("\nThe fork closed the pending tool locally. Use the client-supplied result above, not the fork's cancellation notice.");
+                } else {
+                    hint.push_str("\nThe fork closed the pending tool locally. Answer the user's question directly without waiting for that tool.");
+                }
+            }
+            let next_key = identity(session, branch_menu)?;
+            if next_key != key {
+                key = next_key;
+                fork_key = fork_identity(branch_menu)?;
+                lease = if !text_only && let Some(store) = store {
+                    store.acquire(key).await
+                } else {
+                    None
+                };
+            }
+            w.state = state;
+            loaded = Some(w);
         }
         let mut worker = if let Some(w) = loaded {
             w
@@ -949,6 +1253,25 @@ pub async fn run(
     if retained_prefix > 0 {
         worker.state.prefix[retained_prefix - 1] = history[retained_prefix - 1];
     }
+    // Capture a Tier 2 immutable stop snapshot before this worker advances past
+    // its last completed stop tip so concurrent forks can still warm-clone while
+    // the parent is busy or parked on toolUse.
+    if pool.sandboxed()
+        && !resumed
+        && !worker.state.parked()
+        && let (Some(source), Some(tip)) = (Source::of(&worker), worker.state.tip(&worker.session))
+    {
+        let snapshot_key = fork_key;
+        if let Ok(Ok(snapshot)) = tokio::task::spawn_blocking(move || {
+            crate::checkpoint::StopSnapshot::capture(snapshot_key, &source, tip)
+        })
+        .await
+        {
+            let snapshot = std::sync::Arc::new(snapshot);
+            pool.register_snapshot(&snapshot);
+            worker.stop_snapshot = Some(snapshot);
+        }
+    }
     worker
         .state
         .prefix
@@ -984,6 +1307,9 @@ pub async fn run(
     {
         worker.state.prefix.push(id);
         let parked = worker.state.parked();
+        if !parked && turn.message["stopReason"] == "stop" {
+            worker.stop_snapshot = None;
+        }
         if is_scoped_session(session)
             && (parked
                 || (turn.message["stopReason"] == "stop" && worker.state.confirmed_step.is_some()))
@@ -998,7 +1324,7 @@ pub async fn run(
                 confirmed_step: worker.state.confirmed_step.unwrap_or_default(),
             };
             if !parked && let Some(lease) = &worker.lease {
-                lease.save(source.clone(), tip.clone()).await;
+                lease.save(source.clone(), fork_key, tip.clone()).await;
             }
             let ttl = if parked {
                 crate::acp::PARKED_TTL
@@ -1007,7 +1333,7 @@ pub async fn run(
             };
             pool.branches.remember(key, source, tip, parked, ttl).await;
         }
-        pool.put(key, worker, is_scoped_session(session));
+        pool.put(key, fork_key, worker, is_scoped_session(session));
     }
     Ok(())
 }
@@ -1178,6 +1504,114 @@ mod tests {
         let legacy_tip: crate::checkpoint::Tip = serde_json::from_value(legacy)?;
         assert!(legacy_tip.turn_media.is_empty());
         assert!(legacy_tip.result_media.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn accepts_fork_allows_delta_model_and_tool_tails_while_accepts_stays_strict() -> Result<()> {
+        let base_messages = json!([
+            {"role": "user", "content": "Look up xyz."},
+            {"role": "assistant", "content": [
+                {"type": "toolCall", "id": "c1", "name": "lookup", "arguments": {"key": "xyz"}}
+            ]},
+            {"role": "toolResult", "toolCallId": "c1", "toolName": "lookup",
+             "content": [{"type": "text", "text": "Record 173"}]},
+            {"role": "assistant", "content": [{"type": "text", "text": "Turn 1 complete."}]}
+        ]);
+        let (base_input, base_hist) = build_input(base_messages.clone())?;
+        let completed = State {
+            prefix: base_hist,
+            results: base_input.results.iter().map(|r| r.digest).collect(),
+            turn_media: base_input.turn_media,
+            confirmed_step: Some(15),
+            ..State::default()
+        };
+
+        let eval = |state: &State, messages: Value| -> Result<(bool, bool)> {
+            let (next, hist) = build_input(messages)?;
+            let entries = next.body["contents"].as_array().unwrap();
+            let direct = state.accepts(
+                &hist,
+                entries,
+                next.markup_defused,
+                &next.results,
+                &next.turn_media,
+            );
+            let fork = state.accepts_fork(
+                &hist,
+                entries,
+                next.markup_defused,
+                &next.results,
+                &next.turn_media,
+            );
+            Ok((direct, fork))
+        };
+
+        // 1. Mid-turn /btw while main is streaming partial assistant text.
+        let mut streaming = base_messages.clone();
+        streaming.as_array_mut().unwrap().extend([
+            json!({"role": "user", "content": "Turn 2 prompt."}),
+            json!({"role": "assistant", "content": [{"type": "text", "text": "Working on it..."}]}),
+            json!({"role": "developer", "content": "Side-channel reminder."}),
+            json!({"role": "user", "content": "Quick /btw question?"}),
+        ]);
+        assert_eq!(eval(&completed, streaming)?, (false, true));
+
+        // 2. Mid-turn /btw while main is parked on an unanswered tool call.
+        let mut parked_tool = base_messages.clone();
+        parked_tool.as_array_mut().unwrap().extend([
+            json!({"role": "user", "content": "Check second record."}),
+            json!({"role": "assistant", "content": [
+                {"type": "toolCall", "id": "c2", "name": "lookup", "arguments": {"key": "abc"}}
+            ]}),
+            json!({"role": "developer", "content": "Side-channel reminder."}),
+            json!({"role": "user", "content": "What was xyz?"}),
+        ]);
+        assert_eq!(eval(&completed, parked_tool)?, (false, true));
+
+        // 3. Normal /btw follow-up whose Turn 1 answer appears in tail as assistant text.
+        let mut followup = base_messages.clone();
+        followup.as_array_mut().unwrap().extend([
+            json!({"role": "developer", "content": "Side-channel reminder."}),
+            json!({"role": "user", "content": "First /btw question?"}),
+            json!({"role": "assistant", "content": [{"type": "text", "text": "First /btw answer."}]}),
+            json!({"role": "user", "content": "Follow-up /btw question?"}),
+        ]);
+        assert_eq!(eval(&completed, followup)?, (false, true));
+
+        // 4. Rejects empty tail or diverged prefix.
+        assert!(!eval(&completed, base_messages.clone())?.1);
+        let mut diverged = base_messages;
+        diverged[0] = json!({"role": "user", "content": "Different Turn 1."});
+        diverged
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role": "user", "content": "Side?"}));
+        assert!(!eval(&completed, diverged)?.1);
+
+        // 5. Rejects tail starting directly with a functionResponse (unfinished tool call at tip).
+        let call_tip_messages = json!([
+            {"role": "user", "content": "Look up xyz."},
+            {"role": "assistant", "content": [
+                {"type": "toolCall", "id": "c1", "name": "lookup", "arguments": {"key": "xyz"}}
+            ]},
+            {"role": "toolResult", "toolCallId": "c1", "toolName": "lookup",
+             "content": [{"type": "text", "text": "Record 173"}]}
+        ]);
+        let (call_input, call_hist) = build_input(call_tip_messages)?;
+        let call_only = State {
+            prefix: call_hist[..2].to_vec(),
+            confirmed_step: Some(15),
+            ..State::default()
+        };
+        let entries = call_input.body["contents"].as_array().unwrap();
+        assert!(!call_only.accepts_fork(
+            &call_hist,
+            entries,
+            call_input.markup_defused,
+            &call_input.results,
+            &call_input.turn_media,
+        ));
         Ok(())
     }
 }
