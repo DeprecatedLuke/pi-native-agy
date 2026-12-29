@@ -49,6 +49,7 @@ struct Pending {
     client_name: String,
     tool: Announcement,
     hold: Hold,
+    has_siblings: bool,
 }
 
 // agy lets a model repeat an invalid call without limit, one generation each.
@@ -87,6 +88,10 @@ impl From<Tip> for State {
 impl State {
     pub fn parked(&self) -> bool {
         self.pending.is_some()
+    }
+
+    pub fn has_siblings(&self) -> bool {
+        !self.announced.is_empty() || self.pending.as_ref().is_some_and(|p| p.has_siblings)
     }
 
     pub fn can_expand(&self, key: Fingerprint) -> bool {
@@ -490,6 +495,66 @@ impl Worker {
         .ok()?
     }
 
+    // Check whether the planner step that produced the currently parked tool
+    // call has unpublished sibling calls still queued in agy or announced over
+    // ACP. Fail closed if the transcript cannot be read cleanly.
+    async fn has_unpublished_siblings(&self) -> bool {
+        if !self.state.announced.is_empty() {
+            return true;
+        }
+        let Some(root) = self.profile.clone() else {
+            return false;
+        };
+        let Ok(path) = attempts::path(&self.session) else {
+            return true;
+        };
+        let sandboxed = self.sandboxed;
+        tokio::task::spawn_blocking(move || {
+            use std::io::{Read, Seek, SeekFrom};
+            for attempt in 0..4 {
+                if attempt > 0 {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let Some(mut file) = crate::sandbox::open_profile_file(&root, &path, sandboxed)
+                else {
+                    continue;
+                };
+                let Ok(meta) = file.metadata() else {
+                    continue;
+                };
+                let start = meta.len().saturating_sub(128 * 1024);
+                if file.seek(SeekFrom::Start(start)).is_err() {
+                    continue;
+                }
+                let mut tail = Vec::new();
+                if file.take(128 * 1024).read_to_end(&mut tail).is_err() {
+                    continue;
+                }
+                let mut completed = 0usize;
+                for line in tail.rsplit(|b| *b == b'\n').filter(|s| !s.is_empty()) {
+                    let Ok(entry) = serde_json::from_slice::<Value>(line) else {
+                        return true;
+                    };
+                    if entry["status"] != "DONE" {
+                        continue;
+                    }
+                    match entry["type"].as_str() {
+                        Some("GENERIC") => completed += 1,
+                        Some("PLANNER_RESPONSE") => {
+                            return entry["tool_calls"]
+                                .as_array()
+                                .is_none_or(|calls| calls.len() > completed + 1);
+                        }
+                        _ => break,
+                    }
+                }
+            }
+            true
+        })
+        .await
+        .unwrap_or(true)
+    }
+
     fn announce(&mut self, update: &Value) -> Result<()> {
         if let Some(name) = update["name"].as_str().and_then(mcp::client_tool) {
             let id = update["toolCallId"]
@@ -596,11 +661,13 @@ impl Worker {
         turn.message["usage"] = turn.usage.snapshot(turn.price);
         turn.publish(json!({"type":"toolCall","id":id,"name":name,"arguments":arguments}))
             .await?;
+        let has_siblings = self.has_unpublished_siblings().await;
         self.state.pending = Some(Pending {
             client_id: id,
             client_name: name,
             tool: announcement,
             hold,
+            has_siblings,
         });
         turn.message["stopReason"] = json!("toolUse");
         Ok(true)
@@ -827,17 +894,26 @@ pub async fn run(
         )
     };
     let store = pool.store.as_ref().filter(|_| is_scoped_session(session));
-    // A handoff is a text-only turn over a completed conversation. Keeping
-    // its existing MCP menu preserves the warm prefix. Enforce "none" at
-    // park() before granting permission or publishing any tool to omp.
+    // A handoff is a text-only turn over a completed or parked conversation
+    // with no unpublished sibling calls. Keeping its existing MCP menu
+    // preserves the warm prefix. Enforce "none" at park() before granting
+    // permission or publishing any tool to omp.
     let full = text_only.then(|| tools::bridge(declarations));
-    let handoff = if let Some(menu) = &full
-        && !session.is_empty()
-    {
-        let full_key = identity(session, menu)?;
+    let full_key = match &full {
+        Some(menu) if !session.is_empty() => Some(identity(session, menu)?),
+        _ => None,
+    };
+    let mut full_handoff = false;
+    let handoff = if let Some(full_key) = full_key {
         pool.take(full_key, |w| !w.state.parked() && accepts(&w.state))
+            .or_else(|| {
+                pool.take(full_key, |w| {
+                    w.state.parked() && !w.state.has_siblings() && accepts(&w.state)
+                })
+            })
             .inspect(|_| {
                 key = full_key;
+                full_handoff = true;
             })
     } else {
         None
@@ -845,40 +921,80 @@ pub async fn run(
     let mut worker = if let Some(w) = handoff.or_else(|| pool.take(key, |w| accepts(&w.state))) {
         w
     } else {
+        let mut lease = None;
         let mut loaded = None;
+        // If a scoped full_key conversation was evicted to disk (or its live
+        // worker did not match), restore its matching checkpoint with the full
+        // tool menu so text-only handoffs stay warm without clobbering the
+        // durable tip if the handoff is omitted or cancelled.
+        if let Some(full_key) = full_key
+            && let Some(full) = &full
+            && let Some(store) = store
+            && store
+                .peek_key(full_key)
+                .await
+                .is_some_and(|tip| accepts(&State::from(tip)))
+            && let Some((dir, tip, restored_lease)) = store.restore_key(full_key).await
+        {
+            let tip_session = tip.session.clone();
+            let state = State::from(tip);
+            if accepts(&state)
+                && let Ok(mut w) = Worker::spawn(pool, Some(full), instructions.clone(), dir, None)
+            {
+                w.session = tip_session;
+                w.state = state;
+                // Never retry a generation, only a failed load before prompting.
+                if let Ok(Ok(())) =
+                    timeout(Duration::from_secs(60), w.configure(model, &input.effort)).await
+                {
+                    key = full_key;
+                    full_handoff = true;
+                    lease = restored_lease;
+                    loaded = Some(w);
+                }
+            }
+        }
         // The owner is the host's main session, never a shared cache key.
         // A fork gets a fresh ACP identity and bridge, not the parent's
         // permission channel or its in-flight generation.
-        let parent = session.split_once(":side:").map_or(session, |(id, _)| id);
-        let menu = full.as_deref().unwrap_or(&tools);
-        if !parent.is_empty()
-            && let Some(point) = pool.branches.get(identity(parent, menu)?)
-        {
-            let state = State::from(point.tip.clone());
-            if state.matches_prefix(
-                &history,
-                entries,
-                input.markup_defused,
-                &input.results,
-                &input.turn_media,
-            ) && let Ok(mut w) = point
-                .fork(pool, menu, &instructions, model, &input.effort)
-                .await
+        if loaded.is_none() {
+            let parent = session.split_once(":side:").map_or(session, |(id, _)| id);
+            let menu = full.as_deref().unwrap_or(&tools);
+            if !parent.is_empty()
+                && let Some(point) = pool.branches.get(identity(parent, menu)?)
             {
-                if point.parked {
-                    hint.push_str("\nThe fork closed the pending tool locally. Use the client-supplied result above, not the fork's cancellation notice.");
+                let state = State::from(point.tip.clone());
+                if state.matches_prefix(
+                    &history,
+                    entries,
+                    input.markup_defused,
+                    &input.results,
+                    &input.turn_media,
+                ) && let Ok(mut w) = point
+                    .fork(pool, menu, &instructions, model, &input.effort)
+                    .await
+                {
+                    if point.parked {
+                        hint.push_str("\nThe fork closed the pending tool locally. Use the client-supplied result above, not the fork's cancellation notice.");
+                    }
+                    key = identity(session, menu)?;
+                    if full.is_some() {
+                        full_handoff = true;
+                    }
+                    w.state = state;
+                    loaded = Some(w);
                 }
-                key = identity(session, menu)?;
-                w.state = state;
-                loaded = Some(w);
             }
         }
         // A text-only branch may have restored the full menu. Acquire the
-        // matching lease, not one for the empty cold-start inventory.
-        let lease = match store {
-            Some(store) => store.acquire(key).await,
-            None => None,
-        };
+        // matching lease only when not already restored as a non-clobbering
+        // full-menu handoff.
+        if !full_handoff {
+            lease = match store {
+                Some(store) => store.acquire(key).await,
+                None => None,
+            };
+        }
         if loaded.is_none()
             && let Some(lease) = &lease
             && let Some((dir, tip)) = lease.load().await
@@ -910,11 +1026,39 @@ pub async fn run(
         worker
     };
     if worker.state.can_expand(key) {
+        let expanded = if full_handoff {
+            full.as_deref().unwrap_or(&tools)
+        } else {
+            &tools
+        };
         let bridge = worker.bridge.as_mut().context("Missing MCP bridge")?;
-        bridge.expand(&tools).await?;
-        if let Some(store) = store {
+        bridge.expand(expanded).await?;
+        if let Some(store) = store
+            && (!full_handoff || !store.is_isolated())
+        {
             worker.lease = store.acquire(key).await;
         }
+    }
+    if full_handoff {
+        // Drop an inherited write lease only when the worker owns an isolated
+        // scratch copy so a text-only handoff never overwrites or blocks
+        // recovery of the durable full_key checkpoint. In real unsandboxed
+        // host-profile mode, keep or acquire the exclusive lease for `key` so
+        // no concurrent engine can race on the shared profile DB.
+        if let Some(store) = store {
+            if store.is_isolated() || worker.profile.as_deref() == Some(worker.dir.path()) {
+                worker.lease = None;
+            } else if worker.lease.is_none() {
+                worker.lease = store.acquire(key).await;
+            }
+        } else {
+            worker.lease = None;
+        }
+    } else if !text_only
+        && worker.lease.is_none()
+        && let Some(store) = store
+    {
+        worker.lease = store.acquire(key).await;
     }
     if text_only && worker.bridge.as_ref().is_some_and(|b| !b.routes.is_empty()) {
         hint.push_str("\nRespond with text only. Do not call any tools.");
@@ -928,12 +1072,23 @@ pub async fn run(
         let output = prompt::mcp_reply(reply, worker.dir.path())?;
         let call = worker.obtain_call(&pending.tool, pending.hold).await?;
         let steer = if output.is_some() { &tail[1..] } else { tail };
+        let steer_hint = if text_only { hint.as_str() } else { "" };
         if !steer.is_empty() {
-            for blocks in prompt::prompts(steer, "")? {
+            for blocks in prompt::prompts(steer, steer_hint)? {
                 timeout(Duration::from_secs(15), worker.steer(blocks, turn))
                     .await
                     .context("agy steering timed out")??;
             }
+        } else if !steer_hint.is_empty() {
+            timeout(
+                Duration::from_secs(15),
+                worker.steer(
+                    vec![json!({"type":"text","text":steer_hint.trim_start()})],
+                    turn,
+                ),
+            )
+            .await
+            .context("agy steering timed out")??;
         }
         let output = output.unwrap_or_else(|| json!({
                 "content":[{"type":"text","text":format!("Full tool result supplied separately in the client input, id={}.",pending.client_id)}],
@@ -997,7 +1152,10 @@ pub async fn run(
                 result_media: worker.state.result_media.clone(),
                 confirmed_step: worker.state.confirmed_step.unwrap_or_default(),
             };
-            if !parked && let Some(lease) = &worker.lease {
+            if !parked
+                && !full_handoff
+                && let Some(lease) = &worker.lease
+            {
                 lease.save(source.clone(), tip.clone()).await;
             }
             let ttl = if parked {

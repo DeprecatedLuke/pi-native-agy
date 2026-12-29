@@ -129,6 +129,16 @@ impl Store {
         Ok(dir)
     }
 
+    fn global_lock_shared(&self) -> Result<File> {
+        let dir = File::open(&self.root)?;
+        dir.lock_shared()?;
+        Ok(dir)
+    }
+
+    pub fn is_isolated(&self) -> bool {
+        self.sandboxed || self.fixture
+    }
+
     fn expired(&self, path: &Path) -> bool {
         path.symlink_metadata()
             .and_then(|m| m.modified())
@@ -141,6 +151,10 @@ impl Store {
     // workers own their directory until the child and its last save are gone.
     fn prune(&self, current: Option<&Path>) -> Result<()> {
         let _gate = self.global_lock()?;
+        self.prune_locked(current)
+    }
+
+    fn prune_locked(&self, current: Option<&Path>) -> Result<()> {
         let mut entries = Vec::new();
         let mut total = 0u64;
         for entry in fs::read_dir(&self.root)? {
@@ -187,16 +201,22 @@ impl Store {
         Ok(())
     }
 
-    pub async fn acquire(&self, key: Fingerprint) -> Option<Arc<Lease>> {
-        let store = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let identity = digest(&(key, store.sandboxed, store.fixture)).ok()?;
-            let dir = store.root.join(
+    fn key_dir(&self, key: Fingerprint) -> Option<PathBuf> {
+        let identity = digest(&(key, self.sandboxed, self.fixture)).ok()?;
+        Some(
+            self.root.join(
                 identity
                     .iter()
                     .map(|b| format!("{b:02x}"))
                     .collect::<String>(),
-            );
+            ),
+        )
+    }
+
+    pub async fn acquire(&self, key: Fingerprint) -> Option<Arc<Lease>> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let dir = store.key_dir(key)?;
             let _gate = store.global_lock().ok()?;
             private_dir(&dir).ok()?;
             let lock = File::open(&dir).ok()?;
@@ -211,42 +231,100 @@ impl Store {
         .ok()
         .flatten()
     }
-}
 
-impl Lease {
-    fn owner(&self) -> String {
-        self.dir.file_name().unwrap().to_string_lossy().into_owned()
+    // Read-only tip inspection for an exact checkpoint key without creating
+    // directories, staging DB files, or taking a per-session write lock.
+    pub async fn peek_key(&self, key: Fingerprint) -> Option<Tip> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let dir = store.key_dir(key)?;
+            let owner = dir.file_name()?.to_string_lossy().into_owned();
+            let _gate = store.global_lock_shared().ok()?;
+            let record = dir.join("tip/manifest.json");
+            if store.expired(&record) || !record.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                return None;
+            }
+            let file = File::open(&record).ok()?;
+            let manifest: Manifest = serde_json::from_reader(file.take(16 * 1024 * 1024)).ok()?;
+            if manifest.owner != owner || manifest.tip.prefix.is_empty() {
+                return None;
+            }
+            Some(manifest.tip)
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
-    pub async fn load(self: &Arc<Self>) -> Option<(Scratch, Tip)> {
-        let lease = self.clone();
-        tokio::task::spawn_blocking(move || lease.restore())
-            .await
-            .ok()?
-            .ok()
+    // Restore an exact checkpoint key for a full-menu text-only handoff.
+    // In isolated mode (sandboxed or fixture), restores read-only into a fresh
+    // scratch copy without retaining a write lease so the saved tip stays
+    // intact. In real unsandboxed host-profile mode, acquires and returns the
+    // exclusive session lease for the worker's lifetime so no concurrent engine
+    // can race on the shared host profile DB.
+    pub async fn restore_key(
+        &self,
+        key: Fingerprint,
+    ) -> Option<(Scratch, Tip, Option<Arc<Lease>>)> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let dir = store.key_dir(key)?;
+            let (scratch, source, manifest, lease) = if store.is_isolated() {
+                let _gate = store.global_lock_shared().ok()?;
+                let (scratch, source, manifest) = store.stage_dir(&dir).ok()?;
+                (scratch, source, manifest, None)
+            } else {
+                let _gate = store.global_lock().ok()?;
+                let lock = File::open(&dir).ok()?;
+                lock.try_lock().ok()?;
+                let (scratch, source, manifest) = store.stage_dir(&dir).ok()?;
+                let lease = Arc::new(Lease {
+                    store: store.clone(),
+                    dir,
+                    _lock: lock,
+                });
+                (scratch, source, manifest, Some(lease))
+            };
+            if source
+                .read(|db| native_tip(db, manifest.tip.confirmed_step))
+                .ok()?
+                != manifest.native
+            {
+                return None;
+            }
+            Some((scratch, manifest.tip, lease))
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
-    fn restore(&self) -> Result<(Scratch, Tip)> {
-        let saved = self.dir.join("tip");
+    fn stage_dir(&self, dir: &Path) -> Result<(Scratch, Source, Manifest)> {
+        let owner = dir
+            .file_name()
+            .context("Missing checkpoint owner")?
+            .to_string_lossy()
+            .into_owned();
+        let saved = dir.join("tip");
         let record = saved.join("manifest.json");
         ensure!(
-            !self.store.expired(&record) && record.symlink_metadata()?.is_file(),
+            !self.expired(&record) && record.symlink_metadata()?.is_file(),
             "Expired state"
         );
         let manifest: Manifest =
             serde_json::from_reader(File::open(record)?.take(16 * 1024 * 1024))?;
-        ensure!(manifest.owner == self.owner(), "Wrong checkpoint owner");
+        ensure!(manifest.owner == owner, "Wrong checkpoint owner");
         let session = Uuid::parse_str(&manifest.tip.session)?;
         ensure!(
             session.to_string() == manifest.tip.session && !manifest.tip.prefix.is_empty(),
             "Invalid checkpoint"
         );
-        let dir = Scratch::new()?;
-        let private = self.store.sandboxed || self.store.fixture;
+        let scratch = Scratch::new()?;
+        let private = self.is_isolated();
         let root = if private {
-            dir.path().to_owned()
+            scratch.path().to_owned()
         } else {
-            self.store.profile.clone().context("Missing agy home")?
+            self.profile.clone().context("Missing agy home")?
         };
         let source = Source {
             root,
@@ -265,11 +343,30 @@ impl Lease {
             ] {
                 let path = saved.join(name);
                 ensure!(checksum(&path)? == expected, "Corrupt checkpoint");
-                let dest = dir.path().join(target);
+                let dest = scratch.path().join(target);
                 fs::create_dir_all(dest.parent().unwrap())?;
                 fs::copy(path, dest)?;
             }
         }
+        Ok((scratch, source, manifest))
+    }
+}
+
+impl Lease {
+    fn owner(&self) -> String {
+        self.dir.file_name().unwrap().to_string_lossy().into_owned()
+    }
+
+    pub async fn load(self: &Arc<Self>) -> Option<(Scratch, Tip)> {
+        let lease = self.clone();
+        tokio::task::spawn_blocking(move || lease.restore())
+            .await
+            .ok()?
+            .ok()
+    }
+
+    fn restore(&self) -> Result<(Scratch, Tip)> {
+        let (dir, source, manifest) = self.store.stage_dir(&self.dir)?;
         ensure!(
             source.read(|db| native_tip(db, manifest.tip.confirmed_step))? == manifest.native,
             "Checkpoint no longer matches the CLI tip"
@@ -291,7 +388,7 @@ impl Lease {
             .tempdir_in(&self.dir)?;
         let db_path = tmp.path().join("conversation.db");
         let log_path = tmp.path().join("transcript.jsonl");
-        let private = self.store.sandboxed || self.store.fixture;
+        let private = self.store.is_isolated();
         // A transient fork lives outside the direct profile. Never opt a
         // metadata-only store into saving conversation contents implicitly.
         if !private && self.store.profile.as_ref() != Some(&source.root) {
@@ -321,11 +418,136 @@ impl Lease {
             tmp.path().join("manifest.json"),
             serde_json::to_vec(&manifest)?,
         )?;
+        let _gate = self.store.global_lock()?;
         let dest = self.dir.join("tip");
         if dest.exists() {
             fs::remove_dir_all(&dest)?;
         }
         fs::rename(tmp.path(), &dest)?;
-        self.store.prune(Some(&self.dir))
+        self.store.prune_locked(Some(&self.dir))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    fn fixture_source(
+        step_idx: u32,
+        step_type: u32,
+        status: u32,
+    ) -> Result<(tempfile::TempDir, Source, Tip)> {
+        let root = tempfile::tempdir()?;
+        let session = Uuid::new_v4();
+        let source = Source {
+            root: root.path().to_owned(),
+            session,
+            sandboxed: false,
+        };
+        let db_path = root.path().join(source.db_path());
+        fs::create_dir_all(db_path.parent().unwrap())?;
+        let db = Connection::open(&db_path)?;
+        db.execute_batch(
+            "CREATE TABLE trajectory_meta (cascade_id TEXT);
+             CREATE TABLE steps (idx INTEGER, step_type INTEGER, status INTEGER, step_payload BLOB);
+             CREATE TABLE gen_metadata (idx INTEGER, data BLOB);",
+        )?;
+        db.execute(
+            "INSERT INTO trajectory_meta (cascade_id) VALUES (?1)",
+            [session.to_string()],
+        )?;
+        db.execute(
+            "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![step_idx, step_type, status, b"planner-response".as_slice()],
+        )?;
+        drop(db);
+        let log_path = root.path().join(attempts::path(&session.to_string())?);
+        fs::create_dir_all(log_path.parent().unwrap())?;
+        fs::write(
+            &log_path,
+            "{\"type\":\"PLANNER_RESPONSE\",\"step_index\":2}\n",
+        )?;
+        let tip = Tip {
+            session: session.to_string(),
+            prefix: vec![[7u8; 32]],
+            results: Vec::new(),
+            turn_media: HashMap::new(),
+            result_media: HashMap::new(),
+            confirmed_step: u64::from(step_idx),
+        };
+        Ok((root, source, tip))
+    }
+
+    #[tokio::test]
+    async fn peek_and_restore_key_preserve_checkpoint_and_respect_sandbox_locks() -> Result<()> {
+        for (sandboxed, fixture) in [(true, true), (false, true), (false, false)] {
+            let state_root = tempfile::tempdir()?;
+            let opts = Options {
+                state_dir: Some(state_root.path().to_owned()),
+                state_ttl_secs: 3600,
+                state_max_bytes: 64 * 1024 * 1024,
+            };
+            let (src_dir, source, tip) = fixture_source(3, 15, 3)?;
+            let profile = (!sandboxed && !fixture).then(|| src_dir.path().to_owned());
+            let store = Store::new(opts, sandboxed, fixture, profile)?.expect("store enabled");
+            let key = [0x42u8; 32];
+
+            // Missing key returns None without creating any directory on disk.
+            assert!(store.peek_key(key).await.is_none());
+            assert!(store.restore_key(key).await.is_none());
+            assert!(!store.key_dir(key).unwrap().exists());
+
+            // Persist a valid tip while holding the lease.
+            let lease = store.acquire(key).await.expect("acquire lease");
+            lease.save(source, tip.clone()).await;
+
+            // peek_key succeeds even while the lease is held.
+            let peeked = store.peek_key(key).await.expect("peek saved tip");
+            assert_eq!(peeked.session, tip.session);
+            assert_eq!(peeked.confirmed_step, tip.confirmed_step);
+
+            // While the exclusive lease is held: isolated restore_key succeeds
+            // read-only; real unsandboxed host-profile restore_key declines to
+            // race the active owner.
+            let while_locked = store.restore_key(key).await;
+            if store.is_isolated() {
+                let (_scratch, restored, held) = while_locked.expect("isolated read-only restore");
+                assert_eq!(restored.session, tip.session);
+                assert!(held.is_none());
+            } else {
+                assert!(while_locked.is_none());
+            }
+
+            // After eviction (lease dropped), restore_key succeeds in all modes.
+            // Isolated mode returns no lease; host-profile mode retains the
+            // exclusive lease until dropped so concurrent engines cannot race.
+            drop(lease);
+            let (_scratch, restored, held) = store.restore_key(key).await.expect("evicted restore");
+            assert_eq!(restored.session, tip.session);
+            if store.is_isolated() {
+                assert!(held.is_none());
+                let reacquired = store
+                    .acquire(key)
+                    .await
+                    .expect("isolated restore_key must not retain the lease lock");
+                let (_scratch2, reloaded) = reacquired.load().await.expect("durable tip intact");
+                assert_eq!(reloaded.session, tip.session);
+            } else {
+                let held = held.expect("host-profile restore_key must retain exclusive lease");
+                assert!(
+                    store.acquire(key).await.is_none(),
+                    "concurrent acquire must be blocked while host-profile restore lease is held"
+                );
+                drop(held);
+                let reacquired = store
+                    .acquire(key)
+                    .await
+                    .expect("lease must be acquirable once host-profile restore drops");
+                let (_scratch2, reloaded) = reacquired.load().await.expect("durable tip intact");
+                assert_eq!(reloaded.session, tip.session);
+            }
+        }
+        Ok(())
     }
 }

@@ -1403,6 +1403,409 @@ async fn mcp_omitted_live_handoff_replays_original_context_with_tools() -> Resul
 }
 
 #[tokio::test]
+async fn mcp_parked_worker_handoff_reuses_live_cascade_and_blocks_tools() -> Result<()> {
+    const RECORD: &str = "xyz: shipment 173";
+    const HANDOFF: &str = "Write a handoff using the completed lookup.";
+    const FOLLOW_UP: &str = "Shorten that handoff.";
+    let none = json!({"toolChoice":"none"});
+
+    // Part A: parked worker answers pending MCP call, steers handoff + text-only
+    // suffix on the same cascade, and rejects tool attempts on follow-up.
+    let g = Fixture::start(|n| match n {
+        1 => lookup("call-a", "STOP"),
+        2 => text_response("Parked handoff for shipment 173."),
+        3 => finished("STOP", &[keyed_lookup("call-b", "blocked")]),
+        _ => text_response("Unexpected."),
+    })
+    .await?;
+    let mut context = with_lookup_result(&g, RECORD).await?;
+    context["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role":"user","content":HANDOFF}));
+    let handoff = g.turn_with_options(&context, "stop", none.clone()).await?;
+    assert_eq!(
+        handoff["content"],
+        json!([{"type":"text","text":"Parked handoff for shipment 173."}])
+    );
+    context["messages"]
+        .as_array_mut()
+        .unwrap()
+        .extend([handoff, json!({"role":"user","content":FOLLOW_UP})]);
+    let error = g.turn_with_options(&context, "error", none.clone()).await?;
+    assert_eq!(error["content"], json!([]), "disabled tool reached omp");
+    assert!(
+        error["errorMessage"]
+            .as_str()
+            .is_some_and(|m| m.contains("toolChoice=none")),
+        "{error}"
+    );
+    let requests = g.finish_session()?;
+    assert_eq!(requests.len(), 3);
+    for (i, req) in requests.iter().enumerate() {
+        assert!(
+            client_declarations(req).any(|d| d["name"] == "mcp_ide-tools_lookup"),
+            "req {i} dropped full tool menu"
+        );
+    }
+    assert_eq!(
+        batch_response(&requests[1], "call-a", "mcp_ide-tools_lookup"),
+        &json!({"output":RECORD})
+    );
+    let parked_inputs = user_inputs(&requests[1]);
+    assert_eq!(parked_inputs.len(), 2);
+    assert_eq!(parked_inputs[0], "Look up xyz.");
+    assert!(parked_inputs[1].contains(HANDOFF));
+    assert!(parked_inputs[1].contains("Respond with text only. Do not call any tools."));
+    assert!(
+        !parked_inputs[1].contains(RECORD),
+        "replayed tool result in steered handoff"
+    );
+    assert!(
+        !parked_inputs[1].contains("Look up xyz."),
+        "replayed history in steered handoff"
+    );
+    let follow_prompt = prompt(&requests[2]).context("missing follow-up prompt")?;
+    assert!(follow_prompt.contains(FOLLOW_UP));
+    assert!(follow_prompt.contains("Respond with text only."));
+
+    // Part B: tool attempt during a parked-worker handoff is rejected before
+    // publishing to omp, and omitting the failed handoff recovers cleanly with tools.
+    let g = Fixture::start(|n| match n {
+        1 => lookup("call-a", "STOP"),
+        2 => finished("STOP", &[keyed_lookup("denied", "secret-key")]),
+        3 => finished("STOP", &[keyed_lookup("call-b", "abc")]),
+        _ => text_response("Recovered cleanly."),
+    })
+    .await?;
+    let mut original = with_lookup_result(&g, RECORD).await?;
+    let mut draft = original.clone();
+    draft["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role":"user","content":HANDOFF}));
+    let rejected = g.turn_with_options(&draft, "error", none.clone()).await?;
+    assert_eq!(rejected["content"], json!([]), "disabled tool reached omp");
+    assert!(
+        rejected["errorMessage"]
+            .as_str()
+            .is_some_and(|m| m.contains("toolChoice=none")),
+        "{rejected}"
+    );
+    original["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role":"user","content":"Continue with abc."}));
+    let tool = g.turn(&original, "toolUse").await?;
+    answer_tool(
+        &mut original,
+        tool,
+        "lookup",
+        &json!({"key":"abc"}),
+        "abc: shipment 984",
+    )?;
+    let done = g.turn(&original, "stop").await?;
+    assert_eq!(done["content"][0]["text"], "Recovered cleanly.");
+    let requests = g.finish();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(
+        requests[1]["labels"]["cascade_id"],
+        requests[0]["labels"]["cascade_id"]
+    );
+    check_fork_envelope(&requests[1], &requests[2]);
+    let history = requests[1]["contents"].as_array().unwrap();
+    let call = history
+        .iter()
+        .position(|entry| {
+            entry["parts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["functionCall"]["id"] == "call-a")
+        })
+        .context("missing native lookup call")?;
+    assert!(
+        requests[2]["contents"]
+            .as_array()
+            .unwrap()
+            .starts_with(&history[..=call])
+    );
+    let recovered_contents = requests[2]["contents"].to_string();
+    for item in ["Look up xyz.", RECORD, "Continue with abc."] {
+        assert_eq!(
+            recovered_contents.matches(item).count(),
+            1,
+            "lost or repeated {item}"
+        );
+    }
+    assert_eq!(
+        requests[3]["labels"]["cascade_id"],
+        requests[2]["labels"]["cascade_id"]
+    );
+    assert!(client_declarations(&requests[2]).any(|d| d["name"] == "mcp_ide-tools_lookup"));
+    for req in [&requests[2], &requests[3]] {
+        let contents = req["contents"].to_string();
+        for stale in [HANDOFF, "secret-key", "Respond with text only."] {
+            assert!(!contents.contains(stale), "leaked failed handoff: {stale}");
+        }
+    }
+
+    // Part C: mismatched pending tool call ID must NOT reuse the parked worker.
+    let g = Fixture::start(|n| match n {
+        1 => lookup("call-a", "STOP"),
+        _ => text_response("Cold mismatched handoff."),
+    })
+    .await?;
+    let mut mismatched = with_lookup_result(&g, RECORD).await?;
+    mismatched["messages"][1]["content"][0]["id"] = json!("wrong-call-id");
+    mismatched["messages"][2]["toolCallId"] = json!("wrong-call-id");
+    mismatched["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role":"user","content":HANDOFF}));
+    let cold = g
+        .turn_with_options(&mismatched, "stop", none.clone())
+        .await?;
+    assert_eq!(cold["content"][0]["text"], "Cold mismatched handoff.");
+    let requests = g.finish();
+    assert_eq!(requests.len(), 2);
+    check_cold(
+        &requests[0],
+        &requests[1],
+        &["Look up xyz.", RECORD, HANDOFF],
+    );
+    assert!(
+        requests[1]["tools"].is_null() || client_declarations(&requests[1]).next().is_none(),
+        "mismatched cold handoff unexpectedly carried client tools"
+    );
+
+    // Part D: toolChoice=none directly after a parked tool result (no trailing
+    // user prompt) still steers the text-only suffix on the same cascade.
+    let g = Fixture::start(|n| match n {
+        1 => lookup("call-a", "STOP"),
+        _ => text_response("Text-only answer after tool result."),
+    })
+    .await?;
+    let bare = with_lookup_result(&g, RECORD).await?;
+    let answer = g.turn_with_options(&bare, "stop", none).await?;
+    assert_eq!(
+        answer["content"][0]["text"],
+        "Text-only answer after tool result."
+    );
+    let requests = g.finish_session()?;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        batch_response(&requests[1], "call-a", "mcp_ide-tools_lookup"),
+        &json!({"output":RECORD})
+    );
+    let inputs = user_inputs(&requests[1]);
+    assert_eq!(
+        inputs,
+        [
+            "Look up xyz.",
+            "Respond with text only. Do not call any tools."
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_parked_multi_call_batch_handoff_declines_parked_worker_with_siblings() -> Result<()> {
+    const RECORD_ONE: &str = "one: first batch item";
+    const RECORD_TWO: &str = "two: second batch item";
+    const HANDOFF: &str = "Write a handoff summary after the first sibling.";
+    let none = json!({"toolChoice":"none"});
+
+    let g = Fixture::start(|n| match n {
+        1 => finished(
+            "STOP",
+            &[keyed_lookup("call-1", "one"), keyed_lookup("call-2", "two")],
+        ),
+        2 => text_response("Fallback handoff summary."),
+        _ => text_response("Completed both siblings."),
+    })
+    .await?;
+
+    let mut ctx = lookup_context();
+    let first_tool = g.turn(&ctx, "toolUse").await?;
+    answer_tool(
+        &mut ctx,
+        first_tool,
+        "lookup",
+        &json!({"key": "one"}),
+        RECORD_ONE,
+    )?;
+
+    // Mid-batch toolChoice=none handoff must NOT take the parked multi-call
+    // worker (whose sibling call-2 would trip text_only rejection).
+    let mut handoff_ctx = ctx.clone();
+    handoff_ctx["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role":"user","content":HANDOFF}));
+    let handoff = g.turn_with_options(&handoff_ctx, "stop", none).await?;
+    assert_eq!(handoff["content"][0]["text"], "Fallback handoff summary.");
+
+    // The original parked worker must remain intact so normal continuation
+    // still publishes sibling call-2 and finishes on the original cascade.
+    let second_tool = g.turn(&ctx, "toolUse").await?;
+    answer_tool(
+        &mut ctx,
+        second_tool,
+        "lookup",
+        &json!({"key": "two"}),
+        RECORD_TWO,
+    )?;
+    let done = g.turn(&ctx, "stop").await?;
+    assert_eq!(done["content"][0]["text"], "Completed both siblings.");
+
+    let requests = g.finish();
+    assert_eq!(requests.len(), 3);
+    check_cold(
+        &requests[0],
+        &requests[1],
+        &["Look up xyz.", RECORD_ONE, HANDOFF],
+    );
+    assert_eq!(
+        requests[2]["labels"]["cascade_id"], requests[0]["labels"]["cascade_id"],
+        "original parked multi-call worker must resume on its original cascade"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_evicted_full_key_handoff_restores_checkpoint_without_clobbering() -> Result<()> {
+    const RECORD: &str = "xyz: shipment 173";
+    const ANSWER: &str = "Lookup complete.";
+    const HANDOFF: &str = "Write an evicted handoff summary.";
+    const DRAFT: &str = "Evicted handoff draft for shipment 173.";
+    const NEXT: &str = "Look up abc.";
+    let none = json!({"toolChoice":"none"});
+    let state = tempfile::tempdir()?;
+
+    // Engine 1 completes Turn 1 with full tools, persists checkpoint T1,
+    // and exits (simulating idle eviction / process restart).
+    let first_engine = Fixture::start_stateful(state.path(), |n| match n {
+        1 => lookup("call-a", "STOP"),
+        _ => text_response(ANSWER),
+    })
+    .await?;
+    let mut original = with_lookup_result(&first_engine, RECORD).await?;
+    let done = first_engine.turn(&original, "stop").await?;
+    assert_eq!(done["content"][0]["text"], ANSWER);
+    original["messages"].as_array_mut().unwrap().push(done);
+    let first_reqs = first_engine.finish_pair()?;
+    let tip_cascade = first_reqs[0]["labels"]["cascade_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let tip_session = first_reqs[0]["sessionId"].as_str().unwrap().to_owned();
+
+    // Engine 2 (empty in-memory pool) runs a same-session toolChoice=none
+    // handoff, then receives a subsequent tool turn omitting the handoff.
+    let second_engine = Fixture::start_stateful(state.path(), |n| match n {
+        1 => text_response(DRAFT),
+        2 => finished("STOP", &[keyed_lookup("call-b", "abc")]),
+        _ => text_response("Second lookup after omitted handoff."),
+    })
+    .await?;
+    let mut handoff_ctx = original.clone();
+    handoff_ctx["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role":"user","content":HANDOFF}));
+    let handoff = second_engine
+        .turn_with_options(&handoff_ctx, "stop", none.clone())
+        .await?;
+    assert_eq!(handoff["content"][0]["text"], DRAFT);
+
+    // omp omits the handoff and continues original history with tools.
+    // The durable full_key checkpoint T1 must still be intact and unlocked.
+    let mut resumed_ctx = original.clone();
+    resumed_ctx["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role":"user","content":NEXT}));
+    let tool = second_engine.turn(&resumed_ctx, "toolUse").await?;
+    answer_tool(
+        &mut resumed_ctx,
+        tool,
+        "lookup",
+        &json!({"key":"abc"}),
+        "abc: shipment 984",
+    )?;
+    let final_ans = second_engine.turn(&resumed_ctx, "stop").await?;
+    assert_eq!(
+        final_ans["content"][0]["text"],
+        "Second lookup after omitted handoff."
+    );
+    let second_reqs = second_engine.finish();
+    assert_eq!(second_reqs.len(), 3);
+
+    // Handoff restored full_key checkpoint on same cascade_id & tool menu.
+    let handoff_req = &second_reqs[0];
+    assert_eq!(
+        handoff_req["labels"]["cascade_id"], tip_cascade,
+        "evicted handoff lost cascade_id"
+    );
+    assert_eq!(handoff_req["sessionId"], tip_session);
+    assert!(
+        client_declarations(handoff_req).any(|d| d["name"] == "mcp_ide-tools_lookup"),
+        "evicted handoff dropped full tool menu"
+    );
+    check_lookup_response(handoff_req, RECORD);
+    let handoff_inputs = user_inputs(handoff_req);
+    assert_eq!(handoff_inputs.len(), 2);
+    assert_eq!(handoff_inputs[0], "Look up xyz.");
+    assert!(handoff_inputs[1].contains(HANDOFF));
+    assert!(handoff_inputs[1].contains("Respond with text only. Do not call any tools."));
+    assert!(!handoff_inputs[1].contains(ANSWER), "replayed history");
+
+    // Omitted handoff did not clobber T1: resumed Turn 2 loaded T1 cleanly
+    // on the same cascade_id with zero handoff leakage.
+    let resumed_req = &second_reqs[1];
+    assert_eq!(
+        resumed_req["labels"]["cascade_id"], tip_cascade,
+        "omitted handoff clobbered durable checkpoint"
+    );
+    assert_eq!(resumed_req["sessionId"], tip_session);
+    assert_eq!(user_inputs(resumed_req), ["Look up xyz.", NEXT]);
+    for req in [&second_reqs[1], &second_reqs[2]] {
+        let contents = req["contents"].to_string();
+        for stale in [HANDOFF, DRAFT, "Respond with text only."] {
+            assert!(!contents.contains(stale), "leaked {stale}");
+        }
+    }
+
+    // Engine 3: a mismatched history (edited tool result) must NOT restore T1.
+    let third_engine =
+        Fixture::start_stateful(state.path(), |_| text_response("Mismatched cold handoff."))
+            .await?;
+    let mut tampered = original;
+    tampered["messages"][2]["content"][0]["text"] = json!("Tampered record");
+    tampered["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role":"user","content":HANDOFF}));
+    let mismatch = third_engine
+        .turn_with_options(&tampered, "stop", none)
+        .await?;
+    assert_eq!(mismatch["content"][0]["text"], "Mismatched cold handoff.");
+    let third_reqs = third_engine.finish();
+    assert_eq!(third_reqs.len(), 1);
+    check_cold(
+        &first_reqs[1],
+        &third_reqs[0],
+        &["Tampered record", ANSWER, HANDOFF],
+    );
+    assert!(
+        third_reqs[0]["tools"].is_null() || client_declarations(&third_reqs[0]).next().is_none(),
+        "mismatched handoff unexpectedly loaded full tools"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn mcp_marked_elision_preserves_history_but_a_corrected_result_replays() -> Result<()> {
     const DRAFT: &str = "record: draft";
     const SETTLED: &str = "record: settled";
