@@ -106,16 +106,16 @@ tasks:
           install -D "target/$2-unknown-linux-gnu/release/pi-native-agy-mcp" "target/dist/$1/pi-native-agy-mcp"
       - install -D -m 644 -t target/dist/plugin plugin/package.json plugin/accounts.ts plugin/catalog.ts plugin/client.ts plugin/index.ts plugin/native.ts plugin/usage.ts
   test:
-    desc: Run the Rust integration suites and the omp plugin tests.
+    desc: Run the Rust integration suites without the sandbox and the omp plugin tests.
     deps: [build]
     cmds:
-      - cargo test --locked --features fixtures {{.CLI_ARGS}}
+      - PI_NATIVE_AGY_UNSAFE=1 cargo test --workspace --locked --features pi-native-agy/fixtures {{.CLI_ARGS}}
       # Task's env block lets an inherited release path override the build under test.
       - PI_NATIVE_AGY_ADDON="$PWD/target/debug/pi-native-agy.node" bun --no-env-file test --cwd plugin
   test:sandbox:
     desc: Run the real CLI suite and filesystem isolation checks in bubblewrap.
     cmds:
-      - PI_NATIVE_AGY_SANDBOX=1 cargo test --locked --features fixtures --test agent -- --include-ignored {{.CLI_ARGS}}
+      - cargo test --locked --features fixtures --test agent -- --include-ignored {{.CLI_ARGS}}
   check:
     desc: Check Rust, plugin types and formatting.
     cmds:

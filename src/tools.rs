@@ -401,9 +401,18 @@ fn canonicalize_schema_inner(value: &mut Value) {
                     canonicalize_schema_inner(item);
                 }
             }
-            "items" | "additionalItems" | "additionalProperties" | "unevaluatedItems"
-            | "unevaluatedProperties" | "contains" | "propertyNames" | "contentSchema" | "not"
-            | "if" | "then" | "else" => canonicalize_schema_inner(child),
+            "items"
+            | "additionalItems"
+            | "additionalProperties"
+            | "unevaluatedItems"
+            | "unevaluatedProperties"
+            | "contains"
+            | "propertyNames"
+            | "contentSchema"
+            | "not"
+            | "if"
+            | "then"
+            | "else" => canonicalize_schema_inner(child),
             // Unknown annotations can contain literal data, not subschemas.
             _ => (),
         }
@@ -469,7 +478,10 @@ mod tests {
             annotated["x-data"],
             json!({"required":["z", "a"], "enum":[2, 1]})
         );
-        assert_eq!(annotated["properties"]["enum"]["required"], json!(["a", "z"]));
+        assert_eq!(
+            annotated["properties"]["enum"]["required"],
+            json!(["a", "z"])
+        );
     }
 
     #[test]

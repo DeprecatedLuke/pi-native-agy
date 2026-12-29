@@ -148,8 +148,8 @@ impl Fixture {
         reply: impl Fn(usize) -> Response + Send + 'static,
         mut args: Vec<OsString>,
     ) -> Result<Self> {
-        if let Some(value) = std::env::var_os("PI_NATIVE_AGY_SANDBOX") {
-            let mut option = OsString::from("--sandbox=");
+        if let Some(value) = std::env::var_os("PI_NATIVE_AGY_UNSAFE") {
+            let mut option = OsString::from("--unsafe=");
             option.push(value);
             args.push(option);
         }
@@ -168,7 +168,7 @@ impl Fixture {
         mut args: Vec<OsString>,
         reply: impl Fn(usize) -> Response + Send + 'static,
     ) -> Result<Self> {
-        args.push(format!("--sandbox={}", usize::from(sandbox)).into());
+        args.push(format!("--unsafe={}", usize::from(!sandbox)).into());
         let cloud = Cloud {
             flags: &[AGENT, MCP],
             requests: Vec::new(),
@@ -595,7 +595,7 @@ async fn durable_tip_survives_a_side_fork_but_not_a_corrected_tool_result() -> R
         .extend([first, json!({"role":"user","content":"Which record?"})]);
 
     let (_, side) = persisted_turn(state.path(), &context, "agent:side:42").await?;
-    let sandboxed = std::env::var("PI_NATIVE_AGY_SANDBOX")
+    let sandboxed = !std::env::var("PI_NATIVE_AGY_UNSAFE")
         .is_ok_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
     if sandboxed {
         // In sandboxed mode, the side fork clones the persisted tip into its own
@@ -3753,11 +3753,10 @@ async fn completed_subagent_fanout_does_not_evict_primary_parent() -> Result<()>
 }
 
 #[tokio::test]
-async fn cold_replay_elides_superseded_large_read_results_only() -> Result<()> {
+async fn cold_replay_elides_only_large_reads_repeated_verbatim() -> Result<()> {
     let g = Fixture::start(|_| text_response("Reviewed.")).await?;
     let old_body = format!("OLD_READ_V1_{}", "a".repeat(5000));
     let new_body = format!("NEW_READ_V2_{}", "b".repeat(5000));
-    let other_slice = format!("OTHER_SLICE_{}", "c".repeat(5000));
     let read = client_tool("read", json!({"path":{"type":"string"}}), &["path"]);
     let context = json!({
         "tools": [read],
@@ -3765,8 +3764,8 @@ async fn cold_replay_elides_superseded_large_read_results_only() -> Result<()> {
             {"role":"user","content":"Inspect src/lib.rs."},
             {"role":"assistant","content":[{"type":"toolCall","id":"r1","name":"read","arguments":{"path":"src/lib.rs:1-50"}}]},
             {"role":"toolResult","toolCallId":"r1","toolName":"read","isError":false,"content":[{"type":"text","text":old_body}]},
-            {"role":"assistant","content":[{"type":"toolCall","id":"r2","name":"read","arguments":{"path":"src/lib.rs:51-100"}}]},
-            {"role":"toolResult","toolCallId":"r2","toolName":"read","isError":false,"content":[{"type":"text","text":other_slice}]},
+            {"role":"assistant","content":[{"type":"toolCall","id":"r2","name":"read","arguments":{"path":"src/lib.rs:1-50"}}]},
+            {"role":"toolResult","toolCallId":"r2","toolName":"read","isError":false,"content":[{"type":"text","text":new_body}]},
             {"role":"assistant","content":[{"type":"toolCall","id":"r3","name":"read","arguments":{"path":"src/lib.rs:1-50"}}]},
             {"role":"toolResult","toolCallId":"r3","toolName":"read","isError":false,"content":[{"type":"text","text":new_body}]},
             {"role":"assistant","content":[{"type":"text","text":"Checked both."}]},
@@ -3779,18 +3778,14 @@ async fn cold_replay_elides_superseded_large_read_results_only() -> Result<()> {
     assert_eq!(requests.len(), 1);
     let payload = requests[0]["contents"].to_string();
     assert!(
-        !payload.contains("OLD_READ_V1_"),
-        "superseded large read remained in cold replay"
+        payload.contains("OLD_READ_V1_"),
+        "a changed read replaced the earlier version"
     );
     assert!(
-        payload.contains("omitted") && payload.contains("see later read id=r3"),
-        "missing superseded read omission marker"
+        payload.contains("identical to the later read id=r3"),
+        "missing omission marker"
     );
-    assert!(
-        payload.contains("OTHER_SLICE_"),
-        "distinct line slice was elided"
-    );
-    assert!(payload.contains("NEW_READ_V2_"), "latest read was elided");
+    assert_eq!(payload.matches("NEW_READ_V2_").count(), 1);
     Ok(())
 }
 
@@ -4123,7 +4118,7 @@ async fn start_with_sandbox(
     mut extra: Vec<OsString>,
     reply: impl Fn(usize) -> Response + Send + 'static,
 ) -> Result<Fixture> {
-    extra.push(format!("--sandbox={}", usize::from(sandbox)).into());
+    extra.push(format!("--unsafe={}", usize::from(!sandbox)).into());
     let cloud = Cloud {
         flags: &[AGENT, MCP],
         requests: Vec::new(),
@@ -4702,7 +4697,7 @@ async fn warm_fork_from_saved_checkpoint_works_across_restart_and_while_parent_h
 #[tokio::test]
 #[ignore = "requires working bubblewrap"]
 async fn unsandboxed_mode_and_clone_errors_fall_back_cleanly_to_worker_launch() -> Result<()> {
-    // Part A: unsandboxed (--sandbox=0) must never share a cascade_id across workers.
+    // Part A: unsandboxed (--unsafe) must never share a cascade_id across workers.
     let g = start_with_sandbox(false, vec![], |n| match n {
         1 => text_response("Unsandboxed parent turn 1."),
         2 => text_response("Unsandboxed fork answer."),
@@ -5362,7 +5357,7 @@ async fn warm_fork_same_session_handoff_uses_stop_snapshot_and_checkpoint() -> R
         assert!(inputs[1].contains("Respond with text only. Do not call any tools."));
     }
 
-    // Part C: Unsandboxed fallback (--sandbox=0 without state-dir) falls back
+    // Part C: Unsandboxed fallback (--unsafe without state-dir) falls back
     // cleanly to a tool-free cold launch without disturbing the parked parent.
     let unsandboxed = start_with_sandbox(false, vec![], |n| match n {
         1 => lookup("call-a", "STOP"),
@@ -5566,8 +5561,8 @@ exec "$(command -pv bwrap)" "$@"
     }
 
     #[tokio::test]
-    async fn disabled_or_unset_runs_directly_and_exposes_the_probe_markers() -> Result<()> {
-        for setting in [None, Some("--sandbox=0"), Some("--sandbox=false")] {
+    async fn unsafe_runs_directly_and_exposes_the_probe_markers() -> Result<()> {
+        for setting in [Some("--unsafe"), Some("--unsafe=1"), Some("--unsafe=true")] {
             let probe = Probe::new()?;
             let g = probe.start(setting, true)?;
             let (status, body) = g.models().await?;
@@ -5595,7 +5590,7 @@ exec "$(command -pv bwrap)" "$@"
     async fn usage_requires_file_login_without_invoking_agy() -> Result<()> {
         let probe = Probe::new()?;
         fs::remove_file(&probe.login)?;
-        let g = probe.start(Some("--sandbox"), false)?;
+        let g = probe.start(None, false)?;
         let (status, body) = g.usage().await?;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
         assert!(
@@ -5642,7 +5637,11 @@ esac
             ("HOME".into(), home.display().to_string()),
             ("PATH".into(), "/usr/bin:/bin".into()),
         ]);
-        let g = Native::new((), vec!["--agy".into(), agy.into_os_string()], env)?;
+        let g = Native::new(
+            (),
+            vec!["--unsafe".into(), "--agy".into(), agy.into_os_string()],
+            env,
+        )?;
 
         fs::write(&mode, "ok")?;
         let (status, body) = g.usage().await?;
@@ -5673,26 +5672,26 @@ esac
     #[tokio::test]
     async fn missing_bwrap_rejects_the_request_without_invoking_agy() -> Result<()> {
         let probe = Probe::new()?;
-        for setting in ["--sandbox", "--bwrap", "--sandbox=1", "--sandbox=true"] {
-            let error = match probe.start(Some(setting), true) {
+        for setting in [None, Some("--unsafe=0"), Some("--unsafe=false")] {
+            let error = match probe.start(setting, true) {
                 Err(err) => format!("{err:#}"),
                 Ok(g) => {
                     let (status, body) = g.models().await?;
-                    assert!(status.is_server_error(), "{setting}: {body}");
+                    assert!(status.is_server_error(), "{setting:?}: {body}");
                     body["error"]["message"]
                         .as_str()
                         .context("missing sandbox error")?
                         .to_owned()
                 }
             };
-            assert!(!probe.invoked()?, "{setting}: ran agy without bwrap");
+            assert!(!probe.invoked()?, "{setting:?}: ran agy without bwrap");
             let message = error.to_ascii_lowercase();
             assert!(
                 !message.contains("unexpected argument")
                     && ["bwrap", "bubblewrap", "sandbox"]
                         .into_iter()
                         .any(|name| message.contains(name)),
-                "{setting}: {error}"
+                "{setting:?}: {error}"
             );
         }
         Ok(())
@@ -5701,31 +5700,35 @@ esac
     #[tokio::test]
     #[ignore = "requires working bubblewrap"]
     async fn sandbox_isolates_discovery_and_prompt_workers() -> Result<()> {
-        for setting in ["--sandbox", "--sandbox=1"] {
+        for setting in [None, Some("--unsafe=0")] {
             let probe = Probe::new()?;
-            let g = probe.start(Some(setting), false)?;
+            let g = probe.start(setting, false)?;
             let (status, body) = g.models().await?;
-            assert_eq!(status, StatusCode::OK, "{setting}: {body}");
+            assert_eq!(status, StatusCode::OK, "{setting:?}: {body}");
             assert_eq!(
                 body["models"][0]["id"], "gemini-4-neon",
-                "{setting}: {body}"
+                "{setting:?}: {body}"
             );
             assert_eq!(body["models"][0]["thinking"]["efforts"], json!(["high"]));
             assert_eq!(
                 fs::read_to_string(&probe.login)?,
                 LOGIN,
-                "{setting}: discovery"
+                "{setting:?}: discovery"
             );
 
             let (status, body) = g.usage().await?;
-            assert_eq!(status, StatusCode::OK, "{setting}: {body}");
+            assert_eq!(status, StatusCode::OK, "{setting:?}: {body}");
             assert!(
                 body["output"]
                     .as_str()
                     .is_some_and(|s| s.contains("Gemini Models\tWeekly Limit Remaining\t79%")),
-                "{setting}: {body}"
+                "{setting:?}: {body}"
             );
-            assert_eq!(fs::read_to_string(&probe.login)?, LOGIN, "{setting}: usage");
+            assert_eq!(
+                fs::read_to_string(&probe.login)?,
+                LOGIN,
+                "{setting:?}: usage"
+            );
 
             // The shell reports a length-limited answer. The real-CLI tests
             // above exercise full MCP initialization and end_turn.
@@ -5736,7 +5739,7 @@ esac
             assert_eq!(
                 fs::read_to_string(&probe.login)?,
                 LOGIN,
-                "{setting}: prompt"
+                "{setting:?}: prompt"
             );
         }
         Ok(())

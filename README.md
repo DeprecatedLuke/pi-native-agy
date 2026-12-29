@@ -4,7 +4,7 @@ Use Antigravity CLI from omp with the existing `antigravity-cli/<model>` selecto
 
 ## Install
 
-On Linux, install [go-task](https://taskfile.dev/), Rust with Cargo (2024 edition), [Bun](https://bun.sh/), `omp` and [Antigravity CLI](https://antigravity.google/docs/cli/acp/). Run `agy` once to sign in. The integration suite covers agy 1.5.25 and 1.6.2.
+On Linux, install [go-task](https://taskfile.dev/), Rust with Cargo (2024 edition), [Bun](https://bun.sh/), [bubblewrap](https://github.com/containers/bubblewrap), `omp` and [Antigravity CLI](https://antigravity.google/docs/cli/acp/). Sign in once with `SSH_TTY=pi-native-agy agy acp --login`, which stores the login in a file the [sandbox](#filesystem-sandbox) can use. The integration suite covers agy 1.5.25 and 1.6.2.
 
 ```sh
 git clone https://github.com/DeprecatedLuke/pi-native-agy.git
@@ -56,7 +56,7 @@ Completed one-shot side requests release their workers immediately. Interactive 
 Reordering tools or schema keys does not start a new conversation. After a forced tool call, switching back to automatic selection preserves its siblings. agy applies the restored menu on the next prompt. Marked pruning, compaction and `collapsedStub` keep the original tool result in agy. When omp removes images to fit its provider budget, the engine checks the omission markers, remaining images and text against the original history. An unmarked correction replays the amended history.
 
 - **Tool results:** Up to 8 KiB of text goes inline. Larger text results stay on the MCP path as a UTF-8 head and tail, an omitted-byte count and a host path (`result-*.log`) to the full text; that file lasts for the worker's lifetime and is removed on idle eviction or restart. Existing `local://` log references and inline images up to 8 KiB (base64) survive on MCP. Oversized inline images, results the engine cannot save to disk and mid-park user messages use chunked ACP steering input.
-- **Cold replay:** For successful writes and edits with over 4 KiB of arguments, the engine replaces large body fields with byte counts. For successful `read`/`read_file` results over 4 KiB that are superseded by a later successful read of the same path and range, the engine replaces the older output with a byte count and reference to the later read. It keeps paths, latest reads, failed calls and unanswered calls intact.
+- **Cold replay:** For successful writes and edits with over 4 KiB of arguments, the engine replaces large body fields with byte counts. When a later read returns the same text as an earlier one of over 4 KiB, the earlier copy becomes a byte count and a reference to the later read. Paths, changed reads, failed calls and unanswered calls stay intact.
 - **Usage:** Sibling calls share a generation. Its tokens appear once, at the first tool boundary. The final answer reports the balance of agy's total. When the CLI's generation metadata is unavailable, the aggregate still arrives at the end.
 
 ## Configuration
@@ -75,9 +75,10 @@ The live handoff keeps the tool inventory but enforces `toolChoice: "none"` befo
 | --- | --- |
 | `PI_NATIVE_AGY_BIN` | Path to the Antigravity CLI if `agy` is not on `PATH`. |
 | `PI_NATIVE_AGY_ACCOUNTS_DIR` | Directory with one agy home per account. See [several accounts](#several-accounts). |
-| `PI_NATIVE_AGY_SANDBOX` | `1` or `true` to run agy in bubblewrap on Linux. Off by default. |
+| `PI_NATIVE_AGY_UNSAFE` | `1` or `true` to run agy without its [bubblewrap sandbox](#filesystem-sandbox). Required outside Linux and where bubblewrap cannot start. |
 | `PI_NATIVE_AGY_ADDON` | Path to `pi-native-agy.node` with `pi-native-agy-mcp` beside it. Defaults to `target/release/`, then `target/debug/`. |
 | `PI_NATIVE_AGY_IDLE_TTL_SECS` | Idle lifetime of completed main, subagent and interactive side conversations, default `3600` (range `0` to `86400`). Does not extend MCP timeouts. |
+| `PI_NATIVE_AGY_IDLE_LIMIT` | Idle agy processes to keep per login, default `48` (range `1` to `1024`). Lower it when memory is short. |
 | `PI_NATIVE_AGY_STATE_DIR` | Absolute directory for completed conversation checkpoints. Off by default. |
 | `PI_NATIVE_AGY_STATE_TTL_SECS` | Checkpoint lifetime, default `86400` (24 hours). |
 | `PI_NATIVE_AGY_STATE_MAX_BYTES` | Checkpoint budget, default `536870912` (512 MiB). Oldest unlocked checkpoints are removed first. |
@@ -110,19 +111,21 @@ Resume the same omp session. The engine checks the saved history and the latest 
 
 Outside the sandbox, a checkpoint contains a manifest that references agy's existing profile. A recovered fork uses a temporary profile and stays process-local in this mode. In sandbox mode, the checkpoint also contains the conversation database and transcript, which can include source code and tool output. Only that conversation is copied into the new worker. Checkpoints never include the CLI login file. The retention settings apply to checkpoints, not the native profile or diagnostic logs.
 
-### Optional filesystem sandbox
+### Filesystem sandbox
 
-Install `bubblewrap` and enable unprivileged user namespaces. Start a new session with:
+agy runs in bubblewrap for model discovery, chat and `/usage`. This needs `bwrap` on `PATH` and unprivileged user namespaces. If bubblewrap cannot start, the request fails rather than running agy directly.
 
-```sh
-PI_NATIVE_AGY_SANDBOX=1 omp --model antigravity-cli/gemini-4-neon --thinking high
-```
-
-If bubblewrap cannot start, the request fails rather than running agy directly.
-
-Both discovery and chat workers get a private home, `/tmp`, `/work` and process list. The checkout, host home, desktop keyring and other agy sessions are not mounted. The CLI keeps network access, read-only runtime files, DNS and TLS configuration. Only omp executes workspace tools, via the worker's private MCP socket. Bubblewrap does not restrict omp itself.
+Each worker gets a private home, `/tmp`, `/work` and process list. The checkout, host home, desktop keyring and other agy sessions are not mounted. The CLI keeps network access, read-only runtime files, DNS and TLS configuration. Only omp executes workspace tools, via the worker's private MCP socket. Bubblewrap does not restrict omp itself.
 
 The sandbox uses a temporary copy of `~/.gemini/antigravity-cli/antigravity-oauth-token`. If your login is only in the desktop keyring, run `SSH_TTY=pi-native-agy agy acp --login` once outside the sandbox. The CLI and its own tools can see the copy. Changes to the login are discarded on exit, even with restart recovery enabled.
+
+To run agy without the sandbox, for example in a container that is already isolated or outside Linux:
+
+```sh
+PI_NATIVE_AGY_UNSAFE=1 omp --model antigravity-cli/gemini-4-neon --thinking high
+```
+
+agy and its own tools then have your user's access to files, and the desktop keyring login works.
 
 ## Development
 

@@ -83,12 +83,6 @@ fn normalize_env_for_key(env: &HashMap<String, String>) -> Vec<(String, String)>
     let mut pairs = Vec::with_capacity(env.len());
     for (key, value) in env {
         match key.as_str() {
-            "PI_NATIVE_AGY_SANDBOX" => match parse_boolish(value) {
-                // Sandbox is disabled by default when unset.
-                Some(false) => continue,
-                Some(true) => pairs.push((key.clone(), "1".to_owned())),
-                None => pairs.push((key.clone(), value.trim().to_owned())),
-            },
             "PI_NATIVE_AGY_DEBUG" => match parse_boolish(value) {
                 // Debug is disabled by default when unset.
                 Some(false) => continue,
@@ -358,46 +352,22 @@ mod tests {
 
         let (_, unset) = build_engine_key("/bin/sh", &[], &base_env).unwrap();
         for falsy in ["0", "false", "FALSE", "no", "off", "f", "n"] {
-            let args = vec![format!("--sandbox={falsy}")];
+            let args = vec![format!("--unsafe={falsy}")];
             let (_, key) = build_engine_key("/bin/sh", &args, &base_env).unwrap();
-            assert_eq!(key, unset, "falsy --sandbox={falsy} should match default");
+            assert_eq!(key, unset, "falsy --unsafe={falsy} should match default");
         }
 
         let (_, enabled) =
-            build_engine_key("/bin/sh", &["--sandbox=1".to_owned()], &base_env).unwrap();
+            build_engine_key("/bin/sh", &["--unsafe=1".to_owned()], &base_env).unwrap();
         assert_ne!(enabled, unset);
         for truthy in ["1", "true", "TRUE", "yes", "on", "t", "y"] {
-            let args = vec![format!("--sandbox={truthy}")];
+            let args = vec![format!("--unsafe={truthy}")];
             let (_, key) = build_engine_key("/bin/sh", &args, &base_env).unwrap();
             assert_eq!(
                 key, enabled,
-                "truthy --sandbox={truthy} should match --sandbox=1"
+                "truthy --unsafe={truthy} should match --unsafe=1"
             );
         }
-
-        let mut env_sandbox_false = base_env.clone();
-        env_sandbox_false.insert("PI_NATIVE_AGY_SANDBOX".to_owned(), " false ".to_owned());
-        let (_, key_sandbox_false) = build_engine_key("/bin/sh", &[], &env_sandbox_false).unwrap();
-        assert_eq!(key_sandbox_false, unset);
-
-        let mut env_sandbox_one = base_env.clone();
-        env_sandbox_one.insert("PI_NATIVE_AGY_SANDBOX".to_owned(), "1".to_owned());
-        let mut env_sandbox_yes = base_env.clone();
-        env_sandbox_yes.insert("PI_NATIVE_AGY_SANDBOX".to_owned(), " YES ".to_owned());
-        assert_eq!(
-            build_engine_key("/bin/sh", &[], &env_sandbox_one)
-                .unwrap()
-                .1,
-            build_engine_key("/bin/sh", &[], &env_sandbox_yes)
-                .unwrap()
-                .1
-        );
-        assert_ne!(
-            build_engine_key("/bin/sh", &[], &env_sandbox_one)
-                .unwrap()
-                .1,
-            unset
-        );
 
         let mut env_debug_off = base_env.clone();
         env_debug_off.insert("PI_NATIVE_AGY_DEBUG".to_owned(), "off".to_owned());

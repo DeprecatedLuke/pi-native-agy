@@ -210,7 +210,7 @@ if (!Bun.isMainThread) {
       ? release
       : join(root, "debug/pi-native-agy.node");
   const helper = join(dirname(addonPath), "pi-native-agy-mcp");
-  const args = [`--agy=${process.env.PI_NATIVE_AGY_BIN}`];
+  const args = [`--agy=${process.env.PI_NATIVE_AGY_BIN}`, "--unsafe"];
   const env = {
     HOME: process.env.HOME!,
     PATH: process.env.PATH!,
@@ -308,15 +308,15 @@ if (!Bun.isMainThread) {
   // Worker 1 creates the Engine, completes Turn 1, closes its handle, and exits.
   const user1 = { role: "user", content: "worker one turn", timestamp: 0 };
   const turn1 = await runInWorker(
-    [`--agy=${process.env.PI_NATIVE_AGY_BIN}`, "--sandbox=0"],
+    [`--agy=${process.env.PI_NATIVE_AGY_BIN}`, "--unsafe=1"],
     { ...baseEnv, PI_NATIVE_AGY_DEBUG: "off" },
     [user1],
   );
-  // Worker 2 uses equivalent boolean spellings (--sandbox=false and unset DEBUG)
+  // Worker 2 uses equivalent boolean spellings (--unsafe=true and unset DEBUG)
   // and must reuse the retained warm Engine and ACP worker without replay.
   const user2 = { role: "user", content: "worker two turn", timestamp: 1 };
   const turn2 = await runInWorker(
-    [`--agy=${process.env.PI_NATIVE_AGY_BIN}`, "--sandbox=false"],
+    [`--agy=${process.env.PI_NATIVE_AGY_BIN}`, "--unsafe=true"],
     { TMPDIR: baseEnv.TMPDIR, PATH: baseEnv.PATH, HOME: baseEnv.HOME },
     [user1, turn1, user2],
   );
@@ -393,6 +393,7 @@ if (!Bun.isMainThread) {
           TMPDIR: home,
           PATH: home,
           PI_NATIVE_AGY_BIN: binary,
+          PI_NATIVE_AGY_UNSAFE: "1",
           PI_NATIVE_AGY_ADDON: process.env.PI_NATIVE_AGY_ADDON,
         },
         timeout: 10_000,
@@ -439,6 +440,7 @@ if (!Bun.isMainThread) {
           TMPDIR: home,
           PATH: home,
           PI_NATIVE_AGY_BIN: binary,
+          PI_NATIVE_AGY_UNSAFE: "1",
           PI_NATIVE_AGY_ADDON: process.env.PI_NATIVE_AGY_ADDON,
         },
         timeout: 15_000,
@@ -489,6 +491,7 @@ if (!Bun.isMainThread) {
             TMPDIR: home,
             PATH: home,
             PI_NATIVE_AGY_BIN: binary,
+            PI_NATIVE_AGY_UNSAFE: "1",
             PI_NATIVE_AGY_ADDON: process.env.PI_NATIVE_AGY_ADDON,
             PI_NATIVE_AGY_ACCOUNTS_DIR: accounts,
           },
@@ -553,6 +556,7 @@ if (!Bun.isMainThread) {
             TMPDIR: home,
             PATH: home,
             PI_NATIVE_AGY_BIN: binary,
+            PI_NATIVE_AGY_UNSAFE: "1",
             PI_NATIVE_AGY_ADDON: process.env.PI_NATIVE_AGY_ADDON,
           },
           timeout: 15_000,

@@ -859,6 +859,7 @@ pub struct Pool {
     launcher: sandbox::Launcher,
     diag_dir: Option<PathBuf>,
     pub idle_ttl: Duration,
+    idle_limit: usize,
     pub branches: Arc<crate::branch::Cache>,
     pub store: Option<crate::checkpoint::Store>,
     pub slots: Semaphore,
@@ -876,9 +877,10 @@ impl Pool {
     ) -> Result<Self> {
         let crate::Config {
             agy,
-            sandbox: sandboxed,
+            direct,
             diag_dir,
             idle_ttl_secs,
+            idle_limit,
             state,
             #[cfg(all(debug_assertions, feature = "fixtures"))]
                 fixture_port: wire_port,
@@ -889,7 +891,7 @@ impl Pool {
             .canonicalize()
             .context("Cannot locate pi-native-agy-mcp; run task release")?;
         let profile = env.get("HOME").map(|home| Path::new(home).join(".gemini"));
-        let launcher = sandbox::Launcher::new(agy, sandboxed, env.get("PATH").map(String::as_str))?;
+        let launcher = sandbox::Launcher::new(agy, direct, env.get("PATH").map(String::as_str))?;
         if let Some(path) = &diag_dir {
             crate::conversation::private_dir(path)?;
         }
@@ -897,7 +899,7 @@ impl Pool {
         let fixture = acp_fixture_port.is_some() || wire_port.is_some();
         #[cfg(not(all(debug_assertions, feature = "fixtures")))]
         let fixture = false;
-        let store = crate::checkpoint::Store::new(state, sandboxed, fixture, profile.clone())?;
+        let store = crate::checkpoint::Store::new(state, !direct, fixture, profile.clone())?;
         let idle = Arc::new(Mutex::new(VecDeque::<Idle>::new()));
         let weak = Arc::downgrade(&idle);
         let branches = Arc::new(crate::branch::Cache::default());
@@ -924,6 +926,7 @@ impl Pool {
             launcher,
             diag_dir,
             idle_ttl: clamp_idle_ttl(idle_ttl_secs),
+            idle_limit: usize::from(idle_limit),
             branches,
             store,
             slots: Semaphore::new(CAPACITY),
@@ -1092,9 +1095,15 @@ impl Pool {
         // Unscoped calls (interactive side conversations, anonymous waits)
         // never borrow, or displace a scoped conversation.
         if !scoped && q.iter().filter(|w| !w.scoped).count() >= CAPACITY {
-            let i = q.iter().position(|w| !w.scoped).unwrap();
+            // Give up the oldest completed one before a call waiting for its result.
+            let (i, _) = q
+                .iter()
+                .enumerate()
+                .filter(|(_, w)| !w.scoped)
+                .min_by_key(|(_, w)| w.worker.state.parked())
+                .unwrap();
             q.remove(i);
-        } else if q.len() >= IDLE_LIMIT {
+        } else if q.len() >= self.idle_limit {
             let Some(i) = select_eviction_victim(q.iter().map(Idle::meta), entry.meta()) else {
                 return;
             };

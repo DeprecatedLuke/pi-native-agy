@@ -19,8 +19,8 @@ pub enum Launcher {
 }
 
 impl Launcher {
-    pub fn new(agy: PathBuf, sandboxed: bool, path: Option<&str>) -> Result<Self> {
-        if !sandboxed {
+    pub fn new(agy: PathBuf, direct: bool, path: Option<&str>) -> Result<Self> {
+        if direct {
             let binary = if agy.is_relative() && agy.components().count() > 1 {
                 agy.canonicalize()?
             } else {
@@ -29,11 +29,13 @@ impl Launcher {
             return Ok(Self::Direct(binary));
         }
         #[cfg(not(target_os = "linux"))]
-        anyhow::bail!("The bwrap sandbox requires Linux");
+        anyhow::bail!(
+            "agy runs in bubblewrap, which requires Linux; set PI_NATIVE_AGY_UNSAFE=1 to run it without a sandbox"
+        );
         #[cfg(target_os = "linux")]
         Ok(Self::Bubblewrap {
             bwrap: linux::executable(Path::new("bwrap"), path)
-                .context("Sandbox requested but bwrap is not on PATH")?,
+                .context("agy runs in bubblewrap, but bwrap is not on PATH; install bubblewrap, or set PI_NATIVE_AGY_UNSAFE=1 to run agy without a sandbox")?,
             agy: linux::executable(&agy, path)
                 .context("Cannot locate agy; install it or set PI_NATIVE_AGY_BIN")?,
         })

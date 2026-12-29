@@ -368,14 +368,14 @@ test("engineArgs forwards options in deterministic order, normalizes boolean fla
     addon.engineArgs({
       PI_NATIVE_AGY_STATE_TTL_SECS: "3600",
       PI_NATIVE_AGY_IDLE_TTL_SECS: "2400",
-      PI_NATIVE_AGY_SANDBOX: "1",
+      PI_NATIVE_AGY_UNSAFE: "1",
     }),
-  ).toEqual(["--sandbox=1", "--idle-ttl-secs=2400", "--state-ttl-secs=3600"]);
+  ).toEqual(["--unsafe=1", "--idle-ttl-secs=2400", "--state-ttl-secs=3600"]);
   for (const value of ["1", "true", "TRUE", "yes", "y", "t", "on", " true "]) {
-    expect(addon.engineArgs({ PI_NATIVE_AGY_SANDBOX: value })).toEqual(["--sandbox=1"]);
+    expect(addon.engineArgs({ PI_NATIVE_AGY_UNSAFE: value })).toEqual(["--unsafe=1"]);
   }
   for (const value of ["0", "false", "FALSE", "no", "n", "f", "off", " 0 "]) {
-    expect(addon.engineArgs({ PI_NATIVE_AGY_SANDBOX: value })).toEqual(["--sandbox=0"]);
+    expect(addon.engineArgs({ PI_NATIVE_AGY_UNSAFE: value })).toEqual(["--unsafe=0"]);
   }
   expect(
     addon.engineArgs({ PI_NATIVE_AGY_STATE_DIR: "/tmp/state" }, "/accounts/a@example.com"),

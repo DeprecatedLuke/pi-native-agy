@@ -41,16 +41,20 @@ pub struct Config {
     /// Retain completed scoped conversations for up to one hour by default.
     #[arg(long, default_value_t = acp::DEFAULT_IDLE_TTL_SECS, value_parser = clap::value_parser!(u64).range(0..=86400))]
     idle_ttl_secs: u64,
+    /// Idle agy processes kept for later turns. Each can hold several hundred MiB.
+    #[arg(long, default_value_t = acp::IDLE_LIMIT as u16, value_parser = clap::value_parser!(u16).range(1..=1024))]
+    idle_limit: u16,
     #[command(flatten)]
     state: checkpoint::Options,
-    /// Isolate agy with Linux bubblewrap. Never fall back to an unrestricted process.
+    /// Run agy directly, with its own profile and full access to the user's files.
+    /// Without this it always runs in Linux bubblewrap and never falls back.
     #[arg(
-        long, visible_alias = "bwrap",
+        long = "unsafe",
         action = clap::ArgAction::Set, num_args = 0..=1, require_equals = true,
         default_missing_value = "true", default_value_t = false,
         value_parser = clap::builder::BoolishValueParser::new()
     )]
-    sandbox: bool,
+    direct: bool,
     /// Test the low-level SSE decoder against a loopback wire fixture.
     #[cfg(all(debug_assertions, feature = "fixtures"))]
     #[arg(long, conflicts_with = "acp_fixture_port")]

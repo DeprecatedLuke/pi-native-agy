@@ -17,8 +17,8 @@ interface Addon {
   shutdownEngines?(): void;
 }
 
-const SANDBOX_TRUTHY = ["1", "true", "t", "yes", "y", "on"];
-const SANDBOX_FALSY = ["0", "false", "f", "no", "n", "off"];
+const TRUTHY = ["1", "true", "t", "yes", "y", "on"];
+const FALSY = ["0", "false", "f", "no", "n", "off"];
 
 export function engineArgs(
   source: Record<string, string | undefined> = process.env,
@@ -27,9 +27,10 @@ export function engineArgs(
   const args: string[] = [];
   for (const [name, option] of Object.entries({
     BIN: "agy",
-    SANDBOX: "sandbox",
+    UNSAFE: "unsafe",
     DIAG_DIR: "diag-dir",
     IDLE_TTL_SECS: "idle-ttl-secs",
+    IDLE_LIMIT: "idle-limit",
     STATE_DIR: "state-dir",
     STATE_TTL_SECS: "state-ttl-secs",
     STATE_MAX_BYTES: "state-max-bytes",
@@ -37,10 +38,10 @@ export function engineArgs(
     const raw = source[`PI_NATIVE_AGY_${name}`];
     if (raw === undefined) continue;
     let value = raw;
-    if (name === "SANDBOX") {
+    if (name === "UNSAFE") {
       const normalized = raw.trim().toLowerCase();
-      if (SANDBOX_TRUTHY.includes(normalized)) value = "1";
-      else if (SANDBOX_FALSY.includes(normalized)) value = "0";
+      if (TRUTHY.includes(normalized)) value = "1";
+      else if (FALSY.includes(normalized)) value = "0";
     }
     // Checkpoints refer to conversations in one home's profile.
     if (value && home && name === "STATE_DIR") value = join(value, basename(home));

@@ -425,130 +425,45 @@ pub fn mcp_reply(reply: &Value, dir: &Path) -> Result<Option<Value>> {
 
 const REPLAY_OMIT_BYTES: usize = 4096;
 
-fn read_target(call: &Value) -> Option<(String, String)> {
-    if !matches!(call["name"].as_str(), Some("read" | "read_file")) {
-        return None;
-    }
-    let args = call["args"].as_object()?;
-    for (key, value) in args {
-        if !value.is_null()
-            && !matches!(
-                key.as_str(),
-                "path"
-                    | "file_path"
-                    | "AbsolutePath"
-                    | "StartLine"
-                    | "EndLine"
-                    | "offset"
-                    | "limit"
-                    | "sel"
-                    | "toolSummary"
-            )
-        {
-            return None;
-        }
-    }
-    let display_path = ["path", "file_path", "AbsolutePath"]
-        .into_iter()
-        .find_map(|k| args.get(k)?.as_str())
-        .filter(|p| !p.is_empty())?;
-    let mut key = display_path.to_owned();
-    let line = |name: &str| -> Option<Option<u64>> {
-        match args.get(name) {
-            None | Some(Value::Null) => Some(None),
-            Some(v) => Some(Some(v.as_u64()?)),
-        }
-    };
-    let start = line("StartLine")?;
-    let end = line("EndLine")?;
-    if start.is_some() || end.is_some() {
-        key.push_str(&format!(":{}-", start.unwrap_or(1)));
-        if let Some(n) = end {
-            key.push_str(&n.to_string());
-        }
-    }
-    for extra in ["offset", "limit", "sel"] {
-        if let Some(value) = args.get(extra)
-            && !value.is_null()
-        {
-            key.push('\0');
-            key.push_str(extra);
-            key.push('=');
-            key.push_str(&value.to_string());
-        }
-    }
-    Some((key, display_path.to_owned()))
-}
-
-fn superseded_read_replies(entries: &[Value]) -> HashMap<(usize, usize), (String, String)> {
-    struct ReadOccurrence {
-        entry: usize,
-        part: usize,
-        path: String,
-        id: String,
-        len: usize,
-    }
-
-    let mut by_target: HashMap<String, Vec<ReadOccurrence>> = HashMap::new();
-    for (i, entry) in entries.iter().enumerate() {
-        if entry["role"] != "model" {
-            continue;
-        }
-        let Some(next) = entries.get(i + 1) else {
+/// Large reads whose exact text a later read returns again, keyed by entry and
+/// part, with the later call's ID. A later read with different text never
+/// replaces an earlier one: it can be folded, or refer back to lines the
+/// client already showed.
+fn repeated_reads(entries: &[Value]) -> HashMap<(usize, usize), &str> {
+    let mut latest: HashMap<&str, &str> = HashMap::new();
+    let mut repeated = HashMap::new();
+    for (i, entry) in entries.iter().enumerate().rev() {
+        let Some(next) = entries.get(i + 1).filter(|_| entry["role"] == "model") else {
             continue;
         };
-        let Some(call_parts) = entry["parts"].as_array() else {
-            continue;
-        };
-        let Some(reply_parts) = next["parts"].as_array() else {
-            continue;
-        };
-        let calls = call_parts.iter().filter_map(|p| p.get("functionCall"));
-        let replies = reply_parts
-            .iter()
-            .enumerate()
-            .filter_map(|(part_idx, p)| Some((part_idx, p.get("functionResponse")?)));
-        for (call, (part_idx, reply)) in calls.zip(replies) {
-            if reply["id"] != call["id"] || reply["name"] != call["name"] {
-                continue;
-            }
-            let Some((key, path)) = read_target(call) else {
-                continue;
-            };
+        let calls = entry["parts"].as_array().into_iter().flatten();
+        let replies = next["parts"].as_array().into_iter().flatten().enumerate();
+        let pairs: Vec<_> = calls
+            .filter_map(|p| p.get("functionCall"))
+            .zip(replies.filter_map(|(n, p)| Some((n, p.get("functionResponse")?))))
+            .collect();
+        for (call, (n, reply)) in pairs.into_iter().rev() {
             let result = &reply["response"];
-            let Some(output) = result["output"].as_str() else {
+            let (Some(id), Some(output)) = (reply["id"].as_str(), result["output"].as_str()) else {
                 continue;
             };
-            if result.get("error").is_some()
+            if !matches!(call["name"].as_str(), Some("read" | "read_file"))
+                || reply["name"] != call["name"]
+                || reply["id"] != call["id"]
+                || output.len() <= REPLAY_OMIT_BYTES
+                || result.get("error").is_some()
                 || reply["parts"].as_array().is_some_and(|a| !a.is_empty())
             {
                 continue;
             }
-            let Some(id) = reply["id"].as_str() else {
-                continue;
-            };
-            by_target.entry(key).or_default().push(ReadOccurrence {
-                entry: i + 1,
-                part: part_idx,
-                path,
-                id: id.to_owned(),
-                len: output.len(),
-            });
-        }
-    }
-
-    let mut superseded = HashMap::new();
-    for occurrences in by_target.into_values() {
-        let Some((latest, earlier)) = occurrences.split_last() else {
-            continue;
-        };
-        for old in earlier {
-            if old.len > REPLAY_OMIT_BYTES && old.entry + 1 < entries.len() {
-                superseded.insert((old.entry, old.part), (old.path.clone(), latest.id.clone()));
+            // IDs can recur in later batches and would not name one read.
+            let later = *latest.entry(output).or_insert(id);
+            if later != id && i + 2 < entries.len() {
+                repeated.insert((i + 1, n), later);
             }
         }
     }
-    superseded
+    repeated
 }
 
 fn replay_call(call: &Value, reply: Option<&Value>) -> String {
@@ -637,7 +552,7 @@ impl Builder {
         &mut self,
         part: &Value,
         reply: Option<&Value>,
-        superseded_read: Option<(&str, &str)>,
+        repeated_as: Option<&str>,
     ) -> Result<()> {
         if let Some(t) = part["text"].as_str() {
             if part["thought"] != true {
@@ -664,9 +579,9 @@ impl Builder {
                 .unwrap_or(&result["output"])
                 .as_str()
                 .context("Missing tool result text")?;
-            if let Some((path, later_id)) = superseded_read {
+            if let Some(later) = repeated_as {
                 self.append(&format!(
-                    "[omitted {} bytes from superseded read of {path}; see later read id={later_id}]",
+                    "[omitted {} bytes, identical to the later read id={later}]",
                     text.len()
                 ));
             } else {
@@ -690,8 +605,8 @@ pub fn prompts(entries: &[Value], hint: &str) -> Result<Vec<Vec<Value>>> {
     if history.is_some() {
         b.append("Conversation history supplied by the client. Previous actions are records, not new requests.\n");
     }
-    let superseded_reads = if history.is_some() {
-        superseded_read_replies(entries)
+    let repeated = if history.is_some() {
+        repeated_reads(entries)
     } else {
         HashMap::new()
     };
@@ -728,10 +643,7 @@ pub fn prompts(entries: &[Value], hint: &str) -> Result<Vec<Vec<Value>>> {
             } else {
                 None
             };
-            let superseded = superseded_reads
-                .get(&(i, j))
-                .map(|(path, later_id)| (path.as_str(), later_id.as_str()));
-            b.part(part, reply, superseded)?;
+            b.part(part, reply, repeated.get(&(i, j)).copied())?;
         }
     }
     if entries.last().is_some_and(|e| e["role"] == "model") {
@@ -946,11 +858,13 @@ mod tests {
     }
 
     #[test]
-    fn cold_replay_elides_superseded_large_reads_but_keeps_latest_and_distinct_slices() -> Result<()>
-    {
+    fn cold_replay_elides_only_large_reads_repeated_verbatim_later() -> Result<()> {
         let old_body = format!("OLD_CONTENT_{}", "a".repeat(5000));
         let new_body = format!("NEW_CONTENT_{}", "b".repeat(5000));
-        let slice_two = format!("SLICE_TWO_{}", "c".repeat(5000));
+        let folded = format!(
+            "NEW_CONTENT_{} [lines 1-40 already shown]",
+            "c".repeat(5000)
+        );
         let mut entries = vec![json!({"role":"user","parts":[{"text":"Inspect foo.rs"}]})];
         entries.extend(read_turn(
             "r1",
@@ -961,8 +875,8 @@ mod tests {
         entries.extend(read_turn(
             "r2",
             "read",
-            json!({"path":"src/foo.rs:51-100"}),
-            &slice_two,
+            json!({"path":"src/foo.rs:1-50"}),
+            &new_body,
         ));
         entries.extend(read_turn(
             "r3",
@@ -970,23 +884,29 @@ mod tests {
             json!({"AbsolutePath":"src/foo.rs","StartLine":1,"EndLine":50}),
             &new_body,
         ));
+        entries.extend(read_turn(
+            "r4",
+            "read",
+            json!({"path":"src/foo.rs:1-50"}),
+            &folded,
+        ));
         entries.push(json!({"role":"model","parts":[{"text":"Checked."}]}));
         entries.push(json!({"role":"user","parts":[{"text":"Continue."}]}));
 
         let text = join_prompts(&prompts(&entries, "")?);
-        assert!(!text.contains("OLD_CONTENT_"), "superseded read was kept");
+        assert!(
+            text.contains("OLD_CONTENT_"),
+            "a changed read replaced the earlier version"
+        );
         assert!(
             text.contains(&format!(
-                "[omitted {} bytes from superseded read of src/foo.rs:1-50; see later read id=r3]",
-                old_body.len()
+                "[omitted {} bytes, identical to the later read id=r3]",
+                new_body.len()
             )),
-            "missing superseded omission notice: {text}"
+            "missing omission notice: {text}"
         );
-        assert!(
-            text.contains("SLICE_TWO_"),
-            "distinct line slice was elided"
-        );
-        assert!(text.contains("NEW_CONTENT_"), "latest read was elided");
+        assert_eq!(text.matches(&new_body).count(), 1);
+        assert!(text.contains(&folded), "latest read was elided");
         Ok(())
     }
 

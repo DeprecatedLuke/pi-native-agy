@@ -105,7 +105,7 @@ impl Fixture {
             requests: Vec::new(),
         };
         let app = Router::new().fallback(post(cloud_code));
-        Self::with_cloud(cloud, app, "--fixture-port", vec![]).await
+        Self::with_cloud(cloud, app, "--fixture-port", vec!["--unsafe".into()]).await
     }
 
     async fn stream(&self, context: &Value, expected: &[&str]) -> Result<Vec<Value>> {
