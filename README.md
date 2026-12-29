@@ -49,14 +49,14 @@ agy can emit text and thoughts from an attempt it later discards. The engine buf
 
 The parent and each subagent have separate conversations. Bun threads in one process share an engine when the MCP helper path, arguments and environment match. A subagent can resume on another thread without replaying its history. The engine looks up omp's `sessionId` (or `promptCacheKey` if absent), then checks the model, effort, instructions, effective tools and history. Set `PI_NATIVE_AGY_STATE_DIR` to resume completed conversations after idle eviction or restart.
 
-Each engine keeps up to **24 idle workers**. Completed main and subagent conversations stay available for an hour by default. They can wait up to 30 minutes for a tool result when the engine holds the ACP permission request, before agy's three-minute MCP timeout starts. Waiting and completed conversations can borrow unused slots from each other's 12-slot share. Active parents take priority over children parked on terminal `yield` calls.
+Each engine keeps up to **48 idle workers**. Completed main and subagent conversations stay available for an hour by default (`PI_NATIVE_AGY_IDLE_TTL_SECS`). They can wait up to 30 minutes for a tool result when the engine holds the ACP permission request, before agy's three-minute MCP timeout starts. Waiting and completed conversations can borrow unused slots from each other's share. Active parents take priority over children parked on terminal `yield` calls, and primary or larger-context completed conversations take priority over smaller completed subagents during eviction.
 
-Completed one-shot side requests release their workers immediately. Interactive side conversations and anonymous waits are evicted before main and subagent sessions. They expire after 155 seconds, as do calls already authorized by agy.
+Completed one-shot side requests release their workers immediately. Interactive side conversations (`:side:conversation:`) keep the idle TTL (`PI_NATIVE_AGY_IDLE_TTL_SECS`) while remaining evicted before main and subagent sessions and skipping disk checkpoints. Anonymous waits and calls already authorized by agy expire after 155 seconds.
 
 Reordering tools or schema keys does not start a new conversation. After a forced tool call, switching back to automatic selection preserves its siblings. agy applies the restored menu on the next prompt. Marked pruning, compaction and `collapsedStub` keep the original tool result in agy. When omp removes images to fit its provider budget, the engine checks the omission markers, remaining images and text against the original history. An unmarked correction replays the amended history.
 
 - **Tool results:** Up to 8 KiB of text goes inline. Through 46 KiB, the engine sends a UTF-8 head and tail, an omitted-byte count and a host path to the full text. That file lasts for the worker's lifetime. Existing `local://` log references and inline images survive. Larger results use chunked ACP input, as do results the engine cannot save.
-- **Cold replay:** For successful writes and edits with over 4 KiB of arguments, the engine replaces large body fields with byte counts. It keeps paths, failed calls and unanswered calls intact.
+- **Cold replay:** For successful writes and edits with over 4 KiB of arguments, the engine replaces large body fields with byte counts. For successful `read`/`read_file` results over 4 KiB that are superseded by a later successful read of the same path and range, the engine replaces the older output with a byte count and reference to the later read. It keeps paths, latest reads, failed calls and unanswered calls intact.
 - **Usage:** Sibling calls share a generation. Its tokens appear once, at the first tool boundary. The final answer reports the balance of agy's total. When the CLI's generation metadata is unavailable, the aggregate still arrives at the end.
 
 ## Configuration
@@ -69,7 +69,7 @@ The plugin advertises `sideTurnCache: "never"`, `handoffSession: "live"` and `om
 
 The live handoff keeps the tool inventory but enforces `toolChoice: "none"` before dispatch. A side handoff or `/btw` can instead use ACP `session/fork` from the matching main conversation, even while a tool waits for permission. Only the new suffix is sent as client input. The fork gets a separate session and bridge; a pending tool stays on the main worker. Native prefix reuse does not guarantee a provider cache hit.
 
-**omp's transcript is authoritative.** The engine pins a read-only view of the last completed response or held permission for each scoped conversation (up to 24 views and 512 MiB of logical database size). Cancellation or failure drops the running worker, not its previous view. A matching next request can fork that view without inheriting the failed draft. If the history changed, the view expired, or the CLI cannot verify the fork, the engine falls back to a matching checkpoint or client replay. It never retries a generation on its own.
+**omp's transcript is authoritative.** The engine pins a read-only view of the last completed response or held permission for each scoped conversation (up to 48 views and 512 MiB of logical database size). Cancellation or failure drops the running worker, not its previous view. A matching next request can fork that view without inheriting the failed draft. If the history changed, the view expired, or the CLI cannot verify the fork, the engine falls back to a matching checkpoint or client replay. It never retries a generation on its own.
 
 | Variable | Purpose |
 | --- | --- |
@@ -77,7 +77,7 @@ The live handoff keeps the tool inventory but enforces `toolChoice: "none"` befo
 | `PI_NATIVE_AGY_ACCOUNTS_DIR` | Directory with one agy home per account. See [several accounts](#several-accounts). |
 | `PI_NATIVE_AGY_SANDBOX` | `1` or `true` to run agy in bubblewrap on Linux. Off by default. |
 | `PI_NATIVE_AGY_ADDON` | Path to `pi-native-agy.node` with `pi-native-agy-mcp` beside it. Defaults to `target/release/`, then `target/debug/`. |
-| `PI_NATIVE_AGY_IDLE_TTL_SECS` | Idle lifetime of completed main and subagent conversations, default `3600` (range `0` to `86400`). Does not extend MCP timeouts. |
+| `PI_NATIVE_AGY_IDLE_TTL_SECS` | Idle lifetime of completed main, subagent and interactive side conversations, default `3600` (range `0` to `86400`). Does not extend MCP timeouts. |
 | `PI_NATIVE_AGY_STATE_DIR` | Absolute directory for completed conversation checkpoints. Off by default. |
 | `PI_NATIVE_AGY_STATE_TTL_SECS` | Checkpoint lifetime, default `86400` (24 hours). |
 | `PI_NATIVE_AGY_STATE_MAX_BYTES` | Checkpoint budget, default `536870912` (512 MiB). Oldest unlocked checkpoints are removed first. |

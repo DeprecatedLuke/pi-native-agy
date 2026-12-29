@@ -39,7 +39,7 @@ pub struct Config {
     #[arg(long)]
     diag_dir: Option<PathBuf>,
     /// Retain completed scoped conversations for up to one hour by default.
-    #[arg(long, default_value_t = 3600, value_parser = clap::value_parser!(u64).range(0..=86400))]
+    #[arg(long, default_value_t = acp::DEFAULT_IDLE_TTL_SECS, value_parser = clap::value_parser!(u64).range(0..=86400))]
     idle_ttl_secs: u64,
     #[command(flatten)]
     state: checkpoint::Options,

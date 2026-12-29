@@ -1,5 +1,5 @@
 use crate::{
-    acp::{Pool, Worker},
+    acp::{Pool, SessionClass, Worker},
     attempts,
     checkpoint::Tip,
     conversation::Source,
@@ -109,6 +109,14 @@ impl State {
         self.pending
             .as_ref()
             .is_some_and(|p| p.client_name == "yield")
+    }
+
+    pub fn context_tokens(&self) -> u64 {
+        self.occupied.unwrap_or(0)
+    }
+
+    pub fn prefix_len(&self) -> usize {
+        self.prefix.len()
     }
 
     pub fn same_completion(&self, other: &Self) -> bool {
@@ -1007,7 +1015,7 @@ pub async fn run(
             };
             pool.branches.remember(key, source, tip, parked, ttl).await;
         }
-        pool.put(key, worker, is_scoped_session(session));
+        pool.put(key, worker, session_class(session));
     }
     Ok(())
 }
@@ -1020,6 +1028,22 @@ fn is_scoped_session(session: &str) -> bool {
     !session.is_empty() && !session.contains(":side:")
 }
 
+fn is_primary_session(session: &str) -> bool {
+    is_scoped_session(session) && !session.contains('/') && !session.contains(":subagent:")
+}
+
+fn session_class(session: &str) -> SessionClass {
+    if is_primary_session(session) {
+        SessionClass::Primary
+    } else if is_scoped_session(session) {
+        SessionClass::Subagent
+    } else if session.contains(":side:conversation:") {
+        SessionClass::SideConversation
+    } else {
+        SessionClass::Anonymous
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1028,15 +1052,39 @@ mod tests {
     fn side_session_classification() {
         assert!(!is_ephemeral_side("main-parent"));
         assert!(is_scoped_session("main-parent"));
+        assert!(is_primary_session("main-parent"));
+        assert_eq!(session_class("main-parent"), SessionClass::Primary);
+
+        assert!(!is_ephemeral_side("main-parent/child-1"));
+        assert!(is_scoped_session("main-parent/child-1"));
+        assert!(!is_primary_session("main-parent/child-1"));
+        assert_eq!(session_class("main-parent/child-1"), SessionClass::Subagent);
+
+        assert!(!is_ephemeral_side("main-parent:subagent:1"));
+        assert!(is_scoped_session("main-parent:subagent:1"));
+        assert!(!is_primary_session("main-parent:subagent:1"));
+        assert_eq!(
+            session_class("main-parent:subagent:1"),
+            SessionClass::Subagent
+        );
 
         assert!(is_ephemeral_side("main-parent:side:1"));
         assert!(!is_scoped_session("main-parent:side:1"));
+        assert!(!is_primary_session("main-parent:side:1"));
+        assert_eq!(session_class("main-parent:side:1"), SessionClass::Anonymous);
 
         assert!(!is_ephemeral_side("main-parent:side:conversation:1"));
         assert!(!is_scoped_session("main-parent:side:conversation:1"));
+        assert!(!is_primary_session("main-parent:side:conversation:1"));
+        assert_eq!(
+            session_class("main-parent:side:conversation:1"),
+            SessionClass::SideConversation
+        );
 
         assert!(!is_ephemeral_side(""));
         assert!(!is_scoped_session(""));
+        assert!(!is_primary_session(""));
+        assert_eq!(session_class(""), SessionClass::Anonymous);
     }
 
     fn build_input(messages: Value) -> Result<(Input, Vec<Fingerprint>)> {
